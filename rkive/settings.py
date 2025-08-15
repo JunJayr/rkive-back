@@ -158,7 +158,7 @@ EMAIL_HOST = 'smtp.gmail.com'
 EMAIL_PORT = '587'
 EMAIL_USE_TLS = 'True'
 EMAIL_HOST_USER = 'info.rkiveofficial@gmail.com'
-EMAIL_HOST_PASSWORD = 'wmox kavj nwzy noql'
+EMAIL_HOST_PASSWORD = 'szwy hazu lrln aomc'
 
 DOMAIN = 'localhost:3000'
 SITE_NAME = 'Rkive'

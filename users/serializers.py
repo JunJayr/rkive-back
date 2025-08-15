@@ -10,7 +10,7 @@ class ApplicationDefenseSerializer(serializers.ModelSerializer):
 class PanelApplicationSerializer(serializers.ModelSerializer):
     class Meta:
         model = PanelApplication
-        fields = '__all__'
+        fields = '__all__' 
 
 class SubmissionReviewSerializer(serializers.ModelSerializer):
     class Meta:
