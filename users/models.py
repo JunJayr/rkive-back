@@ -97,6 +97,7 @@ class Manuscript(models.Model):
         default='',
         help_text="Comma-separated research keywords.",
     )
+    category = models.CharField(max_length=255, blank=True, default='')
     department = models.CharField(max_length=255, blank=True, default='')
     program = models.CharField(max_length=255, blank=True, default='')
     year_completed = models.PositiveSmallIntegerField(null=True, blank=True)
@@ -110,6 +111,8 @@ class Manuscript(models.Model):
     )
     approved_at = models.DateTimeField(null=True, blank=True)
     published_at = models.DateTimeField(null=True, blank=True)
+    view_count = models.PositiveIntegerField(default=0)
+    download_count = models.PositiveIntegerField(default=0)
 
     class Meta:
         verbose_name = "Manuscript"
@@ -226,3 +229,21 @@ class SubmissionReview(models.Model):
     def __str__(self):
         reviewer_name = self.reviewer.name if self.reviewer else 'Unknown reviewer'
         return f"Review by {reviewer_name} - {self.status}"
+
+
+class ManuscriptBookmark(models.Model):
+    bookmarkID = models.AutoField(primary_key=True)
+    user = models.ForeignKey(UserAccount, on_delete=models.CASCADE, related_name='manuscript_bookmarks')
+    manuscript = models.ForeignKey(Manuscript, on_delete=models.CASCADE, related_name='bookmarks')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Manuscript Bookmark'
+        verbose_name_plural = 'Manuscript Bookmarks'
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'manuscript'], name='uniq_user_manuscript_bookmark'),
+        ]
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.user_id} -> {self.manuscript_id}'

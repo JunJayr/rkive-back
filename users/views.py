@@ -11,7 +11,7 @@ from docx2pdf import convert
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
-from django.db.models import Q
+from django.db.models import F, Q
 from django.http import HttpResponse, JsonResponse, FileResponse, Http404
 from djoser.social.views import ProviderAuthView
 from rest_framework import viewsets
@@ -30,9 +30,18 @@ from .models import *
 from .serializers import *
 from .services import (
     REVIEW_DECISIONS,
+    apply_repository_filters,
+    apply_repository_sort,
     can_approve_manuscript,
+    can_review_application,
     can_view_manuscript,
     find_final_defense_application,
+    get_account_type,
+    get_faculty_queue,
+    get_related_manuscripts,
+    is_privileged_user,
+    paginate_queryset,
+    record_application_review,
     record_manuscript_review,
     repository_queryset,
     search_repository,
@@ -91,14 +100,22 @@ class UserRoleView(APIView):
 
     def get(self, request):
         user = request.user
+        is_admin = bool(user.is_staff or user.is_superuser)
+        is_panel = bool(user.is_faculty) and not is_admin
+        # 3-account model: student (default), panel, admin.
+        account_type = 'admin' if is_admin else ('panel' if user.is_faculty else 'student')
         return Response({
+            'account_type': account_type,
+            'is_admin': is_admin,
+            'is_panel': bool(user.is_faculty),
             'is_active': user.is_active,
+            # Legacy-compatible flags retained.
             'is_staff': user.is_staff,
             'is_superuser': user.is_superuser,
             'is_dean': user.is_dean,
             'is_headdept': user.is_headdept,
             'is_faculty': user.is_faculty,
-            'is_student': user.is_student,
+            'is_student': bool(user.is_student) if not (is_admin or user.is_faculty) else False,
         })
 
 
@@ -143,6 +160,91 @@ class FacultyListView(APIView):
         faculty = Faculty.objects.all()
         serializer = FacultySerializer(faculty, many=True)
         return Response(serializer.data)
+
+
+class FacultyAdminListView(APIView):
+    """Admin management of faculty records and Faculty↔User (panel account) linking."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        if not is_privileged_user(request.user):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        faculty = Faculty.objects.select_related('user').all().order_by('name')
+        serializer = FacultyAdminSerializer(faculty, many=True)
+        return Response(serializer.data)
+
+    def post(self, request, *args, **kwargs):
+        if not is_privileged_user(request.user):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        name = (request.data.get('name') or '').strip()
+        if not name:
+            return JsonResponse({'error': 'name is required.'}, status=400)
+        if Faculty.objects.filter(name__iexact=name).exists():
+            return JsonResponse({'error': 'A faculty record with this name already exists.'}, status=400)
+        user_id = request.data.get('user')
+        user_obj = None
+        if user_id not in (None, '', 0, '0'):
+            try:
+                user_obj = User.objects.get(userID=user_id)
+            except User.DoesNotExist:
+                return JsonResponse({'error': 'Linked user not found.'}, status=400)
+            if Faculty.objects.filter(user=user_obj).exists():
+                return JsonResponse({'error': 'That user is already linked to another faculty record.'}, status=400)
+        obj = Faculty.objects.create(
+            name=name,
+            title=(request.data.get('title') or '').strip() or None,
+            department=(request.data.get('department') or '').strip() or None,
+            user=user_obj,
+        )
+        return Response(FacultyAdminSerializer(obj).data, status=201)
+
+
+class FacultyAdminDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def _get_obj(self, faculty_id):
+        try:
+            return Faculty.objects.select_related('user').get(facultyID=faculty_id)
+        except Faculty.DoesNotExist:
+            raise Http404('Faculty record not found.')
+
+    def patch(self, request, faculty_id, *args, **kwargs):
+        if not is_privileged_user(request.user):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        obj = self._get_obj(faculty_id)
+        if 'name' in request.data:
+            name = (request.data.get('name') or '').strip()
+            if not name:
+                return JsonResponse({'error': 'name cannot be empty.'}, status=400)
+            if Faculty.objects.filter(name__iexact=name).exclude(facultyID=obj.facultyID).exists():
+                return JsonResponse({'error': 'A faculty record with this name already exists.'}, status=400)
+            obj.name = name
+        if 'title' in request.data:
+            obj.title = (request.data.get('title') or '').strip() or None
+        if 'department' in request.data:
+            obj.department = (request.data.get('department') or '').strip() or None
+        if 'user' in request.data:
+            user_id = request.data.get('user')
+            if user_id in (None, '', 0, '0'):
+                obj.user = None
+            else:
+                try:
+                    user_obj = User.objects.get(userID=user_id)
+                except User.DoesNotExist:
+                    return JsonResponse({'error': 'Linked user not found.'}, status=400)
+                conflict = Faculty.objects.filter(user=user_obj).exclude(facultyID=obj.facultyID).first()
+                if conflict:
+                    return JsonResponse({'error': f'That user is already linked to faculty record: {conflict.name}.'}, status=400)
+                obj.user = user_obj
+        obj.save()
+        return Response(FacultyAdminSerializer(obj).data, status=200)
+
+    def delete(self, request, faculty_id, *args, **kwargs):
+        if not is_privileged_user(request.user):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        obj = self._get_obj(faculty_id)
+        obj.delete()
+        return Response({'message': 'Faculty record deleted.'}, status=200)
 
 # Document Generation Views
 class ApplicationDocxView(APIView):
@@ -634,6 +736,7 @@ class ManuscriptSubmissionView(APIView):
 
         # Optional repository metadata. Students cannot self-set approval state.
         keywords = (request.data.get('keywords') or '').strip()[:500]
+        category = (request.data.get('category') or '').strip()[:255]
         department = (request.data.get('department') or '').strip()
         program = (request.data.get('program') or '').strip()
 
@@ -678,6 +781,7 @@ class ManuscriptSubmissionView(APIView):
             pdf=pdf,
             status=Manuscript.STATUS_CHOICES[0][0],  # always pending on upload
             keywords=keywords,
+            category=category,
             department=department,
             program=program,
             year_completed=year_completed,
@@ -744,15 +848,21 @@ class ResearchRepositoryListView(APIView):
     """Approved, visibility-filtered repository listing."""
 
     def get(self, request, *args, **kwargs):
-        search_query = request.GET.get('q', '').strip()
-
         manuscripts = repository_queryset(request.user)
+        manuscripts = apply_repository_filters(manuscripts, request.GET)
+        manuscripts = apply_repository_sort(manuscripts, request.GET.get('sort'))
 
-        if search_query:
-            manuscripts = search_repository(manuscripts, search_query)
+        use_pagination = request.GET.get('page') or request.GET.get('page_size') or request.GET.get('paginated')
+        if use_pagination:
+            items, meta = paginate_queryset(
+                manuscripts,
+                request.GET.get('page'),
+                request.GET.get('page_size'),
+            )
+            serializer = ManuscriptRepositorySerializer(items, many=True)
+            return Response({**meta, 'results': serializer.data}, status=200)
 
-        manuscripts = manuscripts.distinct().order_by('-published_at', '-created_at')
-
+        # Backward-compatible plain array response.
         serializer = ManuscriptRepositorySerializer(manuscripts, many=True)
         return Response(serializer.data, status=200)
 
@@ -774,12 +884,149 @@ class ManuscriptRepositoryDetailView(APIView):
         if manuscript.status != 'approved' or not can_view_manuscript(request.user, manuscript):
             raise Http404('Manuscript not found.')
 
+        Manuscript.objects.filter(manuscriptID=manuscript.manuscriptID).update(view_count=F('view_count') + 1)
+        manuscript.view_count = (manuscript.view_count or 0) + 1
+
         serializer = ManuscriptRepositorySerializer(manuscript)
+        data = dict(serializer.data)
+        data['is_bookmarked'] = ManuscriptBookmark.objects.filter(
+            user=request.user, manuscript_id=manuscript.manuscriptID
+        ).exists()
+        return Response(data, status=200)
+
+
+class ManuscriptPreviewView(APIView):
+    """Protected inline PDF preview for approved, visible manuscripts."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, manuscript_id, *args, **kwargs):
+        try:
+            manuscript = Manuscript.objects.select_related(
+                'user', 'application', 'application__adviser',
+                'application__panel_chair', 'application__panel1',
+                'application__panel2', 'application__panel3',
+            ).get(manuscriptID=manuscript_id)
+        except Manuscript.DoesNotExist:
+            raise Http404('Manuscript not found.')
+
+        if manuscript.status != 'approved' or not can_view_manuscript(request.user, manuscript):
+            raise Http404('Manuscript not found.')
+
+        if not manuscript.pdf:
+            raise Http404('Manuscript file not found.')
+
+        try:
+            file_handle = manuscript.pdf.open('rb')
+        except (FileNotFoundError, OSError, ValueError):
+            raise Http404('Manuscript file not found.')
+
+        filename = os.path.basename(manuscript.pdf.name) or f'manuscript-{manuscript.manuscriptID}.pdf'
+        response = FileResponse(file_handle, content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="{filename}"'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
+
+class ManuscriptDownloadView(APIView):
+    """Protected PDF download for approved, visible manuscripts with download enabled."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, manuscript_id, *args, **kwargs):
+        try:
+            manuscript = Manuscript.objects.select_related(
+                'user', 'application', 'application__adviser',
+                'application__panel_chair', 'application__panel1',
+                'application__panel2', 'application__panel3',
+            ).get(manuscriptID=manuscript_id)
+        except Manuscript.DoesNotExist:
+            raise Http404('Manuscript not found.')
+
+        if manuscript.status != 'approved' or not can_view_manuscript(request.user, manuscript):
+            raise Http404('Manuscript not found.')
+
+        if not manuscript.allow_download:
+            return JsonResponse({'error': 'Download is not permitted for this manuscript.'}, status=403)
+
+        if not manuscript.pdf:
+            raise Http404('Manuscript file not found.')
+
+        try:
+            file_handle = manuscript.pdf.open('rb')
+        except (FileNotFoundError, OSError, ValueError):
+            raise Http404('Manuscript file not found.')
+
+        Manuscript.objects.filter(manuscriptID=manuscript.manuscriptID).update(
+            download_count=F('download_count') + 1
+        )
+
+        filename = os.path.basename(manuscript.pdf.name) or f'manuscript-{manuscript.manuscriptID}.pdf'
+        response = FileResponse(file_handle, as_attachment=True, filename=filename, content_type='application/pdf')
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
+
+class ManuscriptRelatedView(APIView):
+    """Related approved manuscripts (visibility-filtered)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, manuscript_id, *args, **kwargs):
+        try:
+            manuscript = Manuscript.objects.get(manuscriptID=manuscript_id)
+        except Manuscript.DoesNotExist:
+            raise Http404('Manuscript not found.')
+
+        if manuscript.status != 'approved' or not can_view_manuscript(request.user, manuscript):
+            raise Http404('Manuscript not found.')
+
+        related = get_related_manuscripts(request.user, manuscript)
+        serializer = ManuscriptRepositorySerializer(related, many=True)
         return Response(serializer.data, status=200)
+
+
+class BookmarkListCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        bookmarks = ManuscriptBookmark.objects.filter(user=request.user).select_related(
+            'manuscript', 'manuscript__user', 'manuscript__application',
+            'manuscript__application__adviser', 'manuscript__application__panel_chair',
+            'manuscript__application__panel1', 'manuscript__application__panel2',
+            'manuscript__application__panel3',
+        ).order_by('-created_at')
+        # Only return manuscripts still visible/approved.
+        manuscripts = [b.manuscript for b in bookmarks if b.manuscript.status == 'approved' and can_view_manuscript(request.user, b.manuscript)]
+        serializer = ManuscriptRepositorySerializer(manuscripts, many=True)
+        return Response(serializer.data, status=200)
+
+    def post(self, request, *args, **kwargs):
+        manuscript_id = request.data.get('manuscriptID') or request.data.get('manuscript_id')
+        if not manuscript_id:
+            return JsonResponse({'error': 'manuscriptID is required.'}, status=400)
+        try:
+            manuscript = Manuscript.objects.get(manuscriptID=manuscript_id)
+        except Manuscript.DoesNotExist:
+            raise Http404('Manuscript not found.')
+        if manuscript.status != 'approved' or not can_view_manuscript(request.user, manuscript):
+            raise Http404('Manuscript not found.')
+        obj, created = ManuscriptBookmark.objects.get_or_create(user=request.user, manuscript=manuscript)
+        return Response({'bookmarked': True, 'created': created, 'manuscriptID': manuscript.manuscriptID}, status=200)
+
+
+class BookmarkDeleteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request, manuscript_id, *args, **kwargs):
+        ManuscriptBookmark.objects.filter(user=request.user, manuscript_id=manuscript_id).delete()
+        return Response({'bookmarked': False, 'manuscriptID': manuscript_id}, status=200)
 
 
 class ManuscriptReviewView(APIView):
     """Officially approve / reject / request-revision a manuscript."""
+    permission_classes = [IsAuthenticated]
+
     def post(self, request, manuscript_id, *args, **kwargs):
         user = request.user
 
@@ -818,6 +1065,94 @@ class ManuscriptReviewView(APIView):
             'reviewID': review.reviewID,
             'reviewed_by': getattr(review.reviewed_by, 'email', None),
             'reviewed_at': review.reviewed_at.strftime('%Y-%m-%d %H:%M:%S') if review.reviewed_at else None,
+        }, status=200)
+
+
+class ManuscriptAdminListView(APIView):
+    """List manuscripts for review/management (authorized staff/admin/dean/headdept)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        user = request.user
+        if not is_privileged_user(user):
+            return JsonResponse({'error': 'Not authorized to manage manuscripts.'}, status=403)
+
+        qs = Manuscript.objects.select_related(
+            'user', 'application', 'application__adviser',
+            'application__panel_chair', 'application__panel1',
+            'application__panel2', 'application__panel3',
+        ).all()
+
+        status_filter = (request.GET.get('status') or '').strip()
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        q = (request.GET.get('q') or '').strip()
+        if q:
+            qs = qs.filter(
+                Q(title__icontains=q)
+                | Q(description__icontains=q)
+                | Q(keywords__icontains=q)
+                | Q(category__icontains=q)
+                | Q(user__first_name__icontains=q)
+                | Q(user__last_name__icontains=q)
+                | Q(user__email__icontains=q)
+            )
+
+        qs = qs.order_by('-created_at')
+
+        data = []
+        for m in qs:
+            item = ManuscriptRepositorySerializer(m).data
+            item['created_at'] = m.created_at.strftime('%Y-%m-%d %H:%M:%S') if m.created_at else None
+            item['submitted_by'] = getattr(m.user, 'email', None)
+            data.append(item)
+        return Response(data, status=200)
+
+
+# Panel / Faculty Review Views
+class FacultyQueueView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        user = request.user
+        if not (getattr(user, 'is_faculty', False) or getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False)):
+            return JsonResponse({'error': 'Panel or admin access required.'}, status=403)
+        return Response(get_faculty_queue(user), status=200)
+
+
+class FacultyApplicationReviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        app_type = (request.data.get('type') or '').strip()
+        obj_id = request.data.get('id')
+        review_status = (request.data.get('status') or '').strip()
+        comments = (request.data.get('comments') or '').strip()
+
+        if review_status not in REVIEW_DECISIONS:
+            return JsonResponse({'error': "status must be one of: 'approved', 'rejected', 'revision_required'."}, status=400)
+        if not obj_id:
+            return JsonResponse({'error': 'id is required.'}, status=400)
+
+        try:
+            if app_type == 'panel_nomination':
+                obj = PanelApplication.objects.select_related('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3').get(panelID=obj_id)
+            else:
+                obj = ApplicationDefense.objects.select_related('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3').get(applicationID=obj_id)
+        except (PanelApplication.DoesNotExist, ApplicationDefense.DoesNotExist):
+            raise Http404('Application not found.')
+
+        if not can_review_application(request.user, obj):
+            return JsonResponse({'error': 'You are not authorized to review this application.'}, status=403)
+
+        review = record_application_review(obj, review_status, request.user, comments)
+        return JsonResponse({
+            'message': f'Application {review_status}.',
+            'id': obj_id,
+            'type': app_type,
+            'status': review_status,
+            'reviewID': review.reviewID,
         }, status=200)
 
 
@@ -909,13 +1244,24 @@ class ListUsersView(APIView):
         user.first_name = request.data.get('first_name', user.first_name)
         user.last_name = request.data.get('last_name', user.last_name)
         user.email = request.data.get('email', user.email)
+        # 3-account model: student, admin (staff/superuser), panel (faculty).
+        account_type = request.data.get('account_type')
+        if account_type in ('student', 'admin', 'panel'):
+            user.is_student = account_type == 'student'
+            user.is_staff = account_type == 'admin'
+            user.is_superuser = account_type == 'admin'
+            user.is_faculty = account_type == 'panel'
+            user.is_dean = False
+            user.is_headdept = False
+        else:
+            user.is_staff = request.data.get('is_staff', user.is_staff)
+            user.is_superuser = request.data.get('is_superuser', user.is_superuser)
+            user.is_dean = False
+            user.is_headdept = False
+            user.is_faculty = request.data.get('is_faculty', user.is_faculty)
+            user.is_student = request.data.get('is_student', user.is_student)
+
         user.is_active = request.data.get('is_active', user.is_active)
-        user.is_staff = request.data.get('is_staff', user.is_staff)
-        user.is_superuser = request.data.get('is_superuser', user.is_superuser)
-        user.is_dean = request.data.get('is_dean', user.is_dean)
-        user.is_headdept = request.data.get('is_headdept', user.is_headdept)
-        user.is_faculty = request.data.get('is_faculty', user.is_faculty)
-        user.is_student = request.data.get('is_student', user.is_student)
         user.save()
 
         return JsonResponse({

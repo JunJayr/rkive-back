@@ -3,19 +3,30 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import ApplicationDefense, Faculty, Manuscript, SubmissionReview
+from .models import ApplicationDefense, Faculty, Manuscript, PanelApplication, SubmissionReview
 
 
 REVIEW_DECISIONS = {'approved', 'rejected', 'revision_required'}
-PRIVILEGED_ROLES = ('is_staff', 'is_superuser', 'is_dean', 'is_headdept')
+PRIVILEGED_ROLES = ('is_staff', 'is_superuser')
 
 
 def is_privileged_user(user):
-    """Return True for staff and administrative roles."""
+    """Return True for admin roles (staff/superuser)."""
     if not user or not getattr(user, 'is_authenticated', False):
         return False
 
     return any(bool(getattr(user, role, False)) for role in PRIVILEGED_ROLES)
+
+
+def get_account_type(user):
+    """Simplified account type: admin, panel, or student."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return None
+    if is_privileged_user(user):
+        return 'admin'
+    if bool(getattr(user, 'is_faculty', False)):
+        return 'panel'
+    return 'student'
 
 
 def get_faculty_profile(user):
@@ -34,6 +45,144 @@ def _full_name(user):
         return ''
 
     return f'{user.first_name or ""} {user.last_name or ""}'.strip()
+
+
+def _application_faculty_ids(obj):
+    """Faculty IDs assigned to a PanelApplication or ApplicationDefense."""
+    return {
+        fid for fid in (
+            getattr(obj, 'adviser_id', None),
+            getattr(obj, 'panel_chair_id', None),
+            getattr(obj, 'panel1_id', None),
+            getattr(obj, 'panel2_id', None),
+            getattr(obj, 'panel3_id', None),
+        ) if fid
+    }
+
+
+def can_review_application(user, obj):
+    """Faculty member assigned to the application, or privileged staff."""
+    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
+        return False
+    if is_privileged_user(user):
+        return True
+    faculty = get_faculty_profile(user)
+    if not faculty:
+        return False
+    return faculty.facultyID in _application_faculty_ids(obj)
+
+
+def get_faculty_queue(user):
+    """Nomination/defense applications and manuscripts assigned to the current faculty user."""
+    faculty = get_faculty_profile(user)
+    if not faculty and not is_privileged_user(user):
+        return {
+            'panel_nominations': [], 'concept_defenses': [], 'proposal_defenses': [],
+            'final_defenses': [], 'other_defenses': [], 'manuscripts_for_review': [],
+        }
+
+    q = Q()
+    mq = Q()
+    if faculty:
+        q = (
+            Q(adviser=faculty) | Q(panel_chair=faculty) |
+            Q(panel1=faculty) | Q(panel2=faculty) | Q(panel3=faculty)
+        )
+        mq = (
+            Q(application__adviser=faculty) | Q(application__panel_chair=faculty) |
+            Q(application__panel1=faculty) | Q(application__panel2=faculty) | Q(application__panel3=faculty)
+        )
+
+    def serialize_panel(p):
+        ct = ContentType.objects.get_for_model(p)
+        latest = SubmissionReview.objects.filter(content_type=ct, object_id=p.panelID).order_by('-reviewed_at', '-reviewID').first()
+        return {
+            'type': 'panel_nomination',
+            'id': p.panelID,
+            'research_title': p.research_title,
+            'lead_researcher': p.lead_researcher,
+            'adviser': p.adviser.name if p.adviser else None,
+            'created_at': p.created_at.isoformat() if p.created_at else None,
+            'latest_status': latest.status if latest else 'pending',
+            'latest_comments': latest.comments if latest else '',
+        }
+
+    def serialize_defense(d, dtype):
+        ct = ContentType.objects.get_for_model(d)
+        latest = SubmissionReview.objects.filter(content_type=ct, object_id=d.applicationID).order_by('-reviewed_at', '-reviewID').first()
+        return {
+            'type': dtype,
+            'id': d.applicationID,
+            'research_title': d.research_title,
+            'lead_researcher': d.lead_researcher,
+            'department': d.department,
+            'adviser': d.adviser.name if d.adviser else None,
+            'datetime_defense': d.datetime_defense,
+            'created_at': d.created_at.isoformat() if d.created_at else None,
+            'latest_status': latest.status if latest else 'pending',
+            'latest_comments': latest.comments if latest else '',
+        }
+
+    def serialize_manuscript(m):
+        return {
+            'type': 'manuscript',
+            'id': m.manuscriptID,
+            'manuscriptID': m.manuscriptID,
+            'title': m.title,
+            'authors': get_author_names(m),
+            'department': m.department,
+            'adviser': get_adviser_name(m),
+            'created_at': m.created_at.isoformat() if m.created_at else None,
+            'latest_status': m.status or 'pending',
+            'latest_comments': '',
+            'can_review': True,
+        }
+
+    panels = PanelApplication.objects.select_related('adviser').filter(q).order_by('-created_at') if (faculty or is_privileged_user(user)) else PanelApplication.objects.none()
+    if is_privileged_user(user):
+        panels = PanelApplication.objects.select_related('adviser').all().order_by('-created_at')
+    defenses = ApplicationDefense.objects.select_related('adviser').filter(q).order_by('-created_at') if faculty else ApplicationDefense.objects.none()
+    if is_privileged_user(user):
+        defenses = ApplicationDefense.objects.select_related('adviser').all().order_by('-created_at')
+
+    manuscripts = Manuscript.objects.select_related(
+        'user', 'application', 'application__adviser',
+        'application__panel_chair', 'application__panel1',
+        'application__panel2', 'application__panel3',
+    ).filter(mq).order_by('-created_at') if faculty else Manuscript.objects.none()
+    if is_privileged_user(user):
+        manuscripts = Manuscript.objects.select_related(
+            'user', 'application', 'application__adviser',
+            'application__panel_chair', 'application__panel1',
+            'application__panel2', 'application__panel3',
+        ).all().order_by('-created_at')
+
+    return {
+        'panel_nominations': [serialize_panel(p) for p in panels[:100]],
+        'concept_defenses': [serialize_defense(d, 'concept_defense') for d in defenses if (d.defense_type or '') == 'concept'][:100],
+        'proposal_defenses': [serialize_defense(d, 'proposal_defense') for d in defenses if (d.defense_type or '') == 'proposal'][:100],
+        'final_defenses': [serialize_defense(d, 'final_defense') for d in defenses if (d.defense_type or '') == 'final'][:100],
+        'other_defenses': [serialize_defense(d, 'defense_application') for d in defenses if not d.defense_type][:100],
+        'manuscripts_for_review': [serialize_manuscript(m) for m in manuscripts[:100]],
+    }
+
+
+@transaction.atomic
+def record_application_review(obj, status, actor, comments=''):
+    """Record a review decision for a PanelApplication/ApplicationDefense."""
+    if status not in REVIEW_DECISIONS:
+        raise ValueError('Invalid review decision.')
+    reviewer = get_faculty_profile(actor)
+    ct = ContentType.objects.get_for_model(obj)
+    obj_id = getattr(obj, 'panelID', None) or getattr(obj, 'applicationID')
+    return SubmissionReview.objects.create(
+        reviewer=reviewer,
+        reviewed_by=actor,
+        content_type=ct,
+        object_id=obj_id,
+        comments=comments or '',
+        status=status,
+    )
 
 
 def _panel_faculty_ids(manuscript):
@@ -128,6 +277,7 @@ def search_repository(queryset, query):
         Q(title__icontains=query)
         | Q(description__icontains=query)
         | Q(keywords__icontains=query)
+        | Q(category__icontains=query)
         | Q(department__icontains=query)
         | Q(program__icontains=query)
         | Q(user__first_name__icontains=query)
@@ -149,6 +299,97 @@ def search_repository(queryset, query):
         filters |= Q(year_completed=int(query))
 
     return queryset.filter(filters).distinct()
+
+
+def _author_filter(value):
+    value = (value or '').strip()
+    if not value:
+        return Q()
+    return (
+        Q(user__first_name__icontains=value)
+        | Q(user__last_name__icontains=value)
+        | Q(user__email__icontains=value)
+        | Q(application__lead_researcher__icontains=value)
+        | Q(application__co_researcher__icontains=value)
+        | Q(application__co_researcher1__icontains=value)
+        | Q(application__co_researcher2__icontains=value)
+        | Q(application__co_researcher3__icontains=value)
+        | Q(application__co_researcher4__icontains=value)
+    )
+
+
+def apply_repository_filters(queryset, params):
+    """Apply structured filters (Task 5). `params` is a querydict-like mapping."""
+    q = (params.get('q') or '').strip()
+    if q:
+        queryset = search_repository(queryset, q)
+
+    department = (params.get('department') or '').strip()
+    if department:
+        queryset = queryset.filter(department__icontains=department)
+
+    program = (params.get('program') or '').strip()
+    if program:
+        queryset = queryset.filter(program__icontains=program)
+
+    year = (params.get('year') or params.get('year_completed') or '').strip()
+    if year.isdigit():
+        queryset = queryset.filter(year_completed=int(year))
+
+    keyword = (params.get('keyword') or '').strip()
+    if keyword:
+        queryset = queryset.filter(keywords__icontains=keyword)
+
+    category = (params.get('category') or '').strip()
+    if category:
+        queryset = queryset.filter(category__icontains=category)
+
+    author = (params.get('author') or '').strip()
+    if author:
+        queryset = queryset.filter(_author_filter(author)).distinct()
+
+    return queryset.distinct()
+
+
+def apply_repository_sort(queryset, sort):
+    sort = (sort or 'newest').strip().lower()
+    mapping = {
+        'newest': ('-published_at', '-created_at'),
+        'oldest': ('published_at', 'created_at'),
+        'title': ('title', '-created_at'),
+        'title_desc': ('-title', '-created_at'),
+        'year_desc': ('-year_completed', '-created_at'),
+        'year_asc': ('year_completed', '-created_at'),
+        'most_viewed': ('-view_count', '-published_at', '-created_at'),
+        'most_downloaded': ('-download_count', '-published_at', '-created_at'),
+    }
+    return queryset.order_by(*mapping.get(sort, mapping['newest']))
+
+
+def paginate_queryset(queryset, page, page_size, default_size=12, max_size=50):
+    try:
+        page = max(int(page or 1), 1)
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(page_size or default_size)
+    except (TypeError, ValueError):
+        page_size = default_size
+    page_size = min(max(page_size, 1), max_size)
+
+    total = queryset.count()
+    start = (page - 1) * page_size
+    end = start + page_size
+    items = list(queryset[start:end])
+    total_pages = (total + page_size - 1) // page_size if page_size else 1
+    return items, {
+        'count': total,
+        'page': page,
+        'page_size': page_size,
+        'total_pages': total_pages,
+        'has_next': page < total_pages,
+        'has_previous': page > 1,
+    }
 
 
 def can_view_manuscript(user, manuscript):
@@ -295,6 +536,45 @@ def find_final_defense_application(user, title):
         return final_defenses.first()
 
     return None
+
+
+def _split_keywords(value):
+    return [k.strip().lower() for k in (value or '').split(',') if k.strip()]
+
+
+def get_related_manuscripts(user, manuscript, limit=5):
+    """Approved, visible manuscripts related by keywords/department/topic."""
+    base = repository_queryset(user).exclude(manuscriptID=manuscript.manuscriptID)
+
+    keywords = _split_keywords(manuscript.keywords)
+    q = Q()
+    for kw in keywords[:8]:
+        q |= Q(keywords__icontains=kw)
+
+    dept = (manuscript.department or '').strip()
+    if dept:
+        q |= Q(department__iexact=dept)
+
+    # Light topic match from title words (ignore very short/common tokens).
+    for token in [t for t in (manuscript.title or '').split() if len(t) >= 4][:5]:
+        q |= Q(title__icontains=token)
+
+    if q:
+        related = list(base.filter(q).distinct().order_by('-published_at', '-created_at')[:limit])
+    else:
+        related = []
+
+    if len(related) < limit and dept:
+        seen = {m.manuscriptID for m in related}
+        extra = base.filter(department__iexact=dept).exclude(manuscriptID__in=seen).order_by('-published_at', '-created_at')[: limit - len(related)]
+        related.extend(list(extra))
+
+    if len(related) < limit:
+        seen = {m.manuscriptID for m in related}
+        extra = base.exclude(manuscriptID__in=seen).order_by('-published_at', '-created_at')[: limit - len(related)]
+        related.extend(list(extra))
+
+    return related[:limit]
 
 
 @transaction.atomic

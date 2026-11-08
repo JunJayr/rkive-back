@@ -7,7 +7,9 @@ import json
 import tempfile
 import shutil
 
-from .models import UserAccount, Faculty, Manuscript, ApplicationDefense, SubmissionReview
+from .models import (
+    UserAccount, Faculty, Manuscript, ApplicationDefense, SubmissionReview, ManuscriptBookmark,
+)
 
 
 def _make_pdf(name='test.pdf'):
@@ -52,10 +54,11 @@ class RepositoryTestsBase(APITestCase):
         )
 
     def setUp(self):
-        self.media = override_settings(MEDIA_ROOT=tempfile.mkdtemp())
+        self._media_root = tempfile.mkdtemp()
+        self.media = override_settings(MEDIA_ROOT=self._media_root)
         self.media.enable()
         self.addCleanup(self.media.disable)
-        self.addCleanup(shutil.rmtree, getattr(self, '_root', None), ignore_errors=True) if hasattr(self, '_root') else None
+        self.addCleanup(shutil.rmtree, self._media_root, True)
 
     def _upload(self, client, **extra):
         data = {
@@ -165,6 +168,86 @@ class RepositoryVisibilityTests(RepositoryTestsBase):
         response = self.client.get(f'/api/repository/manuscripts/{pending.manuscriptID}/')
         self.assertEqual(response.status_code, 404)
 
+    def test_detail_returns_metadata_for_approved_visible(self):
+        approved = self._manuscript(
+            self.student,
+            title='Approved Study',
+            description='Abstract here',
+            status='approved',
+            visibility='institution',
+            keywords='ai, education',
+            department='IT',
+        )
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{approved.manuscriptID}/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['manuscriptID'], approved.manuscriptID)
+        self.assertEqual(response.data['title'], 'Approved Study')
+        self.assertEqual(response.data['keywords'], ['ai', 'education'])
+        self.assertNotIn('pdf_url', response.data)
+        self.assertIn('authors', response.data)
+
+    def test_preview_serves_approved_visible_pdf_inline(self):
+        approved = self._manuscript(self.student, status='approved', visibility='institution')
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{approved.manuscriptID}/preview/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        self.assertIn('inline', response['Content-Disposition'])
+
+    def test_preview_404_for_unapproved(self):
+        pending = self._manuscript(self.student, status='pending')
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{pending.manuscriptID}/preview/')
+        self.assertEqual(response.status_code, 404)
+
+    def test_preview_404_for_restricted_unauthorized(self):
+        restricted = self._manuscript(self.student, status='approved', visibility='restricted')
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{restricted.manuscriptID}/preview/')
+        self.assertEqual(response.status_code, 404)
+
+    def test_preview_allows_restricted_author(self):
+        restricted = self._manuscript(self.student, status='approved', visibility='restricted')
+        self.client.force_authenticate(user=self.student)
+        response = self.client.get(f'/api/repository/manuscripts/{restricted.manuscriptID}/preview/')
+        self.assertEqual(response.status_code, 200)
+
+    def test_detail_increments_view_count(self):
+        approved = self._manuscript(self.student, status='approved', visibility='institution')
+        self.client.force_authenticate(user=self.other_student)
+        self.client.get(f'/api/repository/manuscripts/{approved.manuscriptID}/')
+        approved.refresh_from_db()
+        self.assertEqual(approved.view_count, 1)
+
+    def test_download_allowed_when_enabled(self):
+        approved = self._manuscript(self.student, status='approved', visibility='institution', allow_download=True)
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{approved.manuscriptID}/download/')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('attachment', response['Content-Disposition'])
+        self.assertIn('application/pdf', response['Content-Type'])
+        approved.refresh_from_db()
+        self.assertEqual(approved.download_count, 1)
+
+    def test_download_forbidden_when_not_enabled(self):
+        approved = self._manuscript(self.student, status='approved', visibility='institution', allow_download=False)
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{approved.manuscriptID}/download/')
+        self.assertEqual(response.status_code, 403)
+
+    def test_download_404_for_unapproved(self):
+        pending = self._manuscript(self.student, status='pending', allow_download=True)
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{pending.manuscriptID}/download/')
+        self.assertEqual(response.status_code, 404)
+
+    def test_download_404_for_unauthorized_restricted(self):
+        restricted = self._manuscript(self.student, status='approved', visibility='restricted', allow_download=True)
+        self.client.force_authenticate(user=self.other_student)
+        response = self.client.get(f'/api/repository/manuscripts/{restricted.manuscriptID}/download/')
+        self.assertEqual(response.status_code, 404)
+
 
 class ReviewDecisionTests(RepositoryTestsBase):
     def test_admin_can_approve_publication(self):
@@ -259,6 +342,150 @@ class ReviewDecisionTests(RepositoryTestsBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data), 1)
         self.assertNotIn('pdf_url', response.data[0])
+
+
+class RepositoryFilterTests(RepositoryTestsBase):
+    def setUp(self):
+        super().setUp()
+        self.m1 = self._manuscript(
+            self.student, title='AI in Education', description='d1', status='approved',
+            department='Information Technology', program='BSIT', year_completed=2024,
+            keywords='ai, education', view_count=5, download_count=1,
+        )
+        self.m2 = self._manuscript(
+            self.other_student, title='Water Quality Monitoring', description='d2', status='approved',
+            department='Environmental Science', program='BSES', year_completed=2025,
+            keywords='water, sensors', view_count=10, download_count=3,
+        )
+
+    def test_filter_by_department(self):
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'department': 'Information'})
+        self.assertEqual([x['manuscriptID'] for x in r.data], [self.m1.manuscriptID])
+
+    def test_filter_by_program(self):
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'program': 'BSES'})
+        self.assertEqual(len(r.data), 1)
+        self.assertEqual(r.data[0]['manuscriptID'], self.m2.manuscriptID)
+
+    def test_filter_by_year(self):
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'year': '2024'})
+        self.assertEqual(len(r.data), 1)
+        self.assertEqual(r.data[0]['manuscriptID'], self.m1.manuscriptID)
+
+    def test_filter_by_keyword(self):
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'keyword': 'sensors'})
+        self.assertEqual(len(r.data), 1)
+        self.assertEqual(r.data[0]['manuscriptID'], self.m2.manuscriptID)
+
+    def test_filter_by_author(self):
+        # m1 linked to final defense with lead_researcher 'Gomer Godmalin'
+        self.m1.application = self.defense
+        self.m1.save()
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'author': 'Gomer'})
+        self.assertEqual(len(r.data), 1)
+        self.assertEqual(r.data[0]['manuscriptID'], self.m1.manuscriptID)
+
+    def test_sort_by_title(self):
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'sort': 'title'})
+        titles = [x['title'] for x in r.data]
+        self.assertEqual(titles, sorted(titles))
+
+    def test_sort_most_viewed(self):
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'sort': 'most_viewed'})
+        self.assertEqual(r.data[0]['manuscriptID'], self.m2.manuscriptID)
+
+    def test_pagination_response_shape(self):
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'page': 1, 'page_size': 1})
+        self.assertIn('results', r.data)
+        self.assertEqual(r.data['count'], 2)
+        self.assertEqual(r.data['page_size'], 1)
+        self.assertEqual(len(r.data['results']), 1)
+        self.assertTrue(r.data['has_next'])
+
+    def test_filters_respect_visibility(self):
+        restricted = self._manuscript(
+            self.student, title='Secret AI', status='approved', visibility='restricted',
+            department='Information Technology', keywords='ai',
+        )
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'keyword': 'ai'})
+        ids = [x['manuscriptID'] for x in r.data]
+        self.assertIn(self.m1.manuscriptID, ids)
+        self.assertNotIn(restricted.manuscriptID, ids)
+
+    def test_related_returns_visible_approved_excludes_self(self):
+        # m1 (IT, ai,education) relates to m2? different dept/keywords; create a related one
+        related = self._manuscript(
+            self.other_student, title='Machine Learning in Schools', status='approved',
+            department='Information Technology', keywords='ai, learning',
+        )
+        hidden = self._manuscript(
+            self.student, title='Secret AI Project', status='approved', visibility='restricted',
+            department='Information Technology', keywords='ai',
+        )
+        pending = self._manuscript(
+            self.other_student, title='Pending AI', status='pending',
+            department='Information Technology', keywords='ai',
+        )
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get(f'/api/repository/manuscripts/{self.m1.manuscriptID}/related/')
+        self.assertEqual(r.status_code, 200)
+        ids = [x['manuscriptID'] for x in r.data]
+        self.assertNotIn(self.m1.manuscriptID, ids)
+        self.assertIn(related.manuscriptID, ids)
+        self.assertNotIn(hidden.manuscriptID, ids)
+        self.assertNotIn(pending.manuscriptID, ids)
+
+    def test_filter_by_category(self):
+        self.m1.category = 'Capstone'
+        self.m1.save(update_fields=['category'])
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get('/api/repository/manuscripts/', {'category': 'Capstone'})
+        self.assertEqual([x['manuscriptID'] for x in r.data], [self.m1.manuscriptID])
+
+
+class BookmarkTests(RepositoryTestsBase):
+    def test_bookmark_add_list_remove(self):
+        approved = self._manuscript(self.student, status='approved', visibility='institution')
+        self.client.force_authenticate(user=self.other_student)
+
+        r = self.client.post('/api/repository/bookmarks/', {'manuscriptID': approved.manuscriptID}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(ManuscriptBookmark.objects.filter(user=self.other_student, manuscript=approved).exists())
+
+        r = self.client.get('/api/repository/bookmarks/')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([x['manuscriptID'] for x in r.data], [approved.manuscriptID])
+
+        r = self.client.delete(f'/api/repository/bookmarks/{approved.manuscriptID}/')
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(ManuscriptBookmark.objects.filter(user=self.other_student, manuscript=approved).exists())
+
+    def test_cannot_bookmark_unapproved_or_invisible(self):
+        pending = self._manuscript(self.student, status='pending')
+        restricted = self._manuscript(self.student, status='approved', visibility='restricted')
+        self.client.force_authenticate(user=self.other_student)
+
+        r = self.client.post('/api/repository/bookmarks/', {'manuscriptID': pending.manuscriptID}, format='json')
+        self.assertEqual(r.status_code, 404)
+        r = self.client.post('/api/repository/bookmarks/', {'manuscriptID': restricted.manuscriptID}, format='json')
+        self.assertEqual(r.status_code, 404)
+
+    def test_detail_reports_bookmark_status(self):
+        approved = self._manuscript(self.student, status='approved', visibility='institution')
+        ManuscriptBookmark.objects.create(user=self.other_student, manuscript=approved)
+        self.client.force_authenticate(user=self.other_student)
+        r = self.client.get(f'/api/repository/manuscripts/{approved.manuscriptID}/')
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.data.get('is_bookmarked'))
 
 
 class LegacyEndpointTests(RepositoryTestsBase):

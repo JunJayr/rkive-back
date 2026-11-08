@@ -28,11 +28,14 @@ class ManuscriptRepositorySerializer(serializers.ModelSerializer):
             'program',
             'year_completed',
             'keywords',
+            'category',
             'status',
             'visibility',
             'allow_download',
             'approved_at',
             'published_at',
+            'view_count',
+            'download_count',
         ]
 
     def get_authors(self, obj):
@@ -79,3 +82,21 @@ class FacultySerializer(serializers.ModelSerializer):
     class Meta:
         model = Faculty
         fields = '__all__'
+
+
+class FacultyAdminSerializer(serializers.ModelSerializer):
+    user_email = serializers.SerializerMethodField()
+    user_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Faculty
+        fields = ['facultyID', 'name', 'title', 'department', 'user', 'user_email', 'user_name']
+
+    def get_user_email(self, obj):
+        return getattr(obj.user, 'email', None)
+
+    def get_user_name(self, obj):
+        u = obj.user
+        if not u:
+            return None
+        return f'{u.first_name or ""} {u.last_name or ""}'.strip() or u.email

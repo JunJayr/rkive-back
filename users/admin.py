@@ -1,12 +1,32 @@
 from django.contrib import admin
 
-from .models import UserAccount, Faculty, Manuscript, ApplicationDefense, PanelApplication, SubmissionReview
+from .models import (
+    UserAccount, Faculty, Manuscript, ApplicationDefense, PanelApplication,
+    SubmissionReview, ManuscriptBookmark,
+)
 from .services import record_manuscript_review
 
 
 class UserAccountAdmin(admin.ModelAdmin):
-    list_display = ('userID', 'email', 'password', 'is_active', 'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_faculty', 'is_student')
-    search_fields = ('userID', 'email')
+    # 3-account UI model: Student/User, Admin, Adviser/Panel. Underlying role flags
+    # remain for compatibility but are not shown in Django admin.
+    list_display = ('userID', 'email', 'first_name', 'last_name', 'account_type_display', 'is_active')
+    list_filter = ('is_active',)
+    search_fields = ('userID', 'email', 'first_name', 'last_name')
+    fields = (
+        'email', 'first_name', 'last_name',
+        'account_type_display', 'is_active',
+        'last_login', 'groups', 'user_permissions',
+    )
+    readonly_fields = ('account_type_display', 'last_login')
+
+    @admin.display(description='Account type')
+    def account_type_display(self, obj):
+        if obj.is_staff or obj.is_superuser:
+            return 'Admin'
+        if obj.is_faculty:
+            return 'Adviser/Panel'
+        return 'Student/User'
 
 class FacultyAdmin(admin.ModelAdmin):
     list_display = ('facultyID', 'name', 'title', 'department', 'user')
@@ -16,11 +36,11 @@ class FacultyAdmin(admin.ModelAdmin):
 class ManuscriptAdmin(admin.ModelAdmin):
     list_display = (
         'manuscriptID', 'title', 'user', 'status', 'visibility',
-        'allow_download', 'department', 'program', 'year_completed',
+        'allow_download', 'category', 'department', 'program', 'year_completed',
         'application', 'approved_at', 'published_at', 'created_at',
     )
-    search_fields = ('title', 'description', 'keywords', 'department', 'program', 'user__email')
-    list_filter = ('status', 'visibility', 'allow_download', 'year_completed', 'department')
+    search_fields = ('title', 'description', 'keywords', 'category', 'department', 'program', 'user__email')
+    list_filter = ('status', 'visibility', 'allow_download', 'year_completed', 'department', 'category')
     readonly_fields = ('status', 'approved_at', 'published_at')
 
     actions = ['approve_selected', 'reject_selected', 'request_revision_selected']
@@ -80,9 +100,16 @@ class SubmissionReviewAdmin(admin.ModelAdmin):
     list_filter = ('status', 'reviewed_at')
     readonly_fields = ('reviewed_at',)
 
+class ManuscriptBookmarkAdmin(admin.ModelAdmin):
+    list_display = ('bookmarkID', 'user', 'manuscript', 'created_at')
+    search_fields = ('user__email', 'manuscript__title')
+    list_filter = ('created_at',)
+
+
 admin.site.register(UserAccount, UserAccountAdmin)
 admin.site.register(Faculty, FacultyAdmin)
 admin.site.register(Manuscript, ManuscriptAdmin)
 admin.site.register(ApplicationDefense, ApplicationDefenseAdmin)
 admin.site.register(PanelApplication, PanelApplicationAdmin)
 admin.site.register(SubmissionReview, SubmissionReviewAdmin)
+admin.site.register(ManuscriptBookmark, ManuscriptBookmarkAdmin)
