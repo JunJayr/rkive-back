@@ -38,14 +38,78 @@ class Faculty(models.Model):
     name = models.CharField(max_length=255, unique=True)
     title = models.CharField(max_length=255, blank=True, null=True)
     department = models.CharField(max_length=255, blank=True, null=True)
+    user = models.OneToOneField(
+        UserAccount,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="faculty_profile",
+        help_text="Optional login account linked to this faculty record.",
+    )
+
+    def __str__(self):
+        return self.name
 
 class Manuscript(models.Model):
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('under_review', 'Under Review'),
+        ('revision_required', 'Revision Required'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+    ]
+
+    VISIBILITY_CHOICES = [
+        ('public', 'Public'),
+        ('institution', 'Institution Only'),
+        ('restricted', 'Restricted'),
+    ]
+
     manuscriptID = models.AutoField(primary_key=True)
     title = models.CharField(max_length=200, help_text="Title of the manuscript")
     description = models.TextField(blank=True, help_text="Brief description or abstract of the manuscript")  
     pdf = models.FileField(upload_to='manuscripts/', help_text="Upload the PDF file here")
     created_at = models.DateTimeField(default=timezone.now, help_text="Timestamp of submission")
     user = models.ForeignKey(UserAccount, on_delete=models.CASCADE, related_name="manuscripts")
+
+    # Repository publication state. New uploads must start as pending.
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='pending',
+        db_index=True,
+        help_text="Repository approval state.",
+    )
+    visibility = models.CharField(
+        max_length=20,
+        choices=VISIBILITY_CHOICES,
+        default='institution',
+        db_index=True,
+        help_text="Who may view the approved manuscript.",
+    )
+    allow_download = models.BooleanField(
+        default=False,
+        help_text="Whether authorized viewers may download the PDF.",
+    )
+    keywords = models.CharField(
+        max_length=500,
+        blank=True,
+        default='',
+        help_text="Comma-separated research keywords.",
+    )
+    department = models.CharField(max_length=255, blank=True, default='')
+    program = models.CharField(max_length=255, blank=True, default='')
+    year_completed = models.PositiveSmallIntegerField(null=True, blank=True)
+    application = models.ForeignKey(
+        'ApplicationDefense',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='manuscripts',
+        help_text="Final defense application containing the research group metadata.",
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         verbose_name = "Manuscript"
@@ -56,7 +120,21 @@ class Manuscript(models.Model):
         return self.title
 
 class ApplicationDefense(models.Model):
+    DEFENSE_TYPE_CHOICES = [
+        ('concept', 'Concept Defense'),
+        ('proposal', 'Proposal Defense'),
+        ('final', 'Final Defense'),
+    ]
+
     applicationID = models.AutoField(primary_key=True)
+    defense_type = models.CharField(
+        max_length=20,
+        choices=DEFENSE_TYPE_CHOICES,
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Defense stage. Older records may be blank.",
+    )
     department = models.CharField(max_length=255, null=True, blank=True)
     research_title = models.TextField(null=True, blank=True)
     lead_researcher = models.CharField(max_length=255, null=True, blank=True)
@@ -116,10 +194,25 @@ class SubmissionReview(models.Model):
     STATUS_CHOICES = [
         ('pending', 'Pending'),
         ('approved', 'Approved'),
-        ('rejected', 'Rejected')
+        ('rejected', 'Rejected'),
+        ('revision_required', 'Revision Required'),
     ]
     reviewID = models.AutoField(primary_key=True)
-    reviewer = models.ForeignKey(Faculty, on_delete=models.CASCADE, null=True, blank=True, related_name="reviews")
+    reviewer = models.ForeignKey(
+        Faculty,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviews",
+    )
+    reviewed_by = models.ForeignKey(
+        UserAccount,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="submission_reviews",
+        help_text="Login account that recorded this decision.",
+    )
     
     # Generic Foreign Key (Allows linking to either ApplicationDefense or PanelApplication)
     content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, null=True, blank=True)
@@ -127,8 +220,9 @@ class SubmissionReview(models.Model):
     related_object = GenericForeignKey('content_type', 'object_id')
 
     comments = models.TextField(blank=True, null=True)
-    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='pending', null=True, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', null=True, blank=True)
     reviewed_at = models.DateTimeField(auto_now_add=True, null=True, blank=True,)
 
     def __str__(self):
-        return f"Review by {self.reviewer.name} - {self.status}"
+        reviewer_name = self.reviewer.name if self.reviewer else 'Unknown reviewer'
+        return f"Review by {reviewer_name} - {self.status}"

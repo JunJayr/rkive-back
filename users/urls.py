@@ -15,6 +15,9 @@ from .views import(
     PanelDocxView,
     PanelAdminDocxView,
     ManuscriptSubmissionView,
+    ResearchRepositoryListView,
+    ManuscriptRepositoryDetailView,
+    ManuscriptReviewView,
     DocumentCountView,
     ListDocumentFilesView,
     ListUsersView,
@@ -46,6 +49,10 @@ urlpatterns = [
     path('panel-docx/', PanelDocxView.as_view()),
     path('defense-panel-admin/', PanelAdminDocxView.as_view()),
     path('manuscripts/', ManuscriptSubmissionView.as_view()),
+    path('manuscripts/<int:manuscript_id>/review/', ManuscriptReviewView.as_view()),
+
+    path('repository/manuscripts/', ResearchRepositoryListView.as_view()),
+    path('repository/manuscripts/<int:manuscript_id>/', ManuscriptRepositoryDetailView.as_view()),
 
     path('document-count/', DocumentCountView.as_view()),
     path('list-files/', ListDocumentFilesView.as_view()),

@@ -28,6 +28,18 @@ from rest_framework_simplejwt.views import (
 )
 from .models import *
 from .serializers import *
+from .services import (
+    REVIEW_DECISIONS,
+    can_approve_manuscript,
+    can_view_manuscript,
+    find_final_defense_application,
+    record_manuscript_review,
+    repository_queryset,
+    search_repository,
+    get_adviser_name,
+    get_author_names,
+    get_panel_member_names,
+)
 
 User = get_user_model()
 
@@ -160,7 +172,7 @@ class ApplicationDocxView(APIView):
             doc.save(docx_file_path)
 
             self._convert_to_pdf(docx_file_path, pdf_file_path)
-            doc_record = self._save_application_record(user, context, pdf_filename)
+            doc_record = self._save_application_record(user, context, pdf_filename, 'concept')
             os.remove(docx_file_path)
 
             return self._serve_pdf_response(pdf_file_path, pdf_filename)
@@ -191,9 +203,10 @@ class ApplicationDocxView(APIView):
         doc.Close()
         word.Quit()
 
-    def _save_application_record(self, user, context, pdf_filename):
+    def _save_application_record(self, user, context, pdf_filename, defense_type):
         return ApplicationDefense.objects.create(
             user=user,
+            defense_type=defense_type,
             department=context.get('department'),
             lead_researcher=context.get('lead_researcher'),
             lead_contactno=context.get('lead_contactno'),
@@ -247,7 +260,7 @@ class ProposalApplicationDocxView(APIView):
             doc.save(docx_file_path)
 
             self._convert_to_pdf(docx_file_path, pdf_file_path)
-            doc_record = self._save_application_record(user, context, pdf_filename)
+            doc_record = self._save_application_record(user, context, pdf_filename, 'proposal')
             os.remove(docx_file_path)
 
             return self._serve_pdf_response(pdf_file_path, pdf_filename)
@@ -278,9 +291,10 @@ class ProposalApplicationDocxView(APIView):
         doc.Close()
         word.Quit()
 
-    def _save_application_record(self, user, context, pdf_filename):
+    def _save_application_record(self, user, context, pdf_filename, defense_type):
         return ApplicationDefense.objects.create(
             user=user,
+            defense_type=defense_type,
             department=context.get('department'),
             lead_researcher=context.get('lead_researcher'),
             lead_contactno=context.get('lead_contactno'),
@@ -334,7 +348,7 @@ class FinalApplicationDocxView(APIView):
             doc.save(docx_file_path)
 
             self._convert_to_pdf(docx_file_path, pdf_file_path)
-            doc_record = self._save_application_record(user, context, pdf_filename)
+            doc_record = self._save_application_record(user, context, pdf_filename, 'final')
             os.remove(docx_file_path)
 
             return self._serve_pdf_response(pdf_file_path, pdf_filename)
@@ -365,9 +379,10 @@ class FinalApplicationDocxView(APIView):
         doc.Close()
         word.Quit()
 
-    def _save_application_record(self, user, context, pdf_filename):
+    def _save_application_record(self, user, context, pdf_filename, defense_type):
         return ApplicationDefense.objects.create(
             user=user,
+            defense_type=defense_type,
             department=context.get('department'),
             lead_researcher=context.get('lead_researcher'),
             lead_contactno=context.get('lead_contactno'),
@@ -617,11 +632,58 @@ class ManuscriptSubmissionView(APIView):
         if not title or not pdf:
             return JsonResponse({'error': 'Title and PDF file are required.'}, status=400)
 
+        # Optional repository metadata. Students cannot self-set approval state.
+        keywords = (request.data.get('keywords') or '').strip()[:500]
+        department = (request.data.get('department') or '').strip()
+        program = (request.data.get('program') or '').strip()
+
+        year_completed = request.data.get('year_completed')
+        if year_completed:
+            try:
+                year_completed = int(year_completed)
+            except (TypeError, ValueError):
+                return JsonResponse({'error': 'year_completed must be a number.'}, status=400)
+        else:
+            year_completed = None
+
+        visibility = (request.data.get('visibility') or 'institution').strip()
+        valid_visibility = {choice[0] for choice in Manuscript.VISIBILITY_CHOICES}
+        if visibility not in valid_visibility:
+            return JsonResponse({'error': 'Invalid visibility value.'}, status=400)
+
+        allow_download = str(request.data.get('allow_download', 'false')).lower() in ('1', 'true', 'yes', 'on')
+
+        # Link the final defense record, optional manual ID first.
+        application = None
+        application_id = request.data.get('applicationID') or request.data.get('application_id')
+        if application_id:
+            application = ApplicationDefense.objects.filter(
+                applicationID=application_id,
+                user=user,
+            ).first()
+            if not application:
+                return JsonResponse({'error': 'Final defense application not found for this user.'}, status=400)
+        else:
+            application = find_final_defense_application(user, title)
+            if application and not department:
+                department = application.department or ''
+
+        if not year_completed and application:
+            year_completed = application.created_at.year
+
         manuscript = Manuscript.objects.create(
             user=user,
             title=title,
             description=description,
             pdf=pdf,
+            status=Manuscript.STATUS_CHOICES[0][0],  # always pending on upload
+            keywords=keywords,
+            department=department,
+            program=program,
+            year_completed=year_completed,
+            visibility=visibility,
+            allow_download=allow_download,
+            application=application,
         )
 
         return JsonResponse({
@@ -629,21 +691,36 @@ class ManuscriptSubmissionView(APIView):
             'manuscriptID': manuscript.manuscriptID,
             'title': manuscript.title,
             'description': manuscript.description,
-            'pdf_url': request.build_absolute_uri(manuscript.pdf.url),
+            'status': manuscript.status,
             'created_at': manuscript.created_at.strftime('%Y-%m-%d %H:%M:%S'),
         }, status=201)
 
     def get(self, request, *args, **kwargs):
+        # Backwards-compatible endpoint: only APPROVED, visible manuscripts are returned.
         search_query = request.GET.get('q', '').strip()
-        manuscripts = Manuscript.objects.filter(
-            Q(title__icontains=search_query) | Q(description__icontains=search_query)
-        ) if search_query else Manuscript.objects.all()
+        manuscripts = repository_queryset(request.user)
+
+        if search_query:
+            manuscripts = search_repository(manuscripts, search_query)
+
+        manuscripts = manuscripts.distinct().order_by('-published_at', '-created_at')
 
         data = [{
             'manuscriptID': manuscript.manuscriptID,
             'title': manuscript.title,
             'description': manuscript.description,
-            'pdf_url': request.build_absolute_uri(manuscript.pdf.url),
+            'authors': get_author_names(manuscript),
+            'adviser': get_adviser_name(manuscript),
+            'panel_members': get_panel_member_names(manuscript),
+            'department': manuscript.department,
+            'program': manuscript.program,
+            'year_completed': manuscript.year_completed or manuscript.created_at.year,
+            'keywords': [k.strip() for k in (manuscript.keywords or '').split(',') if k.strip()],
+            'status': manuscript.status,
+            'visibility': manuscript.visibility,
+            'allow_download': manuscript.allow_download,
+            'approved_at': manuscript.approved_at.strftime('%Y-%m-%d %H:%M:%S') if manuscript.approved_at else None,
+            'published_at': manuscript.published_at.strftime('%Y-%m-%d %H:%M:%S') if manuscript.published_at else None,
             'created_at': manuscript.created_at.strftime('%Y-%m-%d %H:%M:%S'),
         } for manuscript in manuscripts]
 
@@ -660,6 +737,88 @@ class ManuscriptPdfView(APIView):
             return response
         except Manuscript.DoesNotExist:
             raise Http404('Manuscript not found.')
+
+
+# Research Repository Views
+class ResearchRepositoryListView(APIView):
+    """Approved, visibility-filtered repository listing."""
+
+    def get(self, request, *args, **kwargs):
+        search_query = request.GET.get('q', '').strip()
+
+        manuscripts = repository_queryset(request.user)
+
+        if search_query:
+            manuscripts = search_repository(manuscripts, search_query)
+
+        manuscripts = manuscripts.distinct().order_by('-published_at', '-created_at')
+
+        serializer = ManuscriptRepositorySerializer(manuscripts, many=True)
+        return Response(serializer.data, status=200)
+
+
+class ManuscriptRepositoryDetailView(APIView):
+    """Single approved manuscript detail (metadata only)."""
+
+    def get(self, request, manuscript_id, *args, **kwargs):
+        try:
+            manuscript = Manuscript.objects.select_related(
+                'user', 'application', 'application__adviser',
+                'application__panel_chair', 'application__panel1',
+                'application__panel2', 'application__panel3',
+            ).get(manuscriptID=manuscript_id)
+        except Manuscript.DoesNotExist:
+            raise Http404('Manuscript not found.')
+
+        #restricted = unauthorized users
+        if manuscript.status != 'approved' or not can_view_manuscript(request.user, manuscript):
+            raise Http404('Manuscript not found.')
+
+        serializer = ManuscriptRepositorySerializer(manuscript)
+        return Response(serializer.data, status=200)
+
+
+class ManuscriptReviewView(APIView):
+    """Officially approve / reject / request-revision a manuscript."""
+    def post(self, request, manuscript_id, *args, **kwargs):
+        user = request.user
+
+        try:
+            manuscript = Manuscript.objects.select_related(
+                'user', 'application', 'application__adviser',
+                'application__panel_chair', 'application__panel1',
+                'application__panel2', 'application__panel3',
+            ).get(manuscriptID=manuscript_id)
+        except Manuscript.DoesNotExist:
+            raise Http404('Manuscript not found.')
+
+        #person is not allowed to review this
+        if not can_approve_manuscript(user, manuscript):
+            return JsonResponse({'error': 'You are not authorized to review this manuscript.'}, status=403)
+
+        review_status = (request.data.get('status') or '').strip()
+        comments = (request.data.get('comments') or '').strip()
+
+        if review_status not in REVIEW_DECISIONS:
+            return JsonResponse({
+                'error': "status must be one of: 'approved', 'rejected', 'revision_required'."
+            }, status=400)
+
+        review, manuscript = record_manuscript_review(
+            manuscript=manuscript,
+            status=review_status,
+            actor=user,
+            comments=comments,
+        )
+
+        return JsonResponse({
+            'message': f'Manuscript {review_status}.',
+            'manuscriptID': manuscript.manuscriptID,
+            'status': manuscript.status,
+            'reviewID': review.reviewID,
+            'reviewed_by': getattr(review.reviewed_by, 'email', None),
+            'reviewed_at': review.reviewed_at.strftime('%Y-%m-%d %H:%M:%S') if review.reviewed_at else None,
+        }, status=200)
 
 
 # Utility Views
@@ -787,6 +946,12 @@ class ListUsersView(APIView):
 class SubmissionReviewViewSet(viewsets.ModelViewSet):
     queryset = SubmissionReview.objects.all()
     serializer_class = SubmissionReviewSerializer
+
+    def get_permissions(self):
+        # Reviews are the audit trail for approvals: writes are admin-only.
+        if self.action in ['list', 'retrieve']:
+            return [IsAuthenticated()]
+        return [IsAdminUser()]
 
 class ContentTypeViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = ContentType.objects.all()

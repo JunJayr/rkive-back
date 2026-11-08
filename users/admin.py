@@ -1,21 +1,51 @@
 from django.contrib import admin
+
 from .models import UserAccount, Faculty, Manuscript, ApplicationDefense, PanelApplication, SubmissionReview
+from .services import record_manuscript_review
+
 
 class UserAccountAdmin(admin.ModelAdmin):
-    list_display = ('userID', 'email', 'password', 'is_active', 'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_faculty', 'is_student')  
+    list_display = ('userID', 'email', 'password', 'is_active', 'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_faculty', 'is_student')
     search_fields = ('userID', 'email')
 
 class FacultyAdmin(admin.ModelAdmin):
-    list_display = ('facultyID', 'name', 'title', 'department')
-    search_fields = ('facultyID', 'title', 'department')
+    list_display = ('facultyID', 'name', 'title', 'department', 'user')
+    search_fields = ('facultyID', 'name', 'title', 'department')
+    list_filter = ('department',)
 
 class ManuscriptAdmin(admin.ModelAdmin):
-    list_display = ('manuscriptID', 'title', 'description', 'pdf', 'created_at')
-    search_fields = ('title', 'description')
+    list_display = (
+        'manuscriptID', 'title', 'user', 'status', 'visibility',
+        'allow_download', 'department', 'program', 'year_completed',
+        'application', 'approved_at', 'published_at', 'created_at',
+    )
+    search_fields = ('title', 'description', 'keywords', 'department', 'program', 'user__email')
+    list_filter = ('status', 'visibility', 'allow_download', 'year_completed', 'department')
+    readonly_fields = ('status', 'approved_at', 'published_at')
+
+    actions = ['approve_selected', 'reject_selected', 'request_revision_selected']
+
+    @admin.action(description='Approve selected manuscripts for the repository')
+    def approve_selected(self, request, queryset):
+        for manuscript in queryset:
+            record_manuscript_review(manuscript, 'approved', request.user)
+        self.message_user(request, f'{queryset.count()} manuscript(s) approved.')
+
+    @admin.action(description='Reject selected manuscripts')
+    def reject_selected(self, request, queryset):
+        for manuscript in queryset:
+            record_manuscript_review(manuscript, 'rejected', request.user)
+        self.message_user(request, f'{queryset.count()} manuscript(s) rejected.')
+
+    @admin.action(description='Request revision for selected manuscripts')
+    def request_revision_selected(self, request, queryset):
+        for manuscript in queryset:
+            record_manuscript_review(manuscript, 'revision_required', request.user)
+        self.message_user(request, f'{queryset.count()} manuscript(s) marked for revision.')
 
 class ApplicationDefenseAdmin(admin.ModelAdmin):
     list_display = (
-        'applicationID', 'user', 'department', 'lead_researcher', 'lead_contactno',
+        'applicationID', 'defense_type', 'user', 'department', 'lead_researcher', 'lead_contactno',
         'co_researcher', 'co_researcher1', 'co_researcher2', 'co_researcher3', 'co_researcher4',
         'research_title', 'datetime_defense', 'place_defense',
         'panel_chair', 'adviser', 'panel1', 'panel2', 'panel3',
@@ -25,6 +55,7 @@ class ApplicationDefenseAdmin(admin.ModelAdmin):
         'department', 'lead_researcher', 'research_title',
         'panel_chair', 'adviser', 'panel1', 'panel2', 'panel3', 'documenter'
     )
+    list_filter = ('defense_type', 'department')
 
 class PanelApplicationAdmin(admin.ModelAdmin):
     list_display = (
@@ -38,9 +69,16 @@ class PanelApplicationAdmin(admin.ModelAdmin):
     )
 
 class SubmissionReviewAdmin(admin.ModelAdmin):
-    list_display = ('reviewID', 'reviewer', 'content_type', 'object_id', 'related_object', 'comments', 'status', 'reviewed_at')
-    search_fields = ('reviewer__name', 'application_defense__research_title', 'panel_application__research_title')
+    list_display = (
+        'reviewID', 'reviewer', 'reviewed_by', 'content_type', 'object_id',
+        'related_object', 'comments', 'status', 'reviewed_at'
+    )
+    search_fields = (
+        'reviewer__name', 'reviewed_by__email',
+        'application_defense__research_title', 'panel_application__research_title',
+    )
     list_filter = ('status', 'reviewed_at')
+    readonly_fields = ('reviewed_at',)
 
 admin.site.register(UserAccount, UserAccountAdmin)
 admin.site.register(Faculty, FacultyAdmin)
