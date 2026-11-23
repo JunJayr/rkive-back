@@ -3,30 +3,103 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import ApplicationDefense, Faculty, Manuscript, PanelApplication, SubmissionReview
+from .models import ApplicationDefense, AuditLog, Faculty, Manuscript, PanelApplication, SubmissionReview
 
 
 REVIEW_DECISIONS = {'approved', 'rejected', 'revision_required'}
 PRIVILEGED_ROLES = ('is_staff', 'is_superuser')
+ACCOUNT_TYPES = ('superadmin', 'admin', 'department_head', 'faculty', 'student')
+LEGACY_ACCOUNT_ALIASES = {
+    'panel': 'faculty',
+    'user': 'student',
+    'headdept': 'department_head',
+    'head_department': 'department_head',
+}
+
+
+def _is_active_user(user):
+    return bool(
+        user
+        and getattr(user, 'is_authenticated', False)
+        and getattr(user, 'is_active', False)
+    )
+
+
+def is_superadmin(user):
+    """System owner: full control, exceptional/audited interventions only."""
+    return _is_active_user(user) and bool(getattr(user, 'is_superuser', False))
+
+
+def is_research_admin(user):
+    """Academic operations coordinator (not system owner)."""
+    return _is_active_user(user) and bool(getattr(user, 'is_staff', False)) and not bool(getattr(user, 'is_superuser', False))
+
+
+def can_administer_academics(user):
+    """Academic operations: schedules, metadata, monitoring, manuscript publication admin."""
+    return is_superadmin(user) or is_research_admin(user)
+
+
+def can_manage_system(user):
+    """System/security/privileged-account control."""
+    return is_superadmin(user)
 
 
 def is_privileged_user(user):
-    """Return True for admin roles (staff/superuser)."""
+    """Back-compat helper: any administrative/system role."""
     if not user or not getattr(user, 'is_authenticated', False):
         return False
+    return bool(getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
 
-    return any(bool(getattr(user, role, False)) for role in PRIVILEGED_ROLES)
+
+def normalize_account_type(value):
+    value = (value or '').strip().lower()
+    return LEGACY_ACCOUNT_ALIASES.get(value, value)
 
 
 def get_account_type(user):
-    """Simplified account type: admin, panel, or student."""
+    """Canonical account type with system > department > faculty > user precedence."""
     if not user or not getattr(user, 'is_authenticated', False):
         return None
-    if is_privileged_user(user):
+    if bool(getattr(user, 'is_superuser', False)):
+        return 'superadmin'
+    if bool(getattr(user, 'is_staff', False)):
         return 'admin'
+    if (
+        bool(getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
+        and not bool(getattr(user, 'is_staff', False))
+    ):
+        return 'department_head'
     if bool(getattr(user, 'is_faculty', False)):
-        return 'panel'
+        return 'faculty'
     return 'student'
+
+
+def log_audit(actor, action, target=None, summary='', metadata=None, request=None):
+    """Record an administrative/security event."""
+    try:
+        target_type = ''
+        target_id = ''
+        if target is not None:
+            target_type = f'{target._meta.app_label}.{target._meta.model_name}'
+            pk = getattr(target, 'pk', None)
+            target_id = '' if pk is None else str(pk)
+        ip_address = None
+        if request is not None:
+            xff = (request.META.get('HTTP_X_FORWARDED_FOR') or '').split(',')[0].strip()
+            ip_address = xff or request.META.get('REMOTE_ADDR') or None
+        return AuditLog.objects.create(
+            actor=actor if getattr(actor, 'is_authenticated', False) else None,
+            action=(action or '')[:120],
+            target_type=target_type[:120],
+            target_id=target_id[:64],
+            summary=summary or '',
+            metadata=metadata or {},
+            ip_address=ip_address,
+        )
+    except Exception:
+        # Audit logging must never break the main request path.
+        return None
 
 
 def get_faculty_profile(user):
@@ -60,12 +133,25 @@ def _application_faculty_ids(obj):
     }
 
 
-def can_review_application(user, obj):
-    """Faculty member assigned to the application, or privileged staff."""
-    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
+def get_application_committee_chair_id(obj):
+    return getattr(obj, 'panel_chair_id', None)
+
+
+def is_committee_chair_for(user, obj):
+    faculty = get_faculty_profile(user)
+    chair_id = get_application_committee_chair_id(obj)
+    return bool(faculty and chair_id and faculty.facultyID == chair_id)
+
+
+def can_review_application(user, obj, allow_exceptional=False):
+    """Assigned faculty may review; Superadmin may perform audited exceptional intervention."""
+    if not _is_active_user(user):
         return False
-    if is_privileged_user(user):
-        return True
+    if is_superadmin(user):
+        return True if allow_exceptional else True
+    # Research Admin coordinates operations but does not make routine academic decisions.
+    if is_research_admin(user):
+        return False
     faculty = get_faculty_profile(user)
     if not faculty:
         return False
@@ -73,9 +159,13 @@ def can_review_application(user, obj):
 
 
 def get_faculty_queue(user):
-    """Nomination/defense applications and manuscripts assigned to the current faculty user."""
+    """Nomination/defense applications and manuscripts assigned to the current faculty user.
+
+    Faculty see assignments; Admin/Superadmin may monitor all operations.
+    """
     faculty = get_faculty_profile(user)
-    if not faculty and not is_privileged_user(user):
+    can_monitor = can_administer_academics(user)
+    if not faculty and not can_monitor:
         return {
             'panel_nominations': [], 'concept_defenses': [], 'proposal_defenses': [],
             'final_defenses': [], 'other_defenses': [], 'manuscripts_for_review': [],
@@ -105,6 +195,8 @@ def get_faculty_queue(user):
             'created_at': p.created_at.isoformat() if p.created_at else None,
             'latest_status': latest.status if latest else 'pending',
             'latest_comments': latest.comments if latest else '',
+            'is_committee_chair': is_committee_chair_for(user, p),
+            'can_review': can_review_application(user, p),
         }
 
     def serialize_defense(d, dtype):
@@ -121,6 +213,8 @@ def get_faculty_queue(user):
             'created_at': d.created_at.isoformat() if d.created_at else None,
             'latest_status': latest.status if latest else 'pending',
             'latest_comments': latest.comments if latest else '',
+            'is_committee_chair': is_committee_chair_for(user, d),
+            'can_review': can_review_application(user, d),
         }
 
     def serialize_manuscript(m):
@@ -135,27 +229,25 @@ def get_faculty_queue(user):
             'created_at': m.created_at.isoformat() if m.created_at else None,
             'latest_status': m.status or 'pending',
             'latest_comments': '',
-            'can_review': True,
+            'can_review': can_approve_manuscript(user, m),
         }
 
-    panels = PanelApplication.objects.select_related('adviser').filter(q).order_by('-created_at') if (faculty or is_privileged_user(user)) else PanelApplication.objects.none()
-    if is_privileged_user(user):
-        panels = PanelApplication.objects.select_related('adviser').all().order_by('-created_at')
-    defenses = ApplicationDefense.objects.select_related('adviser').filter(q).order_by('-created_at') if faculty else ApplicationDefense.objects.none()
-    if is_privileged_user(user):
-        defenses = ApplicationDefense.objects.select_related('adviser').all().order_by('-created_at')
-
-    manuscripts = Manuscript.objects.select_related(
-        'user', 'application', 'application__adviser',
-        'application__panel_chair', 'application__panel1',
-        'application__panel2', 'application__panel3',
-    ).filter(mq).order_by('-created_at') if faculty else Manuscript.objects.none()
-    if is_privileged_user(user):
+    if can_monitor:
+        panels = PanelApplication.objects.select_related('adviser', 'panel_chair').all().order_by('-created_at')
+        defenses = ApplicationDefense.objects.select_related('adviser', 'panel_chair').all().order_by('-created_at')
         manuscripts = Manuscript.objects.select_related(
             'user', 'application', 'application__adviser',
             'application__panel_chair', 'application__panel1',
             'application__panel2', 'application__panel3',
         ).all().order_by('-created_at')
+    else:
+        panels = PanelApplication.objects.select_related('adviser', 'panel_chair').filter(q).order_by('-created_at')
+        defenses = ApplicationDefense.objects.select_related('adviser', 'panel_chair').filter(q).order_by('-created_at')
+        manuscripts = Manuscript.objects.select_related(
+            'user', 'application', 'application__adviser',
+            'application__panel_chair', 'application__panel1',
+            'application__panel2', 'application__panel3',
+        ).filter(mq).order_by('-created_at')
 
     return {
         'panel_nominations': [serialize_panel(p) for p in panels[:100]],
@@ -167,15 +259,36 @@ def get_faculty_queue(user):
     }
 
 
+def get_application_reviews(obj):
+    ct = ContentType.objects.get_for_model(obj)
+    obj_id = getattr(obj, 'panelID', None) or getattr(obj, 'applicationID')
+    return SubmissionReview.objects.filter(content_type=ct, object_id=obj_id).select_related('reviewer', 'reviewed_by').order_by('-reviewed_at', '-reviewID')
+
+
+def committee_review_completeness(obj):
+    """Advisory check for committee chair coordination (does not hard-block)."""
+    reviews = list(get_application_reviews(obj))
+    assigned = _application_faculty_ids(obj)
+    reviewers = {r.reviewer_id for r in reviews if r.reviewer_id}
+    decided = [r for r in reviews if (r.status or '') in REVIEW_DECISIONS]
+    return {
+        'assigned_faculty_count': len(assigned),
+        'reviewer_faculty_count': len(reviewers & assigned),
+        'decision_count': len(decided),
+        'has_any_decision': bool(decided),
+        'all_assigned_reviewed': bool(assigned) and assigned.issubset(reviewers),
+    }
+
+
 @transaction.atomic
-def record_application_review(obj, status, actor, comments=''):
+def record_application_review(obj, status, actor, comments='', committee_decision=False):
     """Record a review decision for a PanelApplication/ApplicationDefense."""
     if status not in REVIEW_DECISIONS:
         raise ValueError('Invalid review decision.')
     reviewer = get_faculty_profile(actor)
     ct = ContentType.objects.get_for_model(obj)
     obj_id = getattr(obj, 'panelID', None) or getattr(obj, 'applicationID')
-    return SubmissionReview.objects.create(
+    review = SubmissionReview.objects.create(
         reviewer=reviewer,
         reviewed_by=actor,
         content_type=ct,
@@ -183,6 +296,9 @@ def record_application_review(obj, status, actor, comments=''):
         comments=comments or '',
         status=status,
     )
+    # committee_decision flag is carried by callers/audit metadata; SubmissionReview
+    # remains the canonical decision record for compatibility.
+    return review
 
 
 def _panel_faculty_ids(manuscript):
@@ -435,17 +551,15 @@ def can_view_manuscript(user, manuscript):
     return False
 
 
-def can_approve_manuscript(user, manuscript):
-    """Only staff/admin or a faculty member on the linked defense may decide."""
-    if (
-        not user
-        or not getattr(user, 'is_authenticated', False)
-        or not getattr(user, 'is_active', False)
-    ):
+def can_approve_manuscript(user, manuscript, allow_exceptional=False):
+    """Assigned faculty may make academic decisions; Superadmin may do audited exceptional intervention."""
+    if not _is_active_user(user):
         return False
 
-    if is_privileged_user(user):
+    if is_superadmin(user):
         return True
+    if is_research_admin(user):
+        return False
 
     faculty_profile = get_faculty_profile(user)
     if not faculty_profile or not manuscript.application_id:

@@ -51,6 +51,7 @@ class RepositoryTestsBase(APITestCase):
             research_title='Rkive Research System',
             lead_researcher='Gomer Godmalin',
             adviser=cls.faculty,
+            status='approved',
         )
 
     def setUp(self):

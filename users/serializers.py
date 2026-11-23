@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from django.contrib.contenttypes.models import ContentType
-from users.models import ApplicationDefense, PanelApplication, Faculty, SubmissionReview, Manuscript
+from users.models import ApplicationDefense, AuditLog, PanelApplication, Faculty, SubmissionReview, Manuscript
 from users.services import (
     get_adviser_name,
     get_author_names,
@@ -100,3 +100,18 @@ class FacultyAdminSerializer(serializers.ModelSerializer):
         if not u:
             return None
         return f'{u.first_name or ""} {u.last_name or ""}'.strip() or u.email
+
+
+class AuditLogSerializer(serializers.ModelSerializer):
+    actor_email = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AuditLog
+        fields = [
+            'logID', 'action', 'target_type', 'target_id', 'summary',
+            'metadata', 'ip_address', 'created_at', 'actor', 'actor_email',
+        ]
+        read_only_fields = fields
+
+    def get_actor_email(self, obj):
+        return getattr(obj.actor, 'email', None)

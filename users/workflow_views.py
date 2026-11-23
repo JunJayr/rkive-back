@@ -1,0 +1,698 @@
+"""API views for RKIVE's stateful defense workflow."""
+import os
+from datetime import datetime
+
+from django.conf import settings
+from django.http import FileResponse, Http404, JsonResponse
+from django.shortcuts import get_object_or_404
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import (
+    ApplicationDefense, DefenseSchedule, Department, Faculty, Notification,
+    OfficialTemplate, PanelApproval, PanelAssignment, SystemSetting, UserAccount,
+)
+from .services import (
+    can_administer_academics, get_account_type, get_faculty_profile,
+    is_research_admin, is_superadmin, log_audit,
+)
+from .workflow_services import (
+    DEPARTMENT_ROLES, WorkflowError, active_assignment_for_panelist,
+    assign_panelist, attach_signature, can_assign_panels, can_edit_application,
+    can_manage_department, can_manage_settings, can_submit_for_group,
+    can_view_application, confirm_schedule, find_schedule_conflicts,
+    is_department_head, notify, panelist_schedules, propose_schedule,
+    record_panel_decision, refresh_panel_lock, remove_panelist,
+    render_signed_form, respond_to_assignment, revise_application,
+    serialize_application, serialize_assignment, serialize_schedule, stage_of,
+    stage_gate, submission_blockers, unlock_panel_for_correction,
+    user_department,
+)
+
+
+def _error(message, status=400, **extra):
+    payload = {'error': message}
+    payload.update(extra)
+    return JsonResponse(payload, status=status)
+
+
+def _workflow_error_response(exc):
+    code = {'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404}.get(exc.code, 400)
+    payload = {'error': exc.message, 'code': exc.code}
+    if hasattr(exc, 'conflicts'):
+        payload['conflicts'] = exc.conflicts
+    return JsonResponse(payload, status=code)
+
+
+def _normalize_proponents(value):
+    result = []
+    if isinstance(value, str):
+        value = [value]
+    for item in value or []:
+        if isinstance(item, dict):
+            name = (item.get('name') or '').strip()
+            if not name:
+                continue
+            result.append({
+                'name': name,
+                'email': (item.get('email') or '').strip(),
+                'user': item.get('user') or None,
+            })
+        else:
+            name = str(item or '').strip()
+            if name:
+                result.append({'name': name, 'email': '', 'user': None})
+    return result
+
+
+def _sync_proponents(app, proponents):
+    app.proponents = proponents
+    for index in range(1, 6):
+        setattr(app, f'co_researcher{index}' if index > 1 else 'co_researcher', '')
+    for index, item in enumerate(proponents):
+        name = item.get('name', '')
+        field = 'co_researcher' if index == 0 else f'co_researcher{index}'
+        if index < 5:
+            setattr(app, field, name)
+        else:
+            current = app.co_researcher4 or ''
+            app.co_researcher4 = (current + '; ' + name).strip('; ')
+
+
+_APPLICATION_FIELDS = (
+    'department', 'research_title', 'lead_researcher', 'lead_contactno',
+    'datetime_defense', 'place_defense', 'documenter',
+)
+
+
+def _apply_application_fields(app, data, actor=None):
+    for field in _APPLICATION_FIELDS:
+        if field in data:
+            setattr(app, field, data.get(field) or '')
+    for field in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
+        if field in data:
+            value = data.get(field)
+            setattr(app, f'{field}_id', int(value) if str(value or '').isdigit() else None)
+    if 'proponents' in data:
+        _sync_proponents(app, _normalize_proponents(data.get('proponents')))
+    if 'form_data' in data and isinstance(data.get('form_data'), dict):
+        app.form_data = data['form_data']
+    return app
+
+
+class ApplicationListCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        qs = ApplicationDefense.objects.select_related(
+            'user', 'adviser', 'panel_chair', 'panel1', 'panel2', 'panel3',
+        ).order_by('-created_at', '-applicationID')
+        stage = (request.GET.get('stage') or '').strip()
+        if stage:
+            qs = qs.filter(defense_type=stage)
+        scope = (request.GET.get('scope') or 'mine').strip()
+        if scope == 'mine':
+            ids = [a.applicationID for a in qs if can_view_application(user, a)]
+            qs = qs.filter(applicationID__in=ids)
+        elif scope == 'department':
+            if not is_department_head(user) and not is_superadmin(user):
+                return _error('Department scope is restricted to Department Heads.', 403)
+            qs = qs.filter(department__iexact=user_department(user))
+        elif scope == 'all':
+            if not can_administer_academics(user) and not is_department_head(user):
+                return _error('Not authorized to list all applications.', 403)
+            if is_department_head(user) and not is_superadmin(user):
+                qs = qs.filter(department__iexact=user_department(user))
+        return Response([serialize_application(a, user, include_history=False) for a in qs[:200]])
+
+    def post(self, request):
+        data = request.data
+        stage = (data.get('stage') or data.get('defense_type') or 'concept').strip().lower()
+        if stage not in ('concept', 'proposal', 'final'):
+            return _error('stage must be concept, proposal or final.')
+        app = ApplicationDefense(
+            user=request.user, defense_type=stage, status='draft',
+            department=(data.get('department') or '').strip(),
+            research_title=(data.get('research_title') or '').strip(),
+        )
+        gate = stage_gate(app)
+        if not gate['satisfied']:
+            return _error(gate['message'], 403, code='stage_gate', gate=gate)
+        if not (app.research_title or '').strip():
+            return _error('research_title is required.')
+        _apply_application_fields(app, data, request.user)
+        app.save()
+        member_ids = data.get('group_member_ids') or []
+        if isinstance(member_ids, (int, str)):
+            member_ids = [member_ids]
+        for member_id in member_ids:
+            target = UserAccount.objects.filter(userID=member_id).first()
+            if target:
+                app.group_members.add(target)
+        app.group_members.add(request.user)
+        log_audit(request.user, 'application.created', target=app,
+                  summary=f'Created {stage} defense application.',
+                  metadata={'application_id': app.applicationID, 'stage': stage}, request=request)
+        return Response(serialize_application(app, request.user), status=201)
+
+
+class ApplicationDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def _get(self, application_id):
+        return get_object_or_404(
+            ApplicationDefense.objects.select_related(
+                'user', 'adviser', 'panel_chair', 'panel1', 'panel2', 'panel3',
+            ), applicationID=application_id,
+        )
+
+    def get(self, request, application_id):
+        app = self._get(application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this application.', 403)
+        return Response(serialize_application(app, request.user))
+
+    def patch(self, request, application_id):
+        app = self._get(application_id)
+        if not can_edit_application(request.user, app):
+            return _error('You may not edit this application in its current state.', 403)
+        _apply_application_fields(app, request.data, request.user)
+        app.save()
+        log_audit(request.user, 'application.updated', target=app,
+                  summary='Updated defense application details.', request=request)
+        return Response(serialize_application(app, request.user))
+
+
+class ApplicationSubmitView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_submit_for_group(request.user, app):
+            return _error('Only a member of the research group may submit this application.', 403,
+                          code='forbidden')
+        reasons = submission_blockers(app)
+        if reasons:
+            return _error('Application is not ready to submit.', 409, code='panel_not_ready', reasons=reasons)
+        from django.utils import timezone
+        app.status = 'submitted'
+        app.submitted_at = timezone.now()
+        app.panel_locked = True
+        app.decision_reason = ''
+        app.save(update_fields=['status', 'submitted_at', 'panel_locked', 'decision_reason'])
+        log_audit(request.user, 'application.submitted', target=app,
+                  summary=f'Submitted {stage_of(app)} defense application.',
+                  metadata={'attempt': app.current_attempt}, request=request)
+        for assignment in app.panel_assignments.filter(is_active=True, attempt=app.current_attempt):
+            if assignment.panelist and assignment.panelist.user:
+                notify(assignment.panelist.user, 'Defense application for review',
+                       f'{app.research_title or "A defense application"} is ready for your review.',
+                       'application_review', '/panel',
+                       {'application_id': app.applicationID})
+        return Response(serialize_application(app, request.user))
+
+
+class ApplicationReviseView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_submit_for_group(request.user, app) and not can_manage_department(request.user, app.department):
+            return _error('Not authorized to revise this application.', 403)
+        try:
+            revise_application(app, request.user)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_application(app, request.user))
+
+
+class PanelAssignmentView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def _load(self, application_id):
+        return get_object_or_404(ApplicationDefense, applicationID=application_id)
+
+    def get(self, request, application_id):
+        app = self._load(application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this application.', 403)
+        data = serialize_application(app, request.user)
+        return Response({
+            'application_id': app.applicationID,
+            'panel': data['panel'],
+            'panel_history': data['panel_history'],
+            'panel_locked': app.panel_locked,
+            'panel_readiness': data['panel_readiness'],
+            'permissions': data['permissions'],
+        })
+
+    def post(self, request, application_id):
+        app = self._load(application_id)
+        if not can_assign_panels(request.user, app):
+            return _error('Only the Department Head for this department may assign panelists.', 403)
+        faculty_id = request.data.get('faculty_id') or request.data.get('panelist_id')
+        faculty = Faculty.objects.filter(facultyID=faculty_id).first()
+        if not faculty:
+            return _error('A valid faculty member is required.')
+        position = request.data.get('position') or 'extra'
+        replace_id = request.data.get('replace_assignment_id') or None
+        # A locked panel must be unlocked explicitly by the Department Head via
+        # the correction endpoint; clients cannot bypass the lock with a flag.
+        try:
+            assignment = assign_panelist(
+                app, faculty, position, request.user,
+                replace_assignment=replace_id, correction=False,
+            )
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        data = serialize_application(app, request.user)
+        return Response({'assignment': serialize_assignment(assignment), **data}, status=201)
+
+
+class PanelAssignmentRemoveView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request, application_id, assignment_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_assign_panels(request.user, app):
+            return _error('Only the Department Head for this department may remove panelists.', 403)
+        try:
+            remove_panelist(app, assignment_id, request.user, correction=False)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_application(app, request.user))
+
+
+class PanelCorrectionUnlockView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_assign_panels(request.user, app):
+            return _error('Only the Department Head for this department may correct panel assignments.', 403)
+        try:
+            unlock_panel_for_correction(app, request.user)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_application(app, request.user))
+
+
+class PanelInvitationListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        faculty = get_faculty_profile(request.user)
+        if not faculty:
+            return Response([])
+        qs = PanelAssignment.objects.filter(
+            panelist=faculty, is_active=True, response='pending',
+        ).select_related('application').order_by('-created_at')
+        result = []
+        for assignment in qs:
+            app = assignment.application
+            result.append({
+                **serialize_assignment(assignment),
+                'can_respond': True,
+                'application': {
+                    'application_id': app.applicationID,
+                    'stage': stage_of(app),
+                    'research_title': app.research_title,
+                    'lead_researcher': app.lead_researcher,
+                    'department': app.department,
+                    'status': app.status,
+                    'attempt': app.current_attempt,
+                },
+            })
+        return Response(result)
+
+
+class PanelAssignmentRespondView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, assignment_id):
+        assignment = get_object_or_404(PanelAssignment, assignmentID=assignment_id)
+        decision = (request.data.get('decision') or request.data.get('response') or '').strip().lower()
+        if decision not in ('accept', 'decline', 'accepted', 'declined'):
+            return _error('decision must be accept or decline.')
+        try:
+            respond_to_assignment(
+                assignment, request.user,
+                accept=decision in ('accept', 'accepted'),
+                reason=request.data.get('reason') or '',
+            )
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response({
+            'assignment': serialize_assignment(assignment),
+            'application': serialize_application(assignment.application, request.user),
+        })
+
+
+class ApplicationSignatureView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser)
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        try:
+            approval = attach_signature(app, request.user, request.FILES.get('signature'))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response({
+            'message': 'Signature attached to your approval for this application.',
+            'approval': {
+                'approval_id': approval.approvalID,
+                'has_signature': bool(approval.signature),
+                'status': approval.status,
+            },
+        }, status=201)
+
+
+class PanelApprovalSignatureView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, approval_id):
+        approval = get_object_or_404(PanelApproval, approvalID=approval_id)
+        if not approval.signature:
+            raise Http404('No signature attached.')
+        if not can_view_application(request.user, approval.application):
+            return _error('You do not have access to this signature.', 403)
+        return FileResponse(
+            approval.signature.open('rb'),
+            content_type='application/octet-stream',
+            filename=os.path.basename(approval.signature.name),
+        )
+
+
+class ApplicationDecisionView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser)
+
+    def post(self, request, application_id, decision):
+        app = get_object_or_404(
+            ApplicationDefense.objects.select_related('user'), applicationID=application_id,
+        )
+        if decision not in ('approve', 'reject', 'revision'):
+            return _error('Unsupported decision.', 404)
+        status = {'approve': 'approved', 'reject': 'rejected', 'revision': 'revision_required'}[decision]
+        try:
+            approval, updated = record_panel_decision(
+                app, request.user, status,
+                comments=request.data.get('comments') or '',
+                reason=request.data.get('reason') or '',
+                file_obj=request.FILES.get('signature'),
+            )
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response({
+            'message': f'Application {status}.',
+            'approval': {
+                'approval_id': approval.approvalID,
+                'status': approval.status,
+                'has_signature': bool(approval.signature),
+            },
+            'application': serialize_application(updated, request.user),
+        })
+
+
+class ApplicationFormView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this signed form.', 403)
+        try:
+            path, count = render_signed_form(app)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        response = FileResponse(open(path, 'rb'), content_type=(
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        ))
+        response['Content-Disposition'] = (
+            f'inline; filename="defense_application_{app.applicationID}_attempt_{app.current_attempt}.docx"'
+        )
+        response['X-Signature-Count'] = str(count)
+        response['Cache-Control'] = 'no-store'
+        return response
+
+
+class ApplicationScheduleView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def _authorize(self, user, app):
+        return (
+            can_administer_academics(user)
+            or can_manage_department(user, app.department)
+            or (get_faculty_profile(user) is not None
+                and active_assignment_for_panelist(app, get_faculty_profile(user)) is not None)
+        )
+
+    def get(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this schedule.', 403)
+        schedule = app.schedules.filter(is_active=True).order_by('-scheduleID').first()
+        if not schedule:
+            return Response(None)
+        conflicts = find_schedule_conflicts(
+            app, schedule.defense_date, schedule.start_time, schedule.end_time,
+            exclude_schedule_id=schedule.scheduleID,
+        )
+        return Response(serialize_schedule(schedule, conflicts))
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not self._authorize(request.user, app):
+            return _error('You are not authorized to schedule this defense.', 403)
+        try:
+            schedule, conflicts = propose_schedule(
+                app, request.data, request.user,
+                schedule_id=request.data.get('schedule_id') or None,
+            )
+        except (WorkflowError, ValueError) as exc:
+            if isinstance(exc, WorkflowError):
+                return _workflow_error_response(exc)
+            return _error(str(exc))
+        payload = serialize_schedule(schedule, conflicts)
+        payload['message'] = (
+            'Schedule proposed with conflicts.' if conflicts else 'Schedule proposed successfully.'
+        )
+        return Response(payload, status=201)
+
+
+class ScheduleConfirmView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, schedule_id):
+        schedule = get_object_or_404(DefenseSchedule, scheduleID=schedule_id)
+        if not (
+            can_administer_academics(request.user)
+            or can_manage_department(request.user, schedule.application.department)
+        ):
+            return _error('You are not authorized to confirm this schedule.', 403)
+        try:
+            confirmed = confirm_schedule(schedule, request.user)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_schedule(confirmed))
+
+
+class PanelScheduleView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not (getattr(request.user, 'is_faculty', False) or can_administer_academics(request.user)):
+            return _error('Faculty access required.', 403)
+        return Response(panelist_schedules(request.user))
+
+
+class NotificationListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        qs = request.user.notifications.all()[:100]
+        return Response([{
+            'notification_id': n.notificationID,
+            'category': n.category,
+            'title': n.title,
+            'message': n.message,
+            'link': n.link,
+            'metadata': n.metadata,
+            'is_read': n.is_read,
+            'created_at': n.created_at.isoformat() if n.created_at else None,
+        } for n in qs])
+
+
+class NotificationReadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, notification_id):
+        notification = get_object_or_404(Notification, notificationID=notification_id,
+                                         recipient=request.user)
+        notification.is_read = True
+        notification.save(update_fields=['is_read'])
+        return Response({'message': 'Notification marked as read.'})
+
+
+class DepartmentListCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response([{
+            'department_id': d.departmentID, 'name': d.name, 'code': d.code,
+        } for d in Department.objects.all()])
+
+    def post(self, request):
+        if not is_superadmin(request.user):
+            return _error('Only a Superadmin may manage departments.', 403)
+        name = (request.data.get('name') or '').strip()
+        if not name:
+            return _error('name is required.')
+        if Department.objects.filter(name__iexact=name).exists():
+            return _error('A department with that name already exists.')
+        obj = Department.objects.create(name=name, code=(request.data.get('code') or '').strip())
+        log_audit(request.user, 'department.create', target=obj,
+                  summary=f'Created department {name}.', request=request)
+        return Response({'department_id': obj.departmentID, 'name': obj.name, 'code': obj.code}, status=201)
+
+
+class DepartmentDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, department_id):
+        if not is_superadmin(request.user):
+            return _error('Only a Superadmin may manage departments.', 403)
+        obj = get_object_or_404(Department, departmentID=department_id)
+        if 'name' in request.data:
+            obj.name = (request.data.get('name') or '').strip() or obj.name
+        if 'code' in request.data:
+            obj.code = (request.data.get('code') or '').strip()
+        obj.save()
+        log_audit(request.user, 'department.update', target=obj,
+                  summary=f'Updated department {obj.name}.', request=request)
+        return Response({'department_id': obj.departmentID, 'name': obj.name, 'code': obj.code})
+
+    def delete(self, request, department_id):
+        if not is_superadmin(request.user):
+            return _error('Only a Superadmin may manage departments.', 403)
+        obj = get_object_or_404(Department, departmentID=department_id)
+        name = obj.name
+        obj.delete()
+        log_audit(request.user, 'department.delete', summary=f'Deleted department {name}.',
+                  metadata={'department_id': department_id}, request=request)
+        return Response({'message': 'Department deleted.'})
+
+
+class SettingsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not can_manage_settings(request.user):
+            return _error('Admin or Superadmin access required.', 403)
+        return Response({s.key: s.value for s in SystemSetting.objects.all()})
+
+    def put(self, request):
+        if not can_manage_settings(request.user):
+            return _error('Admin or Superadmin access required.', 403)
+        if not isinstance(request.data, dict):
+            return _error('Invalid settings payload.')
+        updated = {}
+        for key, value in request.data.items():
+            setting, _ = SystemSetting.objects.get_or_create(key=key)
+            setting.value = str(value)
+            setting.updated_by = request.user
+            setting.save()
+            updated[key] = setting.value
+        log_audit(request.user, 'settings.updated', summary='Updated shared RKIVE settings.',
+                  metadata={'keys': sorted(updated)}, request=request)
+        return Response(updated)
+
+
+class OfficialTemplateListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not can_manage_settings(request.user):
+            return _error('Admin or Superadmin access required.', 403)
+        return Response([{
+            'code': t.code,
+            'name': t.name,
+            'form_number': t.form_number,
+            'revision': t.revision,
+            'effective_date': t.effective_date.isoformat() if t.effective_date else None,
+            'file': t.file.name if t.file else None,
+            'is_active': t.is_active,
+            'updated_at': t.updated_at.isoformat() if t.updated_at else None,
+        } for t in OfficialTemplate.objects.all()])
+
+
+class OfficialTemplateDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser)
+
+    def patch(self, request, code):
+        if not can_manage_settings(request.user):
+            return _error('Admin or Superadmin access required.', 403)
+        template = get_object_or_404(OfficialTemplate, code=code)
+        for field in ('name', 'form_number', 'revision'):
+            if field in request.data:
+                setattr(template, field, (request.data.get(field) or '').strip())
+        if 'effective_date' in request.data:
+            value = request.data.get('effective_date')
+            try:
+                template.effective_date = datetime.strptime(value, '%Y-%m-%d').date() if value else None
+            except ValueError:
+                return _error('effective_date must be YYYY-MM-DD.')
+        if 'is_active' in request.data:
+            template.is_active = str(request.data.get('is_active')).lower() in ('1', 'true', 'yes')
+        file_obj = request.FILES.get('file')
+        if file_obj:
+            if not (file_obj.name or '').lower().endswith('.docx'):
+                return _error('Official template must be a .docx file.')
+            template.file.save(file_obj.name, file_obj, save=False)
+        template.updated_by = request.user
+        template.save()
+        log_audit(request.user, 'template.updated', target=template,
+                  summary=f'Updated official template {template.code}.',
+                  metadata={'form_number': template.form_number, 'revision': template.revision,
+                            'file': template.file.name if template.file else None}, request=request)
+        return Response({
+            'code': template.code, 'name': template.name,
+            'form_number': template.form_number, 'revision': template.revision,
+            'file': template.file.name if template.file else None,
+        })
+
+
+class WorkflowStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .workflow import get_workflow_config
+        stages = []
+        apps = ApplicationDefense.objects.filter(user=request.user)
+        for item in get_workflow_config()['defense_stages']:
+            key = item['key']
+            stage_apps = [a for a in apps if stage_of(a) == key]
+            latest = max(stage_apps, key=lambda a: (a.created_at, a.applicationID)) if stage_apps else None
+            stages.append({
+                'key': key,
+                'label': item['label'],
+                'requires': item['requires'],
+                'available': all(
+                    any(stage_of(a) == req and a.status == 'approved' for a in apps)
+                    for req in item['requires']
+                ),
+                'status': latest.status if latest else None,
+                'application_id': latest.applicationID if latest else None,
+            })
+        return Response({
+            'stages': stages,
+            'account_type': get_account_type(request.user),
+            'can_manage_system': is_superadmin(request.user),
+            'can_manage_settings': can_manage_settings(request.user),
+            'can_assign_panels': is_department_head(request.user) or is_superadmin(request.user),
+        })

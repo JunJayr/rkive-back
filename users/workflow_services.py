@@ -1,0 +1,1299 @@
+"""Stateful defense-workflow services.
+
+This module layers the sequential Concept -> Proposal -> Final -> Manuscript
+workflow, panel assignment/acceptance, signed approvals and schedule conflict
+checks on top of the original document-generation records.
+"""
+import os
+import uuid
+from datetime import date, time
+from io import BytesIO
+
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+
+from .models import (
+    ApplicationDefense, DefenseSchedule, Department, Faculty, Notification,
+    OfficialTemplate, PanelApproval, PanelAssignment, SubmissionReview,
+    SystemSetting, UserAccount,
+)
+from .services import (
+    get_account_type, get_faculty_profile, is_research_admin, is_superadmin,
+    log_audit, record_application_review,
+)
+from .workflow import DEFAULT_DEFENSE_STAGES
+
+STAGE_ORDER = ['concept', 'proposal', 'final', 'manuscript']
+STAGE_LABELS = {
+    'concept': 'Concept Defense',
+    'proposal': 'Proposal Defense',
+    'final': 'Final Defense',
+    'manuscript': 'Manuscript Publication',
+}
+DEPARTMENT_HEAD_TYPES = {'department_head'}
+DEPARTMENT_ROLES = {'student', 'faculty', 'panel'}
+SIGNATURE_SLOTS = ('panel_chair', 'adviser', 'panel1', 'panel2', 'panel3')
+
+
+class WorkflowError(Exception):
+    """A user-facing workflow rule violation (mapped to HTTP 400/403/409)."""
+
+    def __init__(self, message, code='invalid'):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def _normalize(value):
+    return (value or '').strip().casefold()
+
+
+def user_department(user):
+    """Effective department for scoping, from the account or faculty profile."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return ''
+    direct = (getattr(user, 'department', '') or '').strip()
+    if direct:
+        return direct.casefold()
+    faculty = get_faculty_profile(user)
+    return (getattr(faculty, 'department', '') or '').strip().casefold()
+
+
+def is_department_head(user):
+    return bool(
+        user
+        and getattr(user, 'is_authenticated', False)
+        and getattr(user, 'is_active', False)
+        and (getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
+        and not getattr(user, 'is_superuser', False)
+        and not getattr(user, 'is_staff', False)
+    )
+
+
+def can_manage_settings(user):
+    """Admin and Superadmin manage shared ISO numbers/templates."""
+    return is_superadmin(user) or is_research_admin(user)
+
+
+def can_create_department_accounts(user):
+    return is_superadmin(user) or is_department_head(user)
+
+
+def can_manage_department(user, department):
+    if is_superadmin(user):
+        return True
+    return is_department_head(user) and bool(user_department(user)) and (
+        user_department(user) == _normalize(department)
+    )
+
+
+def full_name(user):
+    if not user:
+        return ''
+    return f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
+
+
+def _author_names(app):
+    names = [app.lead_researcher]
+    for item in (app.proponents or []):
+        names.append(item.get('name') if isinstance(item, dict) else item)
+    for field in ('co_researcher', 'co_researcher1', 'co_researcher2', 'co_researcher3', 'co_researcher4'):
+        names.append(getattr(app, field, None))
+    names.extend([full_name(app.user), getattr(app.user, 'email', None)])
+    return {_normalize(n) for n in names if n}
+
+
+def is_group_member(user, app):
+    """Group ownership: creator, explicit member, or a matching proponent."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if app.user_id == user.userID:
+        return True
+    if app.group_members.filter(userID=user.userID).exists():
+        return True
+    names = _author_names(app)
+    mine = {_normalize(full_name(user)), _normalize(getattr(user, 'email', None))}
+    return bool(names & mine - {''})
+
+
+def can_view_application(user, app):
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if is_superadmin(user) or is_research_admin(user):
+        return True
+    if is_group_member(user, app):
+        return True
+    if can_manage_department(user, app.department):
+        return True
+    faculty = get_faculty_profile(user)
+    if faculty and active_assignment_for_panelist(app, faculty):
+        return True
+    # Assigned adviser/chair on legacy records.
+    ids = {
+        app.adviser_id, app.panel_chair_id, app.panel1_id,
+        app.panel2_id, app.panel3_id,
+    }
+    return bool(faculty and faculty.facultyID in ids)
+
+
+def can_edit_application(user, app):
+    if app.status in ('submitted', 'pending', 'approved'):
+        return False
+    if is_superadmin(user):
+        return True
+    if is_group_member(user, app):
+        return True
+    return can_manage_department(user, app.department)
+
+
+def can_submit_for_group(user, app):
+    return is_group_member(user, app)
+
+
+def can_assign_panels(user, app):
+    if app.status in ('submitted', 'pending', 'approved'):
+        return False
+    return can_manage_department(user, app.department)
+
+
+def stage_of(app):
+    return (getattr(app, 'defense_type', '') or 'concept').strip().lower()
+
+
+def active_assignments(app, include_adviser=True):
+    qs = app.panel_assignments.filter(attempt=app.current_attempt, is_active=True)
+    if not include_adviser:
+        qs = qs.exclude(position='adviser')
+    return qs.select_related('panelist', 'panelist__user')
+
+
+def active_assignment_for_panelist(app, faculty):
+    if not faculty:
+        return None
+    return active_assignments(app).filter(panelist=faculty).first()
+
+
+# ---------------------------------------------------------------------------
+# Stage sequencing and submission rules
+# ---------------------------------------------------------------------------
+def approved_stages(user, app):
+    """Stages approved by this research group (legacy records included)."""
+    approved = set()
+    title = (app.research_title or '').strip()
+    qs = ApplicationDefense.objects.filter(user=app.user)
+    if title:
+        qs = qs.filter(Q(research_title__iexact=title) | Q(research_title__icontains=title))
+    for defense in qs.filter(status='approved'):
+        approved.add(stage_of(defense))
+
+    ct = None
+    try:
+        from django.contrib.contenttypes.models import ContentType
+        ct = ContentType.objects.get(app_label='users', model='applicationdefense')
+    except Exception:
+        pass
+    if ct is not None:
+        legacy_ids = set(qs.filter(status='draft').values_list('applicationID', flat=True))
+        for row in SubmissionReview.objects.filter(
+            content_type=ct, object_id__in=legacy_ids, status='approved'
+        ).values_list('object_id', flat=True):
+            legacy = qs.filter(applicationID=row).first()
+            if legacy:
+                approved.add(stage_of(legacy))
+    return approved
+
+
+def stage_gate(app):
+    stage = stage_of(app)
+    done = approved_stages(app.user, app)
+    prerequisites = []
+    for item in DEFAULT_DEFENSE_STAGES:
+        if item['key'] == stage:
+            prerequisites = item['requires']
+            break
+    blocked = [p for p in prerequisites if p not in done]
+    return {
+        'stage': stage,
+        'prerequisites': prerequisites,
+        'completed': sorted(done),
+        'satisfied': not blocked,
+        'missing': blocked,
+        'message': '' if not blocked else (
+            f'{STAGE_LABELS.get(blocked[0], blocked[0])} must be approved before '
+            f'{STAGE_LABELS.get(stage, stage)} can proceed.'
+        ),
+    }
+
+
+def panel_readiness(app):
+    assignments = list(active_assignments(app, include_adviser=False))
+    distinct = {a.panelist_id for a in assignments if a.panelist_id}
+    accepted = [a for a in assignments if a.response == 'accepted']
+    pending = [a for a in assignments if a.response == 'pending']
+    declined = [a for a in assignments if a.response == 'declined']
+
+    def name(a):
+        return a.panelist.name if a.panelist else 'Unknown panelist'
+
+    return {
+        'count': len(assignments),
+        'distinct_count': len(distinct),
+        'accepted': [name(a) for a in accepted],
+        'pending': [name(a) for a in pending],
+        'declined': [name(a) for a in declined],
+        'all_accepted': bool(assignments) and not pending and not declined and len(distinct) >= 3,
+    }
+
+
+def submission_blockers(app):
+    """Specific reasons displayed beside a disabled Submit Application button."""
+    reasons = []
+    if app.status in ('submitted', 'pending'):
+        reasons.append('This application has already been submitted and is under review.')
+    elif app.status == 'approved':
+        reasons.append('This application is already approved.')
+    elif app.status in ('rejected', 'revision_required'):
+        reasons.append((
+            'A revision attempt is required before resubmitting. '
+            + (app.decision_reason or '').strip()
+        ).strip())
+
+    gate = stage_gate(app)
+    if not gate['satisfied']:
+        reasons.append(gate['message'])
+
+    readiness = panel_readiness(app)
+    if readiness['distinct_count'] < 3:
+        reasons.append(
+            f'At least three distinct panelists must be assigned and accept '
+            f'(currently {readiness["distinct_count"]}).'
+        )
+    if readiness['pending']:
+        reasons.append('Pending acceptance: ' + ', '.join(readiness['pending']) + '.')
+    if readiness['declined']:
+        reasons.append('Declined: ' + ', '.join(readiness['declined']) + '. The Department Head must replace them.')
+    return reasons
+
+
+def refresh_panel_lock(app):
+    readiness = panel_readiness(app)
+    should_lock = readiness['all_accepted'] and app.status == 'draft'
+    if app.panel_locked != should_lock:
+        app.panel_locked = should_lock
+        app.save(update_fields=['panel_locked'])
+    return app.panel_locked
+
+
+# ---------------------------------------------------------------------------
+# Panel assignment / response
+# ---------------------------------------------------------------------------
+def notify(user, title, message, category='workflow', link='', metadata=None):
+    if not user or not getattr(user, 'is_authenticated', False):
+        return None
+    return Notification.objects.create(
+        recipient=user, title=title, message=message, category=category,
+        link=link, metadata=metadata or {},
+    )
+
+
+def notify_department_heads(department, title, message, link='', metadata=None):
+    heads = UserAccount.objects.filter(is_active=True, department=(department or '').strip().casefold())
+    if not heads.exists():
+        heads = UserAccount.objects.filter(is_active=True, is_department_head=True,
+                                           department__iexact=(department or '').strip())
+    for head in heads:
+        if is_department_head(head):
+            notify(head, title, message, 'panel_assignment', link, metadata)
+
+
+@transaction.atomic
+def assign_panelist(app, faculty, position, actor, replace_assignment=None, correction=False):
+    """Assign/replace a panelist. Caller must already have checked authorization."""
+    if app.status in ('submitted', 'pending', 'approved'):
+        raise WorkflowError('Panel assignments are fixed after submission for this review attempt.', 'locked')
+    if not faculty:
+        raise WorkflowError('A valid faculty member is required.', 'invalid')
+    if position not in {choice for choice, _ in PanelAssignment.POSITION_CHOICES}:
+        raise WorkflowError('Invalid panel position.', 'invalid')
+    if app.panel_locked and not correction:
+        raise WorkflowError(
+            'The panel is locked because all assigned panelists accepted. '
+            'Use the Department Head correction action before changing it.',
+            'locked',
+        )
+    if position == 'adviser':
+        raise WorkflowError('Adviser nominations use the existing adviser field and review flow.', 'invalid')
+
+    old = None
+    if replace_assignment is not None:
+        old = PanelAssignment.objects.filter(
+            assignmentID=replace_assignment, application=app,
+            attempt=app.current_attempt, is_active=True,
+        ).first()
+        if not old:
+            raise WorkflowError('The assignment to replace was not found.', 'invalid')
+        if old.position == 'adviser':
+            raise WorkflowError('Adviser assignments cannot be replaced here.', 'invalid')
+
+    existing = active_assignments(app)
+    considered = existing.exclude(assignmentID=old.assignmentID) if old else existing
+    slot = 0
+    if position == 'extra':
+        slot = max([a.slot for a in considered if a.position == 'extra'] or [0]) + 1
+    if considered.filter(position=position, panelist=faculty).exists():
+        raise WorkflowError('That faculty member is already assigned to this position.', 'duplicate')
+    if position != 'extra' and considered.filter(position=position).exclude(position='adviser').exists():
+        raise WorkflowError('That panel position is already filled.', 'duplicate')
+    if faculty.facultyID in {a.panelist_id for a in considered}:
+        raise WorkflowError('Panelists must be distinct.', 'duplicate')
+
+    assignment = PanelAssignment.objects.create(
+        application=app, panelist=faculty, position=position, slot=slot,
+        attempt=app.current_attempt, assigned_by=actor,
+        is_correction=bool(correction), response='pending',
+    )
+    if old:
+        old.is_active = False
+        old.superseded_by = assignment
+        old.save(update_fields=['is_active', 'superseded_by', 'updated_at'])
+
+    app.panel_locked = False
+    app.save(update_fields=['panel_locked'])
+    log_audit(
+        actor,
+        'application.panel_correction' if correction else 'application.panel_assignment',
+        target=app,
+        summary=f'Assigned {faculty.name} as {assignment.get_position_display()}.',
+        metadata={
+            'assignment_id': assignment.assignmentID,
+            'replaced_assignment_id': getattr(old, 'assignmentID', None),
+            'correction': bool(correction), 'attempt': app.current_attempt,
+        },
+    )
+    link_user = faculty.user
+    if link_user and getattr(link_user, 'is_active', False):
+        notify(
+            link_user, 'Defense panel assignment',
+            f'You were assigned as {assignment.get_position_display()} for '
+            f'{app.research_title or "a defense application"}. Please accept or decline.',
+            'panel_assignment', '/panel',
+            {'assignment_id': assignment.assignmentID, 'application_id': app.applicationID},
+        )
+    return assignment
+
+
+@transaction.atomic
+def remove_panelist(app, assignment_id, actor, correction=False):
+    if app.status in ('submitted', 'pending', 'approved'):
+        raise WorkflowError('Panel assignments are fixed after submission for this review attempt.', 'locked')
+    if app.panel_locked and not correction:
+        raise WorkflowError('The panel is locked; use the Department Head correction action.', 'locked')
+    assignment = PanelAssignment.objects.filter(
+        assignmentID=assignment_id, application=app,
+        attempt=app.current_attempt, is_active=True,
+    ).first()
+    if not assignment:
+        raise WorkflowError('Assignment not found.', 'invalid')
+    if assignment.position == 'adviser':
+        raise WorkflowError('Adviser assignments cannot be removed here.', 'invalid')
+    assignment.is_active = False
+    assignment.save(update_fields=['is_active', 'updated_at'])
+    app.panel_locked = False
+    app.save(update_fields=['panel_locked'])
+    log_audit(actor, 'application.panel_removed', target=app,
+              summary=f'Removed {assignment.panelist} from the panel.',
+              metadata={'assignment_id': assignment_id, 'correction': bool(correction)},
+              )
+    return assignment
+
+
+@transaction.atomic
+def unlock_panel_for_correction(app, actor):
+    if app.status in ('submitted', 'pending', 'approved'):
+        raise WorkflowError('Corrections are only available before submission.', 'locked')
+    app.panel_locked = False
+    data = dict(app.form_data or {})
+    data['panel_corrections'] = int(data.get('panel_corrections') or 0) + 1
+    app.form_data = data
+    app.save(update_fields=['panel_locked', 'form_data'])
+    log_audit(actor, 'application.panel_correction_unlock', target=app,
+              summary='Department Head unlocked the panel for correction before submission.',
+              metadata={'corrections': data['panel_corrections']},
+              )
+    return app
+
+
+@transaction.atomic
+def respond_to_assignment(assignment, user, accept, reason=''):
+    """A panelist accepts or declines their own assignment."""
+    if not assignment or not assignment.is_active:
+        raise WorkflowError('This assignment is no longer active.', 'invalid')
+    if assignment.response != 'pending':
+        raise WorkflowError('You have already responded to this assignment.', 'invalid')
+    faculty = get_faculty_profile(user)
+    if not faculty or assignment.panelist_id != faculty.facultyID:
+        raise WorkflowError('Only the assigned panelist may respond to this invitation.', 'forbidden')
+    app = assignment.application
+    if app.status in ('submitted', 'pending', 'approved'):
+        raise WorkflowError('The assignment is closed for this review attempt.', 'locked')
+    if not accept and not (reason or '').strip():
+        raise WorkflowError('A reason is required when declining an assignment.', 'reason_required')
+
+    assignment.response = 'accepted' if accept else 'declined'
+    assignment.response_reason = '' if accept else reason.strip()
+    assignment.responded_at = timezone.now()
+    assignment.save(update_fields=['response', 'response_reason', 'responded_at', 'updated_at'])
+    refresh_panel_lock(app)
+    log_audit(
+        user, 'application.panel_response', target=app,
+        summary=f'{faculty.name} {assignment.response} the panel assignment.',
+        metadata={'assignment_id': assignment.assignmentID, 'response': assignment.response},
+    )
+    notify_department_heads(
+        app.department, 'Panel invitation response',
+        f'{faculty.name} {assignment.response} an invitation for {app.research_title or "a defense"}.'
+        + (f' Reason: {assignment.response_reason}' if assignment.response_reason else ''),
+        f'/department-head/panels/{app.applicationID}',
+        {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
+    )
+    if is_group_member(app.user, app):
+        notify(app.user, 'Panel invitation response',
+               f'{faculty.name} {assignment.response} an invitation for {app.research_title or "your defense"}.',
+               'panel_assignment', f'/user/defense-application/{stage_of(app)}',
+               {'application_id': app.applicationID})
+    return assignment
+
+
+# ---------------------------------------------------------------------------
+# Signature + panel approval
+# ---------------------------------------------------------------------------
+def _safe_signature_name(faculty, app):
+    return f'{app.applicationID}_{faculty.facultyID}_{uuid.uuid4().hex[:12]}'
+
+
+def save_signature(file_obj, faculty, app):
+    if not file_obj:
+        raise WorkflowError('Choose a signature image to attach.', 'signature_required')
+    content_type = (getattr(file_obj, 'content_type', '') or '').lower()
+    name = (getattr(file_obj, 'name', '') or '').lower()
+    allowed = ('image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp')
+    if content_type and content_type not in allowed:
+        raise WorkflowError('Signature must be a PNG, JPG, GIF or WEBP image.', 'invalid')
+    if name and not name.endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
+        raise WorkflowError('Signature file must be an image.', 'invalid')
+    if getattr(file_obj, 'size', 0) > 5 * 1024 * 1024:
+        raise WorkflowError('Signature image must be 5 MB or smaller.', 'invalid')
+    ext = os.path.splitext(getattr(file_obj, 'name', '') or '')[1].lower() or '.png'
+    if ext not in ('.png', '.jpg', '.jpeg', '.gif', '.webp'):
+        ext = '.png'
+    from django.core.files.base import ContentFile
+    return ContentFile(file_obj.read(), name=f'{_safe_signature_name(faculty, app)}{ext}')
+
+
+@transaction.atomic
+def attach_signature(app, user, file_obj):
+    """Attach the signed image to *this* panelist's approval for *this* app."""
+    faculty = get_faculty_profile(user)
+    assignment = active_assignment_for_panelist(app, faculty)
+    if not assignment or assignment.response != 'accepted':
+        raise WorkflowError('Only an assigned panelist who accepted may attach a signature.', 'forbidden')
+    if app.status not in ('submitted', 'pending'):
+        raise WorkflowError('Signatures may only be attached to a submitted application.', 'locked')
+    content = save_signature(file_obj, faculty, app)
+    approval, _ = PanelApproval.objects.get_or_create(
+        application=app, panelist=faculty, attempt=app.current_attempt,
+        defaults={'assignment': assignment, 'reviewer': user, 'status': 'pending'},
+    )
+    if approval.status in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('This decision is already recorded; it cannot be changed.', 'locked')
+    approval.signature.save(content.name, content, save=True)
+    return approval
+
+
+def other_reviewers_complete(app):
+    """Adviser/chair reviews and absence of any rejection in this attempt."""
+    reviews = list(panel_reviews(app))
+    by_reviewer = {}
+    for review in reviews:
+        if review.reviewer_id and review.status:
+            by_reviewer.setdefault(review.reviewer_id, review.status)
+    for review in reviews:
+        if review.status in ('rejected', 'revision_required'):
+            return False, f'{review.reviewer.name if review.reviewer else "A reviewer"} requested changes.'
+    for faculty_id in (app.adviser_id, app.panel_chair_id):
+        if faculty_id and by_reviewer.get(faculty_id) != 'approved':
+            faculty = Faculty.objects.filter(facultyID=faculty_id).first()
+            return False, f'Waiting for {faculty.name if faculty else "a reviewer"} to approve.'
+    return True, ''
+
+
+@transaction.atomic
+def record_panel_decision(app, user, decision, comments='', reason='', file_obj=None):
+    """Approve (with signature) or reject/revise a submitted application."""
+    if decision not in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('Invalid decision.', 'invalid')
+    if app.status not in ('submitted', 'pending'):
+        raise WorkflowError('This application is not awaiting panel decisions.', 'locked')
+    faculty = get_faculty_profile(user)
+    assignment = active_assignment_for_panelist(app, faculty)
+    if not assignment or assignment.response != 'accepted':
+        raise WorkflowError('Only an assigned panelist who accepted may decide on this application.', 'forbidden')
+
+    approval, _ = PanelApproval.objects.get_or_create(
+        application=app, panelist=faculty, attempt=app.current_attempt,
+        defaults={'assignment': assignment, 'reviewer': user, 'status': 'pending'},
+    )
+    if approval.status in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('You have already recorded a decision for this attempt.', 'locked')
+
+    if decision == 'approved':
+        if file_obj is not None:
+            content = save_signature(file_obj, faculty, app)
+            approval.signature.save(content.name, content, save=False)
+        if not approval.signature:
+            raise WorkflowError('A signature is required before you can approve.', 'signature_required')
+    elif not (reason or '').strip():
+        raise WorkflowError('A reason is required for rejection or revision.', 'reason_required')
+
+    approval.status = decision
+    approval.comments = comments or ''
+    approval.reason = reason or ''
+    approval.reviewer = user
+    approval.assignment = assignment
+    approval.decided_at = timezone.now()
+    approval.save()
+
+    # Preserve the legacy generic review trail used by existing screens.
+    record_application_review(app, decision, user, comments or reason or '')
+
+    panel = list(active_assignments(app, include_adviser=False))
+    panel_ids = {a.panelist_id for a in panel if a.panelist_id}
+    decisions = {
+        p.panelist_id: p.status
+        for p in PanelApproval.objects.filter(
+            application=app, attempt=app.current_attempt,
+            panelist_id__in=panel_ids,
+        )
+    }
+    rejected = any(
+        status in ('rejected', 'revision_required')
+        for status in decisions.values()
+    ) or any(
+        r.status in ('rejected', 'revision_required')
+        for r in panel_reviews(app)
+    )
+    if rejected:
+        app.status = 'rejected'
+        app.decision_reason = (reason or comments or 'A panel member rejected the application.').strip()
+    elif panel_ids and all(decisions.get(pid) == 'approved' for pid in panel_ids):
+        complete, why = other_reviewers_complete(app)
+        if complete:
+            app.status = 'approved'
+            app.approved_at = timezone.now()
+            app.decision_reason = ''
+        else:
+            app.status = 'pending'
+            app.decision_reason = why
+    else:
+        app.status = 'pending'
+        app.decision_reason = ''
+    app.save(update_fields=['status', 'approved_at', 'decision_reason'])
+    log_audit(
+        user, 'application.panel_decision', target=app,
+        summary=f'{faculty.name} {decision} the submitted application.',
+        metadata={
+            'approval_id': approval.approvalID, 'decision': decision,
+            'signature_attached': bool(approval.signature), 'attempt': app.current_attempt,
+            'application_status': app.status,
+        },
+    )
+    message = (
+        f'{faculty.name} {decision} {app.research_title or "your defense application"}.'
+        + (f' Reason: {reason}' if reason else '')
+    )
+    notify(app.user, 'Defense application decision', message, 'application_decision',
+           f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
+    notify_department_heads(app.department, 'Defense application decision', message,
+                            f'/department-head/applications/{app.applicationID}',
+                            {'application_id': app.applicationID})
+    return approval, app
+
+
+def panel_reviews(app):
+    """Legacy reviews belonging to the current submission attempt only."""
+    from .services import get_application_reviews
+    reviews = get_application_reviews(app)
+    if app.submitted_at:
+        reviews = reviews.filter(reviewed_at__gte=app.submitted_at)
+    return reviews
+
+
+@transaction.atomic
+def revise_application(app, actor):
+    """Create a new review attempt after rejection/revision, preserving history."""
+    if app.status not in ('rejected', 'revision_required'):
+        raise WorkflowError('Only a rejected application can be revised.', 'invalid')
+    app.status = 'draft'
+    app.current_attempt += 1
+    app.submitted_at = None
+    app.approved_at = None
+    app.decision_reason = ''
+    app.panel_locked = False
+    app.save(update_fields=[
+        'status', 'current_attempt', 'submitted_at', 'approved_at',
+        'decision_reason', 'panel_locked',
+    ])
+    app.panel_assignments.filter(attempt__lt=app.current_attempt, is_active=True).update(is_active=False)
+    log_audit(actor, 'application.revised', target=app,
+              summary=f'Started review attempt {app.current_attempt}.',
+              metadata={'attempt': app.current_attempt},
+              )
+    return app
+
+
+# ---------------------------------------------------------------------------
+# Scheduling and conflicts
+# ---------------------------------------------------------------------------
+def schedule_faculty_ids(schedule):
+    app = schedule.application
+    ids = set(app.panel_assignments.filter(
+        attempt=schedule.attempt, is_active=True,
+    ).exclude(position='adviser').values_list('panelist_id', flat=True))
+    ids.update([
+        app.adviser_id, app.panel_chair_id, app.panel1_id,
+        app.panel2_id, app.panel3_id,
+    ])
+    return {pk for pk in ids if pk}
+
+
+def parse_schedule_date(value):
+    if isinstance(value, date) and not isinstance(value, bool):
+        return value
+    return date.fromisoformat(str(value))
+
+
+def parse_schedule_time(value):
+    if isinstance(value, time):
+        return value
+    text = str(value)
+    if len(text) == 5:
+        text += ':00'
+    return time.fromisoformat(text)
+
+
+def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_schedule_id=None):
+    """Confirmed defenses of assigned panelists overlapping the given range.
+
+    Back-to-back times (end == start) are deliberately not conflicts.
+    """
+    d = parse_schedule_date(defense_date)
+    start = parse_schedule_time(start_time)
+    end = parse_schedule_time(end_time)
+    if end <= start:
+        raise WorkflowError('End time must be after start time.', 'invalid')
+
+    faculty_ids = schedule_faculty_ids_for_application(app)
+    if not faculty_ids:
+        return []
+
+    queryset = DefenseSchedule.objects.filter(
+        status='confirmed', is_active=True, defense_date=d,
+        start_time__lt=end, end_time__gt=start,
+    ).exclude(application=app).select_related('application', 'created_by')
+    if exclude_schedule_id:
+        queryset = queryset.exclude(scheduleID=exclude_schedule_id)
+
+    names = dict(Faculty.objects.filter(facultyID__in=faculty_ids).values_list('facultyID', 'name'))
+    conflicts = []
+    seen = set()
+    for other in queryset:
+        overlap_ids = faculty_ids & schedule_faculty_ids(other)
+        if not overlap_ids:
+            continue
+        key = (other.scheduleID,)
+        if key in seen:
+            continue
+        seen.add(key)
+        conflicts.append({
+            'schedule_id': other.scheduleID,
+            'application_id': other.application_id,
+            'stage': other.stage or stage_of(other.application),
+            'stage_label': STAGE_LABELS.get(other.stage or stage_of(other.application), other.stage),
+            'research_title': other.application.research_title or '',
+            'lead_researcher': other.application.lead_researcher or '',
+            'group': other.application.lead_researcher or other.application.research_title or f'Group {other.application_id}',
+            'date': other.defense_date.isoformat(),
+            'start_time': other.start_time.strftime('%H:%M'),
+            'end_time': other.end_time.strftime('%H:%M'),
+            'venue_or_link': other.venue_or_link,
+            'status': other.status,
+            'conflicting_panelists': [names.get(pk, str(pk)) for pk in sorted(overlap_ids)],
+        })
+    return conflicts
+
+
+def schedule_faculty_ids_for_application(app):
+    ids = set(app.panel_assignments.filter(
+        attempt=app.current_attempt, is_active=True,
+    ).exclude(position='adviser').values_list('panelist_id', flat=True))
+    ids.update([app.adviser_id, app.panel_chair_id, app.panel1_id, app.panel2_id, app.panel3_id])
+    return {pk for pk in ids if pk}
+
+
+def serialize_schedule(schedule, conflicts=None):
+    return {
+        'schedule_id': schedule.scheduleID,
+        'application_id': schedule.application_id,
+        'stage': schedule.stage or stage_of(schedule.application),
+        'stage_label': STAGE_LABELS.get(schedule.stage or stage_of(schedule.application), schedule.stage),
+        'research_title': schedule.application.research_title or '',
+        'lead_researcher': schedule.application.lead_researcher or '',
+        'group': schedule.application.lead_researcher or schedule.application.research_title or f'Group {schedule.application_id}',
+        'date': schedule.defense_date.isoformat(),
+        'start_time': schedule.start_time.strftime('%H:%M'),
+        'end_time': schedule.end_time.strftime('%H:%M'),
+        'venue_or_link': schedule.venue_or_link,
+        'status': schedule.status,
+        'attempt': schedule.attempt,
+        'conflicts': conflicts or [],
+    }
+
+
+def panelist_schedules(user):
+    faculty = get_faculty_profile(user)
+    if not faculty:
+        return []
+    app_ids = set(ApplicationDefense.objects.filter(
+        Q(panel_assignments__panelist=faculty, panel_assignments__is_active=True)
+        | Q(adviser=faculty) | Q(panel_chair=faculty)
+        | Q(panel1=faculty) | Q(panel2=faculty) | Q(panel3=faculty)
+    ).values_list('applicationID', flat=True))
+    schedules = DefenseSchedule.objects.filter(
+        application_id__in=app_ids, is_active=True, status__in=('proposed', 'confirmed'),
+    ).select_related('application').order_by('defense_date', 'start_time')
+    result = []
+    for schedule in schedules:
+        conflicts = find_schedule_conflicts(
+            schedule.application, schedule.defense_date, schedule.start_time,
+            schedule.end_time, exclude_schedule_id=schedule.scheduleID,
+        ) if schedule.status == 'confirmed' else []
+        result.append(serialize_schedule(schedule, conflicts))
+    return result
+
+
+@transaction.atomic
+def propose_schedule(app, data, actor, schedule_id=None):
+    if app.status != 'approved':
+        raise WorkflowError('Only an approved application can be scheduled.', 'invalid')
+    if schedule_id:
+        schedule = DefenseSchedule.objects.filter(
+            scheduleID=schedule_id, application=app, is_active=True,
+        ).first()
+        if not schedule:
+            raise WorkflowError('Schedule not found.', 'invalid')
+    else:
+        schedule = DefenseSchedule(application=app, stage=stage_of(app),
+                                   attempt=app.current_attempt, created_by=actor)
+    schedule.defense_date = parse_schedule_date(data.get('date') or data.get('defense_date'))
+    schedule.start_time = parse_schedule_time(data.get('start_time'))
+    schedule.end_time = parse_schedule_time(data.get('end_time'))
+    schedule.venue_or_link = (data.get('venue_or_link') or data.get('venue') or '').strip()
+    if not schedule.venue_or_link:
+        raise WorkflowError('Venue or meeting link is required.', 'invalid')
+    if schedule.end_time <= schedule.start_time:
+        raise WorkflowError('End time must be after start time.', 'invalid')
+    if schedule.status == 'confirmed':
+        schedule.status = 'proposed'
+        schedule.confirmed_at = None
+        schedule.confirmed_by = None
+    schedule.save()
+    conflicts = find_schedule_conflicts(
+        app, schedule.defense_date, schedule.start_time, schedule.end_time,
+        exclude_schedule_id=schedule.scheduleID,
+    )
+    notify_schedule_conflicts(schedule, conflicts, actor)
+    return schedule, conflicts
+
+
+def notify_schedule_conflicts(schedule, conflicts, actor):
+    if not conflicts:
+        return
+    lines = '; '.join(
+        f'{c["stage_label"]} {c["group"]} {c["date"]} {c["start_time"]}-{c["end_time"]}'
+        for c in conflicts
+    )
+    message = f'Schedule conflict detected: {lines}'
+    faculty_ids = schedule_faculty_ids(schedule)
+    for faculty in Faculty.objects.filter(facultyID__in=faculty_ids):
+        if faculty.user and getattr(faculty.user, 'is_active', False):
+            notify(faculty.user, 'Defense schedule conflict', message, 'schedule_conflict',
+                   '/panel/schedule', {'schedule_id': schedule.scheduleID, 'conflicts': conflicts})
+    if actor and getattr(actor, 'is_authenticated', False):
+        notify(actor, 'Defense schedule conflict', message, 'schedule_conflict',
+               '/panel/schedule', {'schedule_id': schedule.scheduleID, 'conflicts': conflicts})
+    log_audit(actor, 'schedule.conflict', target=schedule, summary=message,
+              metadata={'conflicts': conflicts})
+
+
+@transaction.atomic
+def confirm_schedule(schedule, actor):
+    """Re-check conflicts at confirmation time to prevent simultaneous bookings."""
+    schedule = DefenseSchedule.objects.select_for_update().get(scheduleID=schedule.scheduleID)
+    if not schedule.is_active or schedule.status == 'cancelled':
+        raise WorkflowError('This schedule is no longer active.', 'invalid')
+    if schedule.application.status != 'approved':
+        raise WorkflowError('The application must be approved before confirmation.', 'invalid')
+    conflicts = find_schedule_conflicts(
+        schedule.application, schedule.defense_date, schedule.start_time,
+        schedule.end_time, exclude_schedule_id=schedule.scheduleID,
+    )
+    if conflicts:
+        notify_schedule_conflicts(schedule, conflicts, actor)
+        err = WorkflowError(
+            'Cannot confirm while a panelist has an overlapping confirmed defense: '
+            + '; '.join(
+                f'{c["stage_label"]} {c["group"]} on {c["date"]} '
+                f'{c["start_time"]}-{c["end_time"]}'
+                for c in conflicts
+            ),
+            'conflict',
+        )
+        err.conflicts = conflicts
+        raise err
+    schedule.status = 'confirmed'
+    schedule.confirmed_by = actor
+    schedule.confirmed_at = timezone.now()
+    schedule.save(update_fields=['status', 'confirmed_by', 'confirmed_at'])
+    log_audit(actor, 'schedule.confirmed', target=schedule,
+              summary=f'Confirmed {schedule.stage} defense on {schedule.defense_date}.',
+              metadata={'schedule_id': schedule.scheduleID})
+    return schedule
+
+
+# ---------------------------------------------------------------------------
+# Signed Word form
+# ---------------------------------------------------------------------------
+TEMPLATE_CODES = {
+    'concept': 'application',
+    'proposal': 'proposal',
+    'final': 'final',
+}
+BUILTIN_TEMPLATES = {
+    'application': 'template_application.docx',
+    'proposal': 'template_application_proposal.docx',
+    'final': 'template_application_final.docx',
+}
+
+
+def template_path_for(stage):
+    code = TEMPLATE_CODES.get((stage or '').lower(), 'application')
+    record = OfficialTemplate.objects.filter(code=code, is_active=True).first()
+    if record and record.file and os.path.exists(record.file.path):
+        return record.file.path
+    return os.path.join(settings.BASE_DIR, 'rkive', 'templates', 'word_templates', BUILTIN_TEMPLATES[code])
+
+
+def _ensure_signature_rows(path):
+    """Add signature placeholders to templates that predate the signed form."""
+    from docx import Document
+    from docx.shared import Pt
+
+    doc = Document(path)
+    if not doc.tables:
+        return
+    table = doc.tables[0]
+    text = ' '.join(cell.text for row in table.rows for cell in row.cells)
+    if '{{signature_panel_chair}}' in text:
+        return
+
+    def put(cell, value):
+        cell.text = ''
+        run = cell.paragraphs[0].add_run(value)
+        run.font.size = Pt(8)
+
+    header = table.add_row()
+    put(header.cells[0].merge(header.cells[-1]),
+        'PANELIST APPROVAL SIGNATURES (attach each approved panelist signature)')
+    row = table.add_row()
+    for index, (label, key) in enumerate((
+        ('Panel Chair', 'panel_chair'), ('Adviser', 'adviser'),
+        ('Member 1', 'panel1'), ('Member 2', 'panel2'),
+    )):
+        put(row.cells[index * 2], label)
+        put(row.cells[index * 2 + 1], '{{signature_' + key + '}}')
+    row = table.add_row()
+    put(row.cells[0], 'Member 3')
+    put(row.cells[1], '{{signature_panel3}}')
+    put(row.cells[2], 'Additional Panelists')
+    put(row.cells[3], '{{signature_extra}}')
+    doc.save(path)
+
+
+def render_application_preview(user, data, stage, application_id=None):
+    """Render the student's unsigned application preview (DOCX or PDF).
+
+    Existing endpoints keep their original response contract: a PDF when Word
+    automation is available, otherwise the generated DOCX.
+    """
+    from docxtpl import DocxTemplate
+    import shutil
+
+    template = template_path_for(stage)
+    if not os.path.exists(template):
+        raise WorkflowError('Official Word template is not available.', 'invalid')
+
+    app = None
+    if application_id:
+        app = ApplicationDefense.objects.filter(applicationID=application_id).first()
+        if not app or not can_edit_application(user, app):
+            raise WorkflowError('You may not edit this application.', 'forbidden')
+        if stage_of(app) != stage:
+            raise WorkflowError('Application stage does not match this form.', 'invalid')
+
+    context = dict(data or {})
+    if app:
+        defaults = {
+            'department': app.department, 'lead_researcher': app.lead_researcher,
+            'lead_contactno': app.lead_contactno, 'research_title': app.research_title,
+            'datetime_defense': app.datetime_defense, 'place_defense': app.place_defense,
+            'documenter': app.documenter,
+        }
+        for key, value in defaults.items():
+            context.setdefault(key, value or '')
+        proponents = app.proponents or []
+        for index in range(1, 6):
+            field = 'co_researcher' if index == 1 else f'co_researcher{index}'
+            context.setdefault(field, '')
+        for index, item in enumerate(proponents):
+            name = item.get('name', '') if isinstance(item, dict) else str(item)
+            field = 'co_researcher' if index == 0 else f'co_researcher{index + 1}'
+            if index < 4:
+                context[field] = name
+            elif index == 4:
+                context['co_researcher5'] = name
+            else:
+                context['co_researcher5'] = (context.get('co_researcher5', '') + '; ' + name).strip('; ')
+        for field in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
+            faculty = getattr(app, field, None)
+            context.setdefault(field, faculty.facultyID if faculty else '')
+
+    faculty_id_map = {}
+    for key in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
+        faculty_id = context.get(key)
+        faculty_id_map[f'{key}_id'] = int(faculty_id) if str(faculty_id or '').isdigit() else None
+        faculty = Faculty.objects.filter(facultyID=faculty_id).first() if faculty_id else None
+        context[key] = faculty.name if faculty else (str(faculty_id) if faculty_id else '')
+
+    for slot in SIGNATURE_SLOTS:
+        context[f'signature_{slot}'] = '________________'
+    context['signature_extra'] = '________________'
+    context.setdefault('co_researcher5', '')
+
+    output_dir = os.path.join(settings.MEDIA_ROOT, 'defense_application')
+    os.makedirs(output_dir, exist_ok=True)
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    docx_filename = f'Application-for-Oral-Defense_{timestamp}.docx'
+    docx_path = os.path.join(output_dir, docx_filename)
+    shutil.copy2(template, docx_path)
+    doc = DocxTemplate(docx_path)
+    doc.render(context)
+    doc.save(docx_path)
+
+    pdf_filename = docx_filename.replace('.docx', '.pdf')
+    pdf_path = os.path.join(output_dir, pdf_filename)
+    converted = False
+    try:
+        import pythoncom
+        from win32com.client import Dispatch
+        pythoncom.CoInitialize()
+        try:
+            word = Dispatch('Word.Application')
+            word.Visible = False
+            document = word.Documents.Open(docx_path)
+            document.SaveAs(pdf_path, FileFormat=17)
+            document.Close()
+            word.Quit()
+            converted = os.path.exists(pdf_path)
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception:
+        converted = False
+
+    if converted:
+        os.remove(docx_path)
+        stored_name = pdf_filename
+        serve_path = pdf_path
+        content_type = 'application/pdf'
+    else:
+        stored_name = docx_filename
+        serve_path = docx_path
+        content_type = (
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        )
+
+    if app:
+        app.pdf_file = f'defense_application/{stored_name}'
+        app.save(update_fields=['pdf_file'])
+    else:
+        app = _create_application_from_context(user, context, stage, stored_name, faculty_id_map)
+    return serve_path, stored_name, content_type, app
+
+
+def _create_application_from_context(user, context, stage, stored_name, faculty_ids):
+    app = ApplicationDefense(
+        user=user, defense_type=stage, status='draft',
+        department=context.get('department') or '',
+        research_title=context.get('research_title') or '',
+        lead_researcher=context.get('lead_researcher') or '',
+        lead_contactno=context.get('lead_contactno') or '',
+        co_researcher=context.get('co_researcher') or '',
+        co_researcher1=context.get('co_researcher1') or '',
+        co_researcher2=context.get('co_researcher2') or '',
+        co_researcher3=context.get('co_researcher3') or '',
+        co_researcher4=context.get('co_researcher4') or '',
+        datetime_defense=context.get('datetime_defense') or '',
+        place_defense=context.get('place_defense') or '',
+        documenter=context.get('documenter') or '',
+        pdf_file=f'defense_application/{stored_name}',
+        **faculty_ids,
+    )
+    app.save()
+    app.group_members.add(user)
+    return app
+
+
+def _approval_for(app, faculty):
+    if not faculty:
+        return None
+    return PanelApproval.objects.filter(
+        application=app, panelist=faculty, attempt=app.current_attempt,
+        status='approved',
+    ).order_by('-decided_at', '-approvalID').first()
+
+
+def render_signed_form(app):
+    """Render the official Application for Defense DOCX with panelist signatures."""
+    from docxtpl import DocxTemplate, InlineImage
+    from docx.shared import Inches
+    from docx import Document
+    import shutil
+
+    stage = stage_of(app)
+    source = template_path_for(stage)
+    if not os.path.exists(source):
+        raise WorkflowError('Official Word template is not available.', 'invalid')
+    output_dir = os.path.join(settings.MEDIA_ROOT, 'generated_documents')
+    os.makedirs(output_dir, exist_ok=True)
+    target = os.path.join(
+        output_dir, f'defense_form_{app.applicationID}_attempt_{app.current_attempt}_{uuid.uuid4().hex[:8]}.docx'
+    )
+    shutil.copy2(source, target)
+    _ensure_signature_rows(target)
+
+    doc = DocxTemplate(target)
+    context = dict(app.form_data or {})
+    context.update({
+        'department': app.department or '',
+        'lead_researcher': app.lead_researcher or '',
+        'lead_contactno': app.lead_contactno or '',
+        'research_title': app.research_title or '',
+        'datetime_defense': app.datetime_defense or '',
+        'place_defense': app.place_defense or '',
+        'documenter': app.documenter or '',
+    })
+    for index in range(1, 6):
+        context[f'co_researcher{index}'] = ''
+    for index, proponent in enumerate(app.proponents or []):
+        name = proponent.get('name', '') if isinstance(proponent, dict) else str(proponent)
+        field = f'co_researcher{index + 1}'
+        if index < 4:
+            context[field] = name
+        else:
+            context['co_researcher5'] = (context.get('co_researcher5', '') + '; ' + name).strip('; ')
+
+    faculty_by_position = {}
+    for assignment in active_assignments(app):
+        if assignment.panelist and assignment.position not in faculty_by_position:
+            faculty_by_position[assignment.position] = assignment.panelist
+    for position, field in (
+        ('panel_chair', 'panel_chair'), ('adviser', 'adviser'),
+        ('panel1', 'panel1'), ('panel2', 'panel2'), ('panel3', 'panel3'),
+    ):
+        faculty = faculty_by_position.get(position) or getattr(app, field, None)
+        context[field] = faculty.name if faculty else ''
+
+    signature_count = 0
+    extra_signatures = []
+    for slot in SIGNATURE_SLOTS:
+        faculty = faculty_by_position.get(slot) or getattr(app, slot, None)
+        approval = _approval_for(app, faculty)
+        if approval and approval.signature and os.path.exists(approval.signature.path):
+            context[f'signature_{slot}'] = InlineImage(doc, approval.signature.path, width=Inches(1.05))
+            signature_count += 1
+        else:
+            context[f'signature_{slot}'] = '________________'
+    for assignment in active_assignments(app):
+        if assignment.position in SIGNATURE_SLOTS or not assignment.panelist:
+            continue
+        approval = _approval_for(app, assignment.panelist)
+        extra_signatures.append({
+            'name': assignment.panelist.name,
+            'role': assignment.get_position_display(),
+            'approval': approval,
+        })
+    if any(item['approval'] and item['approval'].signature for item in extra_signatures):
+        context['signature_extra'] = 'See appendix'
+    else:
+        context['signature_extra'] = '________________'
+
+    doc.render(context)
+    doc.save(target)
+
+    if extra_signatures:
+        rendered = Document(target)
+        table = rendered.add_table(rows=1, cols=2)
+        table.rows[0].cells[0].text = 'Additional Panelist'
+        table.rows[0].cells[1].text = 'Signature'
+        for item in extra_signatures:
+            row = table.add_row()
+            row.cells[0].text = f"{item['name']} ({item['role']})"
+            approval = item['approval']
+            if approval and approval.signature and os.path.exists(approval.signature.path):
+                row.cells[1].paragraphs[0].add_run().add_picture(
+                    approval.signature.path, width=Inches(1.05)
+                )
+                signature_count += 1
+            else:
+                row.cells[1].text = '________________'
+        rendered.save(target)
+
+    return target, signature_count
+
+
+# ---------------------------------------------------------------------------
+# Serialization helpers
+# ---------------------------------------------------------------------------
+def serialize_assignment(assignment):
+    return {
+        'assignment_id': assignment.assignmentID,
+        'faculty_id': assignment.panelist_id,
+        'name': assignment.panelist.name if assignment.panelist else '',
+        'position': assignment.position,
+        'position_label': assignment.get_position_display(),
+        'slot': assignment.slot,
+        'response': assignment.response,
+        'response_reason': assignment.response_reason,
+        'responded_at': assignment.responded_at.isoformat() if assignment.responded_at else None,
+        'is_active': assignment.is_active,
+        'is_correction': assignment.is_correction,
+        'attempt': assignment.attempt,
+        'can_respond': False,  # filled by the endpoint for the current user
+    }
+
+
+def serialize_approval(approval, include_signature=True):
+    data = {
+        'approval_id': approval.approvalID,
+        'faculty_id': approval.panelist_id,
+        'panelist': approval.panelist.name if approval.panelist else '',
+        'status': approval.status,
+        'comments': approval.comments,
+        'reason': approval.reason,
+        'decided_at': approval.decided_at.isoformat() if approval.decided_at else None,
+        'attempt': approval.attempt,
+        'has_signature': bool(approval.signature),
+    }
+    if include_signature and approval.signature:
+        data['signature_url'] = f'/api/panel/approvals/{approval.approvalID}/signature/'
+    return data
+
+
+def serialize_application(app, user=None, include_history=True):
+    assignments = list(active_assignments(app))
+    data = {
+        'application_id': app.applicationID,
+        'id': app.applicationID,
+        'stage': stage_of(app),
+        'stage_label': STAGE_LABELS.get(stage_of(app), app.defense_type or ''),
+        'department': app.department or '',
+        'research_title': app.research_title or '',
+        'lead_researcher': app.lead_researcher or '',
+        'lead_contactno': app.lead_contactno or '',
+        'proponents': app.proponents or [],
+        'co_researcher1': app.co_researcher1 or '',
+        'co_researcher2': app.co_researcher2 or '',
+        'co_researcher3': app.co_researcher3 or '',
+        'co_researcher4': app.co_researcher4 or '',
+        'co_researcher5': '',
+        'datetime_defense': app.datetime_defense or '',
+        'place_defense': app.place_defense or '',
+        'adviser': app.adviser.name if app.adviser else '',
+        'documenter': app.documenter or '',
+        'adviser_id': app.adviser_id,
+        'panel_chair_id': app.panel_chair_id,
+        'panel1_id': app.panel1_id,
+        'panel2_id': app.panel2_id,
+        'panel3_id': app.panel3_id,
+        'pdf_file': app.pdf_file.name if app.pdf_file else '',
+        'status': app.status,
+        'decision_reason': app.decision_reason or '',
+        'submitted_at': app.submitted_at.isoformat() if app.submitted_at else None,
+        'approved_at': app.approved_at.isoformat() if app.approved_at else None,
+        'attempt': app.current_attempt,
+        'panel_locked': app.panel_locked,
+        'created_at': app.created_at.isoformat() if app.created_at else None,
+        'panel': [serialize_assignment(a) for a in assignments],
+        'panel_readiness': panel_readiness(app),
+        'stage_gate': stage_gate(app),
+        'submit_blockers': submission_blockers(app),
+        'other_reviewers': other_reviewers_complete(app),
+        'form_url': f'/api/applications/{app.applicationID}/form/',
+    }
+    faculty = get_faculty_profile(user) if user else None
+    for item, assignment in zip(data['panel'], assignments):
+        item['can_respond'] = bool(
+            faculty and assignment.panelist_id == faculty.facultyID
+            and assignment.response == 'pending' and assignment.is_active
+        )
+    if include_history:
+        data['panel_history'] = [
+            serialize_assignment(a) for a in app.panel_assignments.exclude(
+                assignmentID__in=[a.assignmentID for a in assignments]
+            ).order_by('-attempt', '-assignmentID')
+        ]
+        data['approvals'] = [
+            serialize_approval(a) for a in PanelApproval.objects.filter(
+                application=app,
+            ).select_related('panelist').order_by('-attempt', '-created_at')
+        ]
+        data['reviews'] = [
+            {
+                'review_id': r.reviewID,
+                'reviewer': r.reviewer.name if r.reviewer else '',
+                'status': r.status,
+                'comments': r.comments,
+                'reviewed_at': r.reviewed_at.isoformat() if r.reviewed_at else None,
+            }
+            for r in panel_reviews(app)
+        ]
+    schedule = app.schedules.filter(is_active=True).order_by('-scheduleID').first()
+    if schedule:
+        data['schedule'] = serialize_schedule(
+            schedule,
+            find_schedule_conflicts(
+                app, schedule.defense_date, schedule.start_time, schedule.end_time,
+                exclude_schedule_id=schedule.scheduleID,
+            ) if schedule.status == 'confirmed' else [],
+        )
+    else:
+        data['schedule'] = None
+    if user:
+        data['permissions'] = {
+            'can_view': can_view_application(user, app),
+            'can_edit': can_edit_application(user, app),
+            'can_submit': can_submit_for_group(user, app),
+            'can_assign_panels': can_assign_panels(user, app),
+        }
+    return data

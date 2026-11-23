@@ -2,13 +2,25 @@ import os
 from datetime import datetime
 from io import BytesIO
 
-import pythoncom
 import zipfile
-from win32com.client import Dispatch
-from docxtpl import DocxTemplate
-from docx2pdf import convert
-
 from django.conf import settings
+
+try:
+    import pythoncom
+except Exception:  # pragma: no cover
+    pythoncom = None
+try:
+    from win32com.client import Dispatch
+except Exception:  # pragma: no cover
+    Dispatch = None
+try:
+    from docxtpl import DocxTemplate
+except Exception:  # pragma: no cover
+    DocxTemplate = None
+try:
+    from docx2pdf import convert
+except Exception:  # pragma: no cover
+    convert = None
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import F, Q
@@ -27,19 +39,33 @@ from rest_framework_simplejwt.views import (
     TokenVerifyView,
 )
 from .models import *
-from .serializers import *
+from .serializers import *  # noqa: F401,F403
+from .serializers import AuditLogSerializer
+from .workflow import get_workflow_config
+from .workflow_services import (
+    approved_stages, can_create_department_accounts, is_department_head,
+    stage_of, user_department,
+)
 from .services import (
     REVIEW_DECISIONS,
     apply_repository_filters,
     apply_repository_sort,
+    can_administer_academics,
     can_approve_manuscript,
+    can_manage_system,
     can_review_application,
     can_view_manuscript,
     find_final_defense_application,
     get_account_type,
+    get_faculty_profile,
     get_faculty_queue,
     get_related_manuscripts,
+    is_committee_chair_for,
     is_privileged_user,
+    is_research_admin,
+    is_superadmin,
+    log_audit,
+    normalize_account_type,
     paginate_queryset,
     record_application_review,
     record_manuscript_review,
@@ -49,6 +75,8 @@ from .services import (
     get_author_names,
     get_panel_member_names,
 )
+
+DOCX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
 User = get_user_model()
 
@@ -100,22 +128,41 @@ class UserRoleView(APIView):
 
     def get(self, request):
         user = request.user
-        is_admin = bool(user.is_staff or user.is_superuser)
-        is_panel = bool(user.is_faculty) and not is_admin
-        # 3-account model: student (default), panel, admin.
-        account_type = 'admin' if is_admin else ('panel' if user.is_faculty else 'student')
+        from .workflow_services import (
+            can_create_department_accounts, can_manage_settings,
+            is_department_head, user_department,
+        )
+        if is_department_head(user):
+            account_type = 'department_head'
+        else:
+            account_type = get_account_type(user) or 'student'
+        faculty_profile = getattr(user, 'faculty_profile', None)
+        # Back-compat: "panel" meant faculty reviewer.
+        is_faculty = bool(getattr(user, 'is_faculty', False))
+        is_admin_role = bool(getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
         return Response({
             'account_type': account_type,
-            'is_admin': is_admin,
-            'is_panel': bool(user.is_faculty),
-            'is_active': user.is_active,
+            'is_superadmin': is_superadmin(user),
+            'is_research_admin': is_research_admin(user),
+            'is_admin': is_admin_role,
+            'is_panel': is_faculty,  # legacy alias
+            'is_faculty': is_faculty,
+            'is_active': bool(user.is_active),
+            'faculty_id': getattr(faculty_profile, 'facultyID', None),
             # Legacy-compatible flags retained.
-            'is_staff': user.is_staff,
-            'is_superuser': user.is_superuser,
-            'is_dean': user.is_dean,
-            'is_headdept': user.is_headdept,
-            'is_faculty': user.is_faculty,
-            'is_student': bool(user.is_student) if not (is_admin or user.is_faculty) else False,
+            'is_staff': bool(user.is_staff),
+            'is_superuser': bool(user.is_superuser),
+            'is_dean': bool(getattr(user, 'is_dean', False)),
+            'is_headdept': bool(getattr(user, 'is_headdept', False)),
+            'is_student': account_type == 'student',
+            'can_manage_system': can_manage_system(user),
+            'can_administer_academics': can_administer_academics(user),
+            'is_department_head': is_department_head(user),
+            'department': getattr(user, 'department', '') or '',
+            'department_normalized': user_department(user),
+            'can_manage_settings': can_manage_settings(user),
+            'can_create_accounts': can_create_department_accounts(user),
+            'can_assign_panels': bool(is_department_head(user) or is_superadmin(user)),
         })
 
 
@@ -163,24 +210,38 @@ class FacultyListView(APIView):
 
 
 class FacultyAdminListView(APIView):
-    """Admin management of faculty records and Faculty↔User (panel account) linking."""
+    """Academic administration of faculty records and Faculty↔User linking."""
     permission_classes = [IsAuthenticated]
 
+    def _head_department(self, user):
+        if not is_department_head(user):
+            return None
+        return user_department(user) or None
+
     def get(self, request, *args, **kwargs):
-        if not is_privileged_user(request.user):
+        head_department = self._head_department(request.user)
+        if not can_administer_academics(request.user) and not head_department:
             return JsonResponse({'error': 'Not authorized.'}, status=403)
         faculty = Faculty.objects.select_related('user').all().order_by('name')
+        if head_department:
+            faculty = faculty.filter(department__iexact=head_department)
         serializer = FacultyAdminSerializer(faculty, many=True)
         return Response(serializer.data)
 
     def post(self, request, *args, **kwargs):
-        if not is_privileged_user(request.user):
+        head_department = self._head_department(request.user)
+        if not can_administer_academics(request.user) and not head_department:
             return JsonResponse({'error': 'Not authorized.'}, status=403)
         name = (request.data.get('name') or '').strip()
         if not name:
             return JsonResponse({'error': 'name is required.'}, status=400)
         if Faculty.objects.filter(name__iexact=name).exists():
             return JsonResponse({'error': 'A faculty record with this name already exists.'}, status=400)
+        department = (request.data.get('department') or '').strip() or None
+        if head_department:
+            if department and department.casefold() != head_department:
+                return JsonResponse({'error': 'You may only add faculty to your own department.'}, status=403)
+            department = head_department
         user_id = request.data.get('user')
         user_obj = None
         if user_id not in (None, '', 0, '0'):
@@ -188,14 +249,17 @@ class FacultyAdminListView(APIView):
                 user_obj = User.objects.get(userID=user_id)
             except User.DoesNotExist:
                 return JsonResponse({'error': 'Linked user not found.'}, status=400)
+            if head_department and user_department(user_obj) != head_department:
+                return JsonResponse({'error': 'Linked user must belong to your department.'}, status=403)
             if Faculty.objects.filter(user=user_obj).exists():
                 return JsonResponse({'error': 'That user is already linked to another faculty record.'}, status=400)
         obj = Faculty.objects.create(
             name=name,
             title=(request.data.get('title') or '').strip() or None,
-            department=(request.data.get('department') or '').strip() or None,
+            department=department,
             user=user_obj,
         )
+        log_audit(request.user, 'faculty.create', target=obj, summary=f'Created faculty record {obj.name}.', metadata={'linked_user': getattr(user_obj, 'email', None)}, request=request)
         return Response(FacultyAdminSerializer(obj).data, status=201)
 
 
@@ -208,10 +272,22 @@ class FacultyAdminDetailView(APIView):
         except Faculty.DoesNotExist:
             raise Http404('Faculty record not found.')
 
+    def _check_scope(self, request, obj):
+        if can_administer_academics(request.user):
+            return None
+        if is_department_head(request.user) and user_department(request.user):
+            own = user_department(request.user)
+            current = (getattr(obj, 'department', '') or '').strip().casefold()
+            if current and current != own:
+                return JsonResponse({'error': 'You may only manage faculty in your own department.'}, status=403)
+            return None
+        return JsonResponse({'error': 'Not authorized.'}, status=403)
+
     def patch(self, request, faculty_id, *args, **kwargs):
-        if not is_privileged_user(request.user):
-            return JsonResponse({'error': 'Not authorized.'}, status=403)
         obj = self._get_obj(faculty_id)
+        scoped = self._check_scope(request, obj)
+        if scoped:
+            return scoped
         if 'name' in request.data:
             name = (request.data.get('name') or '').strip()
             if not name:
@@ -222,7 +298,12 @@ class FacultyAdminDetailView(APIView):
         if 'title' in request.data:
             obj.title = (request.data.get('title') or '').strip() or None
         if 'department' in request.data:
-            obj.department = (request.data.get('department') or '').strip() or None
+            department = (request.data.get('department') or '').strip() or None
+            if is_department_head(request.user) and not can_administer_academics(request.user):
+                own = user_department(request.user)
+                if not department or department.casefold() != own:
+                    return JsonResponse({'error': 'You may only assign faculty to your own department.'}, status=403)
+            obj.department = department
         if 'user' in request.data:
             user_id = request.data.get('user')
             if user_id in (None, '', 0, '0'):
@@ -232,57 +313,43 @@ class FacultyAdminDetailView(APIView):
                     user_obj = User.objects.get(userID=user_id)
                 except User.DoesNotExist:
                     return JsonResponse({'error': 'Linked user not found.'}, status=400)
+                if is_department_head(request.user) and not can_administer_academics(request.user):
+                    if user_department(user_obj) != user_department(request.user):
+                        return JsonResponse({'error': 'Linked user must belong to your department.'}, status=403)
                 conflict = Faculty.objects.filter(user=user_obj).exclude(facultyID=obj.facultyID).first()
                 if conflict:
                     return JsonResponse({'error': f'That user is already linked to faculty record: {conflict.name}.'}, status=400)
                 obj.user = user_obj
         obj.save()
+        log_audit(request.user, 'faculty.update', target=obj, summary=f'Updated faculty record {obj.name}.', request=request)
         return Response(FacultyAdminSerializer(obj).data, status=200)
 
     def delete(self, request, faculty_id, *args, **kwargs):
-        if not is_privileged_user(request.user):
-            return JsonResponse({'error': 'Not authorized.'}, status=403)
         obj = self._get_obj(faculty_id)
+        scoped = self._check_scope(request, obj)
+        if scoped:
+            return scoped
+        name = obj.name
         obj.delete()
+        log_audit(request.user, 'faculty.delete', summary=f'Deleted faculty record {name}.', metadata={'faculty_id': faculty_id}, request=request)
         return Response({'message': 'Faculty record deleted.'}, status=200)
 
 # Document Generation Views
 class ApplicationDocxView(APIView):
     def post(self, request, *args, **kwargs):
-        context = request.data
-        user = request.user
-        template_path = os.path.join(
-            settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_application.docx'
-        )
-
-        if not os.path.exists(template_path):
-            return JsonResponse({'error': 'Template file not found.'}, status=404)
-
+        from .workflow_services import WorkflowError, render_application_preview
         try:
-            pythoncom.CoInitialize()
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            docx_filename = f'Application-for-Oral-Defense_{timestamp}.docx'
-            pdf_filename = docx_filename.replace('.docx', '.pdf')
-            docx_file_path = os.path.join(settings.MEDIA_ROOT, 'defense_application', docx_filename)
-            pdf_file_path = os.path.join(settings.MEDIA_ROOT, 'defense_application', pdf_filename)
-
-            os.makedirs(os.path.dirname(docx_file_path), exist_ok=True)
-
-            docx_context = self._prepare_docx_context(context)
-            doc = DocxTemplate(template_path)
-            doc.render(docx_context)
-            doc.save(docx_file_path)
-
-            self._convert_to_pdf(docx_file_path, pdf_file_path)
-            doc_record = self._save_application_record(user, context, pdf_filename, 'concept')
-            os.remove(docx_file_path)
-
-            return self._serve_pdf_response(pdf_file_path, pdf_filename)
-
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=500)
-        finally:
-            pythoncom.CoUninitialize()
+            path, filename, content_type, app = render_application_preview(
+                request.user, request.data, 'concept',
+                application_id=request.data.get('application_id'),
+            )
+        except WorkflowError as exc:
+            code = 403 if exc.code == 'forbidden' else 404 if exc.code == 'invalid' else 400
+            return JsonResponse({'error': exc.message}, status=code)
+        response = FileResponse(open(path, 'rb'), content_type=content_type)
+        response['Content-Disposition'] = f'inline; filename="{filename}"'
+        response['X-Application-ID'] = str(app.applicationID)
+        return response
 
     def _prepare_docx_context(self, context):
         docx_context = context.copy()
@@ -337,40 +404,19 @@ class ApplicationDocxView(APIView):
 
 class ProposalApplicationDocxView(APIView):
     def post(self, request, *args, **kwargs):
-        context = request.data
-        user = request.user
-        template_path = os.path.join(
-            settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_application_proposal.docx'
-        )
-
-        if not os.path.exists(template_path):
-            return JsonResponse({'error': 'Template file not found.'}, status=404)
-
+        from .workflow_services import WorkflowError, render_application_preview
         try:
-            pythoncom.CoInitialize()
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            docx_filename = f'Application-for-Oral-Defense_{timestamp}.docx'
-            pdf_filename = docx_filename.replace('.docx', '.pdf')
-            docx_file_path = os.path.join(settings.MEDIA_ROOT, 'defense_application', docx_filename)
-            pdf_file_path = os.path.join(settings.MEDIA_ROOT, 'defense_application', pdf_filename)
-
-            os.makedirs(os.path.dirname(docx_file_path), exist_ok=True)
-
-            docx_context = self._prepare_docx_context(context)
-            doc = DocxTemplate(template_path)
-            doc.render(docx_context)
-            doc.save(docx_file_path)
-
-            self._convert_to_pdf(docx_file_path, pdf_file_path)
-            doc_record = self._save_application_record(user, context, pdf_filename, 'proposal')
-            os.remove(docx_file_path)
-
-            return self._serve_pdf_response(pdf_file_path, pdf_filename)
-
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=500)
-        finally:
-            pythoncom.CoUninitialize()
+            path, filename, content_type, app = render_application_preview(
+                request.user, request.data, 'proposal',
+                application_id=request.data.get('application_id'),
+            )
+        except WorkflowError as exc:
+            code = 403 if exc.code == 'forbidden' else 404 if exc.code == 'invalid' else 400
+            return JsonResponse({'error': exc.message}, status=code)
+        response = FileResponse(open(path, 'rb'), content_type=content_type)
+        response['Content-Disposition'] = f'inline; filename="{filename}"'
+        response['X-Application-ID'] = str(app.applicationID)
+        return response
 
     def _prepare_docx_context(self, context):
         docx_context = context.copy()
@@ -425,40 +471,19 @@ class ProposalApplicationDocxView(APIView):
 
 class FinalApplicationDocxView(APIView):
     def post(self, request, *args, **kwargs):
-        context = request.data
-        user = request.user
-        template_path = os.path.join(
-            settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_application_final.docx'
-        )
-
-        if not os.path.exists(template_path):
-            return JsonResponse({'error': 'Template file not found.'}, status=404)
-
+        from .workflow_services import WorkflowError, render_application_preview
         try:
-            pythoncom.CoInitialize()
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            docx_filename = f'Application-for-Oral-Defense_{timestamp}.docx'
-            pdf_filename = docx_filename.replace('.docx', '.pdf')
-            docx_file_path = os.path.join(settings.MEDIA_ROOT, 'defense_application', docx_filename)
-            pdf_file_path = os.path.join(settings.MEDIA_ROOT, 'defense_application', pdf_filename)
-
-            os.makedirs(os.path.dirname(docx_file_path), exist_ok=True)
-
-            docx_context = self._prepare_docx_context(context)
-            doc = DocxTemplate(template_path)
-            doc.render(docx_context)
-            doc.save(docx_file_path)
-
-            self._convert_to_pdf(docx_file_path, pdf_file_path)
-            doc_record = self._save_application_record(user, context, pdf_filename, 'final')
-            os.remove(docx_file_path)
-
-            return self._serve_pdf_response(pdf_file_path, pdf_filename)
-
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=500)
-        finally:
-            pythoncom.CoUninitialize()
+            path, filename, content_type, app = render_application_preview(
+                request.user, request.data, 'final',
+                application_id=request.data.get('application_id'),
+            )
+        except WorkflowError as exc:
+            code = 403 if exc.code == 'forbidden' else 404 if exc.code == 'invalid' else 400
+            return JsonResponse({'error': exc.message}, status=code)
+        response = FileResponse(open(path, 'rb'), content_type=content_type)
+        response['Content-Disposition'] = f'inline; filename="{filename}"'
+        response['X-Application-ID'] = str(app.applicationID)
+        return response
 
     def _prepare_docx_context(self, context):
         docx_context = context.copy()
@@ -513,7 +538,20 @@ class FinalApplicationDocxView(APIView):
 
 class ApplicationAdminDocxView(APIView):
     def post(self, request, *args, **kwargs):
+        from .workflow_services import can_manage_settings
+        if not can_manage_settings(request.user):
+            return JsonResponse({'error': 'Admin or Superadmin access required.'}, status=403)
         context = request.data
+        for key in ('rev', 'date'):
+            if key in context:
+                setting, _ = SystemSetting.objects.get_or_create(key=f'iso_{"revision" if key == "rev" else "effective_date"}')
+                setting.value = str(context.get(key) or '')
+                setting.updated_by = request.user
+                setting.save()
+        if context.get('form_number'):
+            OfficialTemplate.objects.filter(code='application').update(
+                form_number=str(context['form_number']), updated_by=request.user,
+            )
         template_path = os.path.join(
             settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_application_ISO.docx'
         )
@@ -576,7 +614,7 @@ class ApplicationAdminDocxView(APIView):
 
 class PanelDocxView(APIView):
     def post(self, request, *args, **kwargs):
-        context = request.data
+        context = dict(request.data or {})
         user = request.user
         template_path = os.path.join(
             settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_panel.docx'
@@ -584,10 +622,13 @@ class PanelDocxView(APIView):
 
         if not os.path.exists(template_path):
             return JsonResponse({'error': 'Template file not found.'}, status=404)
+        if DocxTemplate is None:
+            return JsonResponse({'error': 'DOCX template renderer is not available.'}, status=500)
 
+        docx_file_path = None
+        pdf_file_path = None
         try:
-            pythoncom.CoInitialize()
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
             docx_filename = f'Panel-Nomination_{timestamp}.docx'
             pdf_filename = docx_filename.replace('.docx', '.pdf')
             docx_file_path = os.path.join(settings.MEDIA_ROOT, 'panel_nomination', docx_filename)
@@ -595,21 +636,28 @@ class PanelDocxView(APIView):
 
             os.makedirs(os.path.dirname(docx_file_path), exist_ok=True)
 
-            docx_context = self._prepare_docx_context(context)
             doc = DocxTemplate(template_path)
-            doc.render(docx_context)
+            doc.render(self._prepare_docx_context(context))
             doc.save(docx_file_path)
 
-            self._convert_to_pdf(docx_file_path, pdf_file_path)
-            panel_record = self._save_panel_record(user, context, docx_filename, pdf_filename)
-            os.remove(docx_file_path)
+            if self._convert_to_pdf(docx_file_path, pdf_file_path):
+                self._save_panel_record(user, context, docx_filename, pdf_filename)
+                os.remove(docx_file_path)
+                return self._serve_file_response(pdf_file_path, pdf_filename, 'application/pdf')
 
-            return self._serve_pdf_response(pdf_file_path, pdf_filename)
+            # Word automation is optional: keep the generated DOCX and record it
+            # as the served artifact instead of failing the whole request.
+            self._save_panel_record(user, context, docx_filename, '')
+            return self._serve_file_response(docx_file_path, docx_filename, DOCX_CONTENT_TYPE)
 
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=500)
-        finally:
-            pythoncom.CoUninitialize()
+        except Exception as exc:
+            for path in (docx_file_path, pdf_file_path):
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            return JsonResponse({'error': str(exc)}, status=500)
 
     def _prepare_docx_context(self, context):
         docx_context = context.copy()
@@ -625,12 +673,35 @@ class PanelDocxView(APIView):
         return Faculty.objects.filter(facultyID=faculty_id).first()
 
     def _convert_to_pdf(self, docx_path, pdf_path):
-        word = Dispatch('Word.Application')
-        word.Visible = False
-        doc = word.Documents.Open(docx_path)
-        doc.SaveAs(pdf_path, FileFormat=17)
-        doc.Close()
-        word.Quit()
+        if Dispatch is None:
+            return False
+        word = None
+        initialized = False
+        try:
+            if pythoncom is not None:
+                pythoncom.CoInitialize()
+                initialized = True
+            word = Dispatch('Word.Application')
+            word.Visible = False
+            doc = word.Documents.Open(docx_path)
+            try:
+                doc.SaveAs(pdf_path, FileFormat=17)
+            finally:
+                doc.Close()
+            return os.path.exists(pdf_path)
+        except Exception:
+            return False
+        finally:
+            if word is not None:
+                try:
+                    word.Quit()
+                except Exception:
+                    pass
+            if initialized and pythoncom is not None:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
 
     def _save_panel_record(self, user, context, docx_filename, pdf_filename):
         return PanelApplication.objects.create(
@@ -648,19 +719,31 @@ class PanelDocxView(APIView):
             panel2=self._get_faculty_object(context.get('panel2')),
             panel3=self._get_faculty_object(context.get('panel3')),
             docx_file=f'panel_nomination/{docx_filename}',
-            pdf_file=f'panel_nomination/{pdf_filename}',
+            pdf_file=f'panel_nomination/{pdf_filename}' if pdf_filename else '',
         )
 
-    def _serve_pdf_response(self, pdf_path, pdf_filename):
-        pdf_file = open(pdf_path, 'rb')
-        response = FileResponse(pdf_file, content_type='application/pdf')
-        response['Content-Disposition'] = f'inline; filename="{pdf_filename}"'
+    def _serve_file_response(self, file_path, filename, content_type):
+        response = FileResponse(open(file_path, 'rb'), content_type=content_type)
+        response['Content-Disposition'] = f'inline; filename="{filename}"'
         return response
 
 
 class PanelAdminDocxView(APIView):
     def post(self, request, *args, **kwargs):
+        from .workflow_services import can_manage_settings
+        if not can_manage_settings(request.user):
+            return JsonResponse({'error': 'Admin or Superadmin access required.'}, status=403)
         context = request.data
+        for key in ('rev', 'date'):
+            if key in context:
+                setting, _ = SystemSetting.objects.get_or_create(key=f'iso_{"revision" if key == "rev" else "effective_date"}')
+                setting.value = str(context.get(key) or '')
+                setting.updated_by = request.user
+                setting.save()
+        if context.get('form_number'):
+            OfficialTemplate.objects.filter(code='panel').update(
+                form_number=str(context['form_number']), updated_by=request.user,
+            )
         template_path = os.path.join(
             settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_panel_ISO.docx'
         )
@@ -770,6 +853,22 @@ class ManuscriptSubmissionView(APIView):
             application = find_final_defense_application(user, title)
             if application and not department:
                 department = application.department or ''
+
+        if not application:
+            return JsonResponse({
+                'error': 'An approved Final Defense application is required before manuscript submission.',
+                'code': 'final_defense_required',
+            }, status=403)
+        if stage_of(application) != 'final':
+            return JsonResponse({
+                'error': 'The linked defense application must be for the Final Defense stage.',
+                'code': 'final_defense_required',
+            }, status=400)
+        if 'final' not in approved_stages(user, application):
+            return JsonResponse({
+                'error': 'Final Defense must be approved before the manuscript can be submitted.',
+                'code': 'final_defense_not_approved',
+            }, status=403)
 
         if not year_completed and application:
             year_completed = application.created_at.year
@@ -1039,9 +1138,8 @@ class ManuscriptReviewView(APIView):
         except Manuscript.DoesNotExist:
             raise Http404('Manuscript not found.')
 
-        #person is not allowed to review this
         if not can_approve_manuscript(user, manuscript):
-            return JsonResponse({'error': 'You are not authorized to review this manuscript.'}, status=403)
+            return JsonResponse({'error': 'You are not authorized to review this manuscript. Academic decisions are limited to assigned faculty or audited Superadmin intervention.'}, status=403)
 
         review_status = (request.data.get('status') or '').strip()
         comments = (request.data.get('comments') or '').strip()
@@ -1057,6 +1155,14 @@ class ManuscriptReviewView(APIView):
             actor=user,
             comments=comments,
         )
+        log_audit(
+            user,
+            'manuscript.review',
+            target=manuscript,
+            summary=f'Manuscript {review_status}.',
+            metadata={'status': review_status, 'reviewID': review.reviewID, 'exceptional': is_superadmin(user)},
+            request=request,
+        )
 
         return JsonResponse({
             'message': f'Manuscript {review_status}.',
@@ -1069,13 +1175,13 @@ class ManuscriptReviewView(APIView):
 
 
 class ManuscriptAdminListView(APIView):
-    """List manuscripts for review/management (authorized staff/admin/dean/headdept)."""
+    """List manuscripts for review/management (academic administration / monitoring)."""
 
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
         user = request.user
-        if not is_privileged_user(user):
+        if not can_administer_academics(user):
             return JsonResponse({'error': 'Not authorized to manage manuscripts.'}, status=403)
 
         qs = Manuscript.objects.select_related(
@@ -1116,8 +1222,8 @@ class FacultyQueueView(APIView):
 
     def get(self, request, *args, **kwargs):
         user = request.user
-        if not (getattr(user, 'is_faculty', False) or getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False)):
-            return JsonResponse({'error': 'Panel or admin access required.'}, status=403)
+        if not (getattr(user, 'is_faculty', False) or can_administer_academics(user)):
+            return JsonResponse({'error': 'Faculty or academic administrator access required.'}, status=403)
         return Response(get_faculty_queue(user), status=200)
 
 
@@ -1129,6 +1235,7 @@ class FacultyApplicationReviewView(APIView):
         obj_id = request.data.get('id')
         review_status = (request.data.get('status') or '').strip()
         comments = (request.data.get('comments') or '').strip()
+        committee_decision = bool(request.data.get('committee_decision'))
 
         if review_status not in REVIEW_DECISIONS:
             return JsonResponse({'error': "status must be one of: 'approved', 'rejected', 'revision_required'."}, status=400)
@@ -1143,37 +1250,107 @@ class FacultyApplicationReviewView(APIView):
         except (PanelApplication.DoesNotExist, ApplicationDefense.DoesNotExist):
             raise Http404('Application not found.')
 
-        if not can_review_application(request.user, obj):
-            return JsonResponse({'error': 'You are not authorized to review this application.'}, status=403)
+        if committee_decision and not (is_committee_chair_for(request.user, obj) or is_superadmin(request.user)):
+            return JsonResponse({'error': 'Only the assigned Committee Chairperson (or audited Superadmin intervention) can record a formal committee outcome.'}, status=403)
 
-        review = record_application_review(obj, review_status, request.user, comments)
+        if not can_review_application(request.user, obj):
+            return JsonResponse({'error': 'You are not authorized to review this application. Academic decisions are limited to assigned faculty or audited Superadmin intervention.'}, status=403)
+
+        from .services import committee_review_completeness
+        completeness = committee_review_completeness(obj)
+        review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
+        is_chair = is_committee_chair_for(request.user, obj)
+        log_audit(
+            request.user,
+            'application.committee_decision' if (committee_decision or is_chair) else 'application.review',
+            target=obj,
+            summary=f'Application {review_status}.' + (' (committee decision)' if committee_decision or is_chair else ''),
+            metadata={'type': app_type, 'status': review_status, 'reviewID': review.reviewID, 'committee_chair': is_chair, 'committee_decision': committee_decision or is_chair, 'exceptional': is_superadmin(request.user), 'completeness': completeness},
+            request=request,
+        )
         return JsonResponse({
             'message': f'Application {review_status}.',
             'id': obj_id,
             'type': app_type,
             'status': review_status,
             'reviewID': review.reviewID,
+            'committee_decision': committee_decision or is_chair,
+            'completeness': completeness,
         }, status=200)
 
 
 # Utility Views
-class DocumentCountView(APIView):
+class AuditLogListView(APIView):
+    """Audit trail. Superadmin: full access. Admin: limited academic/operational visibility."""
+    permission_classes = [IsAuthenticated]
+
     def get(self, request, *args, **kwargs):
+        if not can_administer_academics(request.user):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        qs = AuditLog.objects.select_related('actor').all()
+        if is_research_admin(request.user) and not is_superadmin(request.user):
+            allowed_prefixes = ('user.', 'faculty.', 'manuscript.', 'application.', 'repository.')
+            q = Q()
+            for p in allowed_prefixes:
+                q |= Q(action__startswith=p)
+            qs = qs.filter(q)
+        action = (request.GET.get('action') or '').strip()
+        if action:
+            qs = qs.filter(action__icontains=action)
+        limit = min(max(int(request.GET.get('limit') or 100), 1), 500)
+        qs = qs.order_by('-created_at')[:limit]
+        return Response(AuditLogSerializer(qs, many=True).data, status=200)
+
+
+class WorkflowConfigView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        if not can_administer_academics(request.user):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        return Response(get_workflow_config(), status=200)
+
+
+class DocumentCountView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        # Backward-compatible file counts.
         generated_docs_path = os.path.join(settings.MEDIA_ROOT, 'generated_documents')
         manuscripts_path = os.path.join(settings.MEDIA_ROOT, 'manuscripts')
+        try:
+            generated_docs_count = len([f for f in os.listdir(generated_docs_path) if os.path.isfile(os.path.join(generated_docs_path, f))])
+        except Exception:
+            generated_docs_count = 0
+        try:
+            manuscripts_count = len([f for f in os.listdir(manuscripts_path) if os.path.isfile(os.path.join(manuscripts_path, f))])
+        except Exception:
+            manuscripts_count = 0
 
-        generated_docs_count = len([
-            f for f in os.listdir(generated_docs_path)
-            if os.path.isfile(os.path.join(generated_docs_path, f))
-        ])
-        manuscripts_count = len([
-            f for f in os.listdir(manuscripts_path)
-            if os.path.isfile(os.path.join(manuscripts_path, f))
-        ])
+        # Operational research stats (for academic administration monitoring).
+        if not can_administer_academics(request.user):
+            return JsonResponse({
+                'generated_documents_count': generated_docs_count,
+                'manuscripts_count': manuscripts_count,
+            }, status=200)
 
+        app_qs = ApplicationDefense.objects.all()
+        panel_qs = PanelApplication.objects.all()
+        manuscript_qs = Manuscript.objects.all()
+        pending_reviews = SubmissionReview.objects.filter(status='pending').count()
         return JsonResponse({
             'generated_documents_count': generated_docs_count,
             'manuscripts_count': manuscripts_count,
+            'research_groups': panel_qs.values('research_title').distinct().count() or app_qs.values('research_title').distinct().count(),
+            'pending_reviews': pending_reviews,
+            'completed_defenses': app_qs.filter(defense_type='final').count(),
+            'published_manuscripts': manuscript_qs.filter(status='approved').count(),
+            'stages': {
+                'concept': app_qs.filter(defense_type='concept').count(),
+                'proposal': app_qs.filter(defense_type='proposal').count(),
+                'final_defense': app_qs.filter(defense_type='final').count(),
+                'manuscript': manuscript_qs.count(),
+            },
         }, status=200)
 
 
@@ -1200,72 +1377,64 @@ class ListDocumentFilesView(APIView):
 
 
 class ListUsersView(APIView):
-    def get(self, request, *args, **kwargs):
-        users = User.objects.all().values(
-            'userID', 'first_name', 'last_name', 'email', 'is_active', 'is_staff',
-            'is_superuser', 'is_dean', 'is_headdept', 'is_faculty', 'is_student',
+    """Account administration with department-scoped Department Heads.
+
+    Superadmin keeps full control (including privileged roles). Admin may view
+    accounts and make basic profile edits, but routine department account
+    creation/editing belongs to the Department Head and is limited to that
+    department's student/faculty accounts.
+    """
+    permission_classes = [IsAuthenticated]
+
+    VALID_TYPES = ('superadmin', 'admin', 'department_head', 'faculty', 'student')
+    DEPARTMENT_TYPES = ('student', 'faculty')
+    PRIVILEGED_TYPES = ('superadmin', 'admin', 'department_head')
+    ROLE_FIELDS = {
+        'account_type', 'department', 'is_staff', 'is_superuser', 'is_dean',
+        'is_headdept', 'is_department_head', 'is_faculty', 'is_student',
+        'password', 'repassword',
+    }
+
+    def _is_root(self, user):
+        return is_superadmin(user)
+
+    def _is_head(self, user):
+        return is_department_head(user)
+
+    def _is_admin(self, user):
+        return is_research_admin(user)
+
+    def _raw_department(self, user):
+        raw = (getattr(user, 'department', '') or '').strip()
+        if raw:
+            return raw
+        faculty = get_faculty_profile(user)
+        return (getattr(faculty, 'department', '') or '').strip()
+
+    def _in_scope(self, actor, target):
+        own = user_department(actor)
+        if not own:
+            return False
+        target_departments = set()
+        direct = (getattr(target, 'department', '') or '').strip()
+        if direct:
+            target_departments.add(direct.casefold())
+        faculty = get_faculty_profile(target)
+        faculty_department = (getattr(faculty, 'department', '') or '').strip()
+        if faculty_department:
+            target_departments.add(faculty_department.casefold())
+        return own in target_departments
+
+    @staticmethod
+    def _is_privileged(target):
+        return bool(
+            getattr(target, 'is_staff', False)
+            or getattr(target, 'is_superuser', False)
+            or get_account_type(target) == 'department_head'
         )
-        return Response(list(users))
 
-    def post(self, request, *args, **kwargs):
-        data = request.data
-
-        if User.objects.filter(email=data.get('email')).exists():
-            return JsonResponse({'error': 'Email already exists.'}, status=400)
-
-        password = data.get('password')
-        repassword = data.get('repassword')
-        if not password or password != repassword:
-            return JsonResponse({'error': 'Password validation failed.'}, status=400)
-
-        user = User(
-            first_name=data.get('first_name', ''),
-            last_name=data.get('last_name', ''),
-            email=data.get('email'),
-        )
-        user.set_password(password)
-        user.save()
-
-        return JsonResponse({
-            'message': 'User created successfully',
-            'userID': user.userID,
-            'first_name': user.first_name,
-            'last_name': user.last_name,
-            'email': user.email,
-        }, status=201)
-
-    def put(self, request, *args, **kwargs):
-        userID = kwargs.get('userID')
-        try:
-            user = User.objects.get(userID=userID)
-        except User.DoesNotExist:
-            return JsonResponse({'error': 'User not found.'}, status=404)
-
-        user.first_name = request.data.get('first_name', user.first_name)
-        user.last_name = request.data.get('last_name', user.last_name)
-        user.email = request.data.get('email', user.email)
-        # 3-account model: student, admin (staff/superuser), panel (faculty).
-        account_type = request.data.get('account_type')
-        if account_type in ('student', 'admin', 'panel'):
-            user.is_student = account_type == 'student'
-            user.is_staff = account_type == 'admin'
-            user.is_superuser = account_type == 'admin'
-            user.is_faculty = account_type == 'panel'
-            user.is_dean = False
-            user.is_headdept = False
-        else:
-            user.is_staff = request.data.get('is_staff', user.is_staff)
-            user.is_superuser = request.data.get('is_superuser', user.is_superuser)
-            user.is_dean = False
-            user.is_headdept = False
-            user.is_faculty = request.data.get('is_faculty', user.is_faculty)
-            user.is_student = request.data.get('is_student', user.is_student)
-
-        user.is_active = request.data.get('is_active', user.is_active)
-        user.save()
-
-        return JsonResponse({
-            'message': 'User updated successfully',
+    def _serialize(self, user):
+        return {
             'userID': user.userID,
             'first_name': user.first_name,
             'last_name': user.last_name,
@@ -1275,18 +1444,192 @@ class ListUsersView(APIView):
             'is_superuser': user.is_superuser,
             'is_dean': user.is_dean,
             'is_headdept': user.is_headdept,
+            'is_department_head': user.is_department_head,
+            'department': user.department,
+            'department_normalized': user_department(user),
             'is_faculty': user.is_faculty,
             'is_student': user.is_student,
-        }, status=200)
+            'is_panel': user.is_faculty,
+            'account_type': get_account_type(user),
+        }
 
-    def delete(self, request, *args, **kwargs):
-        userID = kwargs.get('userID')
+    def _apply_account_type(self, user, account_type):
+        user.is_staff = account_type in ('admin', 'superadmin')
+        user.is_superuser = account_type == 'superadmin'
+        is_head = account_type == 'department_head'
+        user.is_department_head = is_head
+        user.is_headdept = is_head
+        user.is_faculty = account_type == 'faculty'
+        user.is_student = account_type == 'student'
+        user.is_dean = False
+
+    def get(self, request, *args, **kwargs):
+        actor = request.user
+        if not (self._is_root(actor) or self._is_admin(actor) or self._is_head(actor)):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        users = User.objects.all().order_by('last_name', 'first_name', 'email')
+        if self._is_head(actor):
+            if not user_department(actor):
+                return JsonResponse({'error': 'No department is assigned to your account.'}, status=403)
+            users = users.filter(
+                Q(department__iexact=self._raw_department(actor))
+                | Q(faculty_profile__department__iexact=self._raw_department(actor))
+            ).distinct()
+        return Response([self._serialize(u) for u in users])
+
+    def post(self, request, *args, **kwargs):
+        actor = request.user
+        if not can_create_department_accounts(actor):
+            return JsonResponse({'error': 'Only a Superadmin or Department Head may create accounts.'}, status=403)
+        root = self._is_root(actor)
+        head = self._is_head(actor)
+        data = request.data
+
+        email = (data.get('email') or '').strip()
+        if not email:
+            return JsonResponse({'error': 'Email is required.'}, status=400)
+        if User.objects.filter(email__iexact=email).exists():
+            return JsonResponse({'error': 'Email already exists.'}, status=400)
+        password = data.get('password')
+        repassword = data.get('repassword')
+        if not password or password != repassword:
+            return JsonResponse({'error': 'Password validation failed.'}, status=400)
+
+        account_type = normalize_account_type(data.get('account_type') or 'student')
+        if account_type not in self.VALID_TYPES:
+            return JsonResponse({'error': 'Invalid account type.'}, status=400)
+        if not root and account_type in self.PRIVILEGED_TYPES:
+            return JsonResponse({'error': 'Department Heads cannot create Admin, Superadmin or Department Head accounts.'}, status=403)
+        if not root and account_type not in self.DEPARTMENT_TYPES:
+            return JsonResponse({'error': 'Invalid department account type.'}, status=403)
+
+        department = (data.get('department') or '').strip()
+        if head:
+            own_department = self._raw_department(actor)
+            if not own_department:
+                return JsonResponse({'error': 'No department is assigned to your account.'}, status=403)
+            if department and department.casefold() != own_department.casefold():
+                return JsonResponse({'error': 'You may only create accounts in your own department.'}, status=403)
+            department = own_department
+        elif not root:
+            return JsonResponse({'error': 'Not authorized to create accounts.'}, status=403)
+
+        user = User(
+            first_name=(data.get('first_name') or '').strip(),
+            last_name=(data.get('last_name') or '').strip(),
+            email=email,
+            department=department,
+            is_active=bool(data.get('is_active', True)),
+        )
+        self._apply_account_type(user, account_type)
+        user.set_password(password)
+        user.save()
+        log_audit(actor, 'user.create', target=user,
+                  summary=f'Created {account_type} account {user.email}.',
+                  metadata={'account_type': account_type, 'department': department}, request=request)
+        return JsonResponse({'message': 'User created successfully', **self._serialize(user)}, status=201)
+
+    def put(self, request, *args, **kwargs):
+        actor = request.user
+        if not (self._is_root(actor) or self._is_admin(actor) or self._is_head(actor)):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
         try:
-            user = User.objects.get(userID=userID)
-            user.delete()
-            return JsonResponse({'message': 'User deleted successfully.'}, status=200)
+            user = User.objects.get(userID=kwargs.get('userID'))
         except User.DoesNotExist:
             return JsonResponse({'error': 'User not found.'}, status=404)
+
+        root = self._is_root(actor)
+        head = self._is_head(actor)
+        admin = self._is_admin(actor)
+        data = request.data
+
+        if admin and not root:
+            disallowed = sorted(self.ROLE_FIELDS.intersection(data.keys()))
+            if disallowed:
+                return JsonResponse({
+                    'error': 'Admin may only edit basic profile fields.',
+                    'fields': disallowed,
+                }, status=403)
+            if self._is_privileged(user):
+                return JsonResponse({'error': 'Admin cannot edit privileged accounts.'}, status=403)
+        elif head:
+            if not user_department(actor):
+                return JsonResponse({'error': 'No department is assigned to your account.'}, status=403)
+            if not self._in_scope(actor, user):
+                return JsonResponse({'error': 'You may only manage accounts in your own department.'}, status=403)
+            if self._is_privileged(user):
+                return JsonResponse({'error': 'Department Heads cannot edit privileged accounts.'}, status=403)
+            legacy_fields = sorted({'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_department_head'}.intersection(data.keys()))
+            if legacy_fields:
+                return JsonResponse({'error': 'Role flags cannot be set directly.', 'fields': legacy_fields}, status=403)
+
+        if 'account_type' in data:
+            account_type = normalize_account_type(data.get('account_type'))
+            if account_type not in self.VALID_TYPES:
+                return JsonResponse({'error': 'Invalid account type.'}, status=400)
+            if not root and account_type in self.PRIVILEGED_TYPES:
+                return JsonResponse({'error': 'You cannot grant Admin, Superadmin or Department Head access.'}, status=403)
+            if head and account_type not in self.DEPARTMENT_TYPES:
+                return JsonResponse({'error': 'Department Heads may only manage student and faculty accounts.'}, status=403)
+            self._apply_account_type(user, account_type)
+        elif root:
+            # Legacy boolean payloads remain supported for Superadmin only.
+            legacy_fields = {'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_department_head', 'is_faculty', 'is_student'}
+            if legacy_fields.intersection(data.keys()):
+                user.is_staff = bool(data.get('is_staff', user.is_staff))
+                user.is_superuser = bool(data.get('is_superuser', user.is_superuser))
+                is_head = bool(data.get('is_department_head', data.get('is_headdept', user.is_department_head)))
+                user.is_department_head = is_head
+                user.is_headdept = is_head
+                user.is_faculty = bool(data.get('is_faculty', user.is_faculty))
+                user.is_student = bool(data.get('is_student', user.is_student))
+                user.is_dean = False
+                if user.is_superuser:
+                    user.is_staff = True
+
+        if 'department' in data:
+            department = (data.get('department') or '').strip()
+            if head:
+                own_department = self._raw_department(actor)
+                if department.casefold() != own_department.casefold():
+                    return JsonResponse({'error': 'You may only assign accounts to your own department.'}, status=403)
+            user.department = department
+        elif head:
+            # Legacy faculty accounts may only have the faculty-profile department.
+            user.department = self._raw_department(actor)
+
+        email = (data.get('email') or user.email).strip()
+        if User.objects.filter(email__iexact=email).exclude(userID=user.userID).exists():
+            return JsonResponse({'error': 'Email already exists.'}, status=400)
+        user.email = email
+        user.first_name = (data.get('first_name') or '').strip() or user.first_name
+        user.last_name = (data.get('last_name') or '').strip() or user.last_name
+        if 'is_active' in data:
+            user.is_active = bool(data.get('is_active'))
+
+        user.save()
+        log_audit(actor, 'user.update', target=user, summary=f'Updated account {user.email}.',
+                  metadata={'account_type': get_account_type(user)}, request=request)
+        return JsonResponse({'message': 'User updated successfully', **self._serialize(user)}, status=200)
+
+    def delete(self, request, *args, **kwargs):
+        actor = request.user
+        if not (self._is_root(actor) or self._is_head(actor)):
+            return JsonResponse({'error': 'Only a Superadmin or Department Head may delete accounts.'}, status=403)
+        try:
+            user = User.objects.get(userID=kwargs.get('userID'))
+        except User.DoesNotExist:
+            return JsonResponse({'error': 'User not found.'}, status=404)
+        if self._is_head(actor):
+            if not self._in_scope(actor, user) or self._is_privileged(user):
+                return JsonResponse({'error': 'You may only delete non-privileged accounts in your own department.'}, status=403)
+        if user.userID == getattr(actor, 'userID', None):
+            return JsonResponse({'error': 'You cannot delete your own account.'}, status=400)
+        email = user.email
+        userID = user.userID
+        user.delete()
+        log_audit(actor, 'user.delete', summary=f'Deleted account {email}.', metadata={'userID': userID}, request=request)
+        return JsonResponse({'message': 'User deleted successfully.'}, status=200)
 
 
 class SubmissionReviewViewSet(viewsets.ModelViewSet):

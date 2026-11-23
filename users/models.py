@@ -20,7 +20,11 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
     is_headdept = models.BooleanField(default=False)
     is_faculty = models.BooleanField(default=False)
     is_student = models.BooleanField(default=True)
-    
+    # Department-level administration. `is_headdept` is retained as a legacy
+    # alias; `is_department_head` is the canonical flag used by the workflow.
+    is_department_head = models.BooleanField(default=False)
+    department = models.CharField(max_length=255, blank=True, default='')
+
     objects = UserAccountManager()
 
     USERNAME_FIELD = "email"
@@ -49,6 +53,23 @@ class Faculty(models.Model):
 
     def __str__(self):
         return self.name
+
+class Department(models.Model):
+    """Departments governed by Superadmin; used to scope Department Heads."""
+
+    departmentID = models.AutoField(primary_key=True)
+    name = models.CharField(max_length=255, unique=True)
+    code = models.CharField(max_length=50, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Department'
+        verbose_name_plural = 'Departments'
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
 
 class Manuscript(models.Model):
     STATUS_CHOICES = [
@@ -155,16 +176,256 @@ class ApplicationDefense(models.Model):
     panel2 = models.ForeignKey(Faculty, on_delete=models.SET_NULL, null=True, blank=True, related_name="application_panel2")
     panel3 = models.ForeignKey(Faculty, on_delete=models.SET_NULL, null=True, blank=True, related_name="application_panel3")
     documenter = models.CharField(max_length=255, null=True, blank=True)
-    pdf_file = models.FileField(upload_to='defense_application/', blank=True, null=True)    
+    pdf_file = models.FileField(upload_to='defense_application/', blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     user = models.ForeignKey(UserAccount, on_delete=models.CASCADE, related_name="application_defenses")
+
+    # --- Stateful defense workflow (legacy fields above are preserved) ---
+    STATUS_CHOICES = [
+        ('draft', 'Draft'),
+        ('submitted', 'Submitted'),
+        ('pending', 'Pending Review'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('revision_required', 'Revision Required'),
+    ]
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='draft', db_index=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    current_attempt = models.PositiveIntegerField(default=1)
+    panel_locked = models.BooleanField(default=False)
+    # Dynamic proponent rows: [{"name": "...", "email": "...", "user": id|null}]
+    proponents = models.JSONField(default=list, blank=True)
+    form_data = models.JSONField(default=dict, blank=True)
+    decision_reason = models.TextField(blank=True, default='')
+    group_members = models.ManyToManyField(
+        UserAccount, blank=True, related_name='research_group_applications',
+        help_text="Accounts allowed to edit/submit this research group's application.",
+    )
 
     class Meta:
         verbose_name = "Application Defense"
         verbose_name_plural = "Student Application Defenses"
 
     def __str__(self):
-        return self.research_title
+        return self.research_title or f'Application {self.applicationID}'
+
+class PanelAssignment(models.Model):
+    """A Department Head's assignment of a faculty member to a defense panel.
+
+    A declining member is retained (is_active=False) so the response history is
+    never lost. A replacement gets a new row for the same application/attempt.
+    """
+
+    POSITION_CHOICES = [
+        ('panel_chair', 'Panel Chair'),
+        ('adviser', 'Adviser'),
+        ('panel1', 'Member 1'),
+        ('panel2', 'Member 2'),
+        ('panel3', 'Member 3'),
+        ('extra', 'Additional Member'),
+    ]
+    RESPONSE_CHOICES = [
+        ('pending', 'Pending'),
+        ('accepted', 'Accepted'),
+        ('declined', 'Declined'),
+    ]
+
+    assignmentID = models.AutoField(primary_key=True)
+    application = models.ForeignKey(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='panel_assignments'
+    )
+    panelist = models.ForeignKey(
+        Faculty, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='panel_assignments',
+    )
+    position = models.CharField(max_length=20, choices=POSITION_CHOICES, default='extra')
+    slot = models.PositiveIntegerField(default=0, help_text='Ordering for additional members.')
+    attempt = models.PositiveIntegerField(default=1)
+    response = models.CharField(max_length=20, choices=RESPONSE_CHOICES, default='pending')
+    response_reason = models.TextField(blank=True, default='')
+    responded_at = models.DateTimeField(null=True, blank=True)
+    assigned_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='panel_assignments_made',
+    )
+    is_active = models.BooleanField(default=True)
+    is_correction = models.BooleanField(default=False)
+    superseded_by = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='supersedes',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['attempt', 'position', 'slot', 'assignmentID']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['application', 'panelist', 'attempt'],
+                condition=models.Q(is_active=True),
+                name='uniq_active_panelist_per_attempt',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.panelist} -> {self.application_id} ({self.response})'
+
+
+class PanelApproval(models.Model):
+    """Signed decision for a specific panelist / application attempt."""
+
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('revision_required', 'Revision Required'),
+    ]
+
+    approvalID = models.AutoField(primary_key=True)
+    application = models.ForeignKey(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='panel_approvals'
+    )
+    assignment = models.ForeignKey(
+        PanelAssignment, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='approvals',
+    )
+    panelist = models.ForeignKey(
+        Faculty, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='panel_approvals',
+    )
+    reviewer = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='panel_approvals',
+    )
+    attempt = models.PositiveIntegerField(default=1)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    signature = models.FileField(upload_to='signatures/', blank=True, null=True)
+    comments = models.TextField(blank=True, default='')
+    reason = models.TextField(blank=True, default='')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-approvalID']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['application', 'panelist', 'attempt'],
+                name='uniq_panel_approval_per_attempt',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.panelist} {self.status} ({self.application_id})'
+
+
+class DefenseSchedule(models.Model):
+    STATUS_CHOICES = [
+        ('proposed', 'Proposed'),
+        ('confirmed', 'Confirmed'),
+        ('cancelled', 'Cancelled'),
+    ]
+
+    scheduleID = models.AutoField(primary_key=True)
+    application = models.ForeignKey(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='schedules'
+    )
+    stage = models.CharField(max_length=20, blank=True, default='')
+    attempt = models.PositiveIntegerField(default=1)
+    defense_date = models.DateField()
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+    venue_or_link = models.CharField(max_length=500, blank=True, default='')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='proposed')
+    created_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='schedules_created',
+    )
+    confirmed_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='schedules_confirmed',
+    )
+    proposed_at = models.DateTimeField(auto_now_add=True)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['defense_date', 'start_time']
+
+    def __str__(self):
+        return f'{self.stage} {self.defense_date} {self.start_time}-{self.end_time}'
+
+
+class Notification(models.Model):
+    notificationID = models.AutoField(primary_key=True)
+    recipient = models.ForeignKey(
+        UserAccount, on_delete=models.CASCADE, related_name='notifications'
+    )
+    category = models.CharField(max_length=50, default='workflow')
+    title = models.CharField(max_length=255)
+    message = models.TextField(blank=True, default='')
+    link = models.CharField(max_length=500, blank=True, default='')
+    metadata = models.JSONField(default=dict, blank=True)
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.category}: {self.title}'
+
+
+class SystemSetting(models.Model):
+    """Shared RKIVE settings (ISO numbering and similar governance values)."""
+
+    settingID = models.AutoField(primary_key=True)
+    key = models.CharField(max_length=120, unique=True)
+    value = models.TextField(blank=True, default='')
+    description = models.TextField(blank=True, default='')
+    updated_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='settings_updated',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['key']
+
+    def __str__(self):
+        return f'{self.key} = {self.value}'
+
+
+class OfficialTemplate(models.Model):
+    """Admin-managed official Word templates, one active set per form/stage."""
+
+    CODE_CHOICES = [
+        ('application', 'Concept Application Form'),
+        ('proposal', 'Proposal Application Form'),
+        ('final', 'Final Application Form'),
+        ('panel', 'Panel Nomination Form'),
+    ]
+
+    templateID = models.AutoField(primary_key=True)
+    code = models.CharField(max_length=30, choices=CODE_CHOICES, unique=True)
+    name = models.CharField(max_length=255, blank=True, default='')
+    form_number = models.CharField(max_length=100, blank=True, default='')
+    revision = models.CharField(max_length=50, blank=True, default='')
+    effective_date = models.DateField(null=True, blank=True)
+    file = models.FileField(upload_to='official_templates/', blank=True, null=True)
+    is_active = models.BooleanField(default=True)
+    updated_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='official_templates_updated',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['code']
+
+    def __str__(self):
+        return f'{self.code} ({self.form_number or self.name or self.templateID})'
+
 
 class PanelApplication(models.Model):
     panelID = models.AutoField(primary_key=True)
@@ -247,3 +508,32 @@ class ManuscriptBookmark(models.Model):
 
     def __str__(self):
         return f'{self.user_id} -> {self.manuscript_id}'
+
+
+class AuditLog(models.Model):
+    """System and academic administration audit trail."""
+
+    logID = models.AutoField(primary_key=True)
+    actor = models.ForeignKey(
+        UserAccount,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='audit_logs',
+    )
+    action = models.CharField(max_length=120, db_index=True)
+    target_type = models.CharField(max_length=120, blank=True, default='')
+    target_id = models.CharField(max_length=64, blank=True, default='')
+    summary = models.TextField(blank=True, default='')
+    metadata = models.JSONField(default=dict, blank=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = 'Audit Log'
+        verbose_name_plural = 'Audit Logs'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        actor = getattr(self.actor, 'email', 'system')
+        return f'{self.created_at:%Y-%m-%d %H:%M} {actor} {self.action}'
