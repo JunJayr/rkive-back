@@ -41,6 +41,10 @@ from .workflow_views import (
     ApplicationDetailView,
     ApplicationSubmitView,
     ApplicationReviseView,
+    PanelNominationListCreateView,
+    PanelNominationDetailView,
+    PanelNominationSubmitView,
+    PanelNominationReviseView,
     PanelAssignmentView,
     PanelAssignmentRemoveView,
     PanelCorrectionUnlockView,
@@ -111,6 +115,10 @@ urlpatterns = [
 
     # Stateful defense workflow
     path('workflow/status/', WorkflowStatusView.as_view()),
+    path('panel-nominations/', PanelNominationListCreateView.as_view()),
+    path('panel-nominations/<int:nomination_id>/', PanelNominationDetailView.as_view()),
+    path('panel-nominations/<int:nomination_id>/submit/', PanelNominationSubmitView.as_view()),
+    path('panel-nominations/<int:nomination_id>/revise/', PanelNominationReviseView.as_view()),
     path('applications/', ApplicationListCreateView.as_view()),
     path('applications/<int:application_id>/', ApplicationDetailView.as_view()),
     path('applications/<int:application_id>/submit/', ApplicationSubmitView.as_view()),

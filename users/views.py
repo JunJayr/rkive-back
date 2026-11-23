@@ -1260,6 +1260,10 @@ class FacultyApplicationReviewView(APIView):
         completeness = committee_review_completeness(obj)
         review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
         is_chair = is_committee_chair_for(request.user, obj)
+        if app_type == 'panel_nomination':
+            from .workflow_services import set_nomination_decision
+            formal = bool(committee_decision or is_chair or is_superadmin(request.user))
+            set_nomination_decision(obj, review_status, request.user, comments, formal=formal)
         log_audit(
             request.user,
             'application.committee_decision' if (committee_decision or is_chair) else 'application.review',

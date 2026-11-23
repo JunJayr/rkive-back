@@ -3,6 +3,7 @@ import os
 from datetime import datetime
 
 from django.conf import settings
+from django.db import transaction
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -12,23 +13,28 @@ from rest_framework.views import APIView
 
 from .models import (
     ApplicationDefense, DefenseSchedule, Department, Faculty, Notification,
-    OfficialTemplate, PanelApproval, PanelAssignment, SystemSetting, UserAccount,
+    OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment,
+    SystemSetting, UserAccount,
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
     is_research_admin, is_superadmin, log_audit,
 )
 from .workflow_services import (
-    DEPARTMENT_ROLES, WorkflowError, active_assignment_for_panelist,
+    APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError,
+    active_assignment_for_panelist, apply_application_data,
     assign_panelist, attach_signature, can_assign_panels, can_edit_application,
     can_manage_department, can_manage_settings, can_submit_for_group,
     can_view_application, confirm_schedule, find_schedule_conflicts,
-    is_department_head, notify, panelist_schedules, propose_schedule,
+    is_department_head, is_group_member, latest_nomination,
+    nomination_blockers, nomination_for_application, nomination_roster,
+    normalize_proponents, notify, panelist_schedules, propose_schedule,
     record_panel_decision, refresh_panel_lock, remove_panelist,
     render_signed_form, respond_to_assignment, revise_application,
-    serialize_application, serialize_assignment, serialize_schedule, stage_of,
-    stage_gate, submission_blockers, unlock_panel_for_correction,
-    user_department,
+    revise_nomination, save_nomination, seed_assignments_from_roster,
+    serialize_application, serialize_assignment, serialize_nomination,
+    serialize_schedule, set_nomination_decision, stage_of, stage_gate,
+    submission_blockers, unlock_panel_for_correction, user_department,
 )
 
 
@@ -81,14 +87,22 @@ def _sync_proponents(app, proponents):
             app.co_researcher4 = (current + '; ' + name).strip('; ')
 
 
-_APPLICATION_FIELDS = (
-    'department', 'research_title', 'lead_researcher', 'lead_contactno',
-    'datetime_defense', 'place_defense', 'documenter',
-)
-
-
 def _apply_application_fields(app, data, actor=None):
-    for field in _APPLICATION_FIELDS:
+    """Apply form values without letting the client substitute faculty.
+
+    Once a group has an approved nomination, the server-resolved roster always
+    wins. Legacy records without a nomination keep their original behavior.
+    """
+    nomination = (
+        nomination_for_application(app, approved_only=True)
+        if app.pk else latest_nomination(
+            getattr(app, 'user', None), data.get('research_title'), approved_only=True
+        )
+    )
+    roster = nomination_roster(nomination) if nomination else []
+    if roster:
+        return apply_application_data(app, data, roster, nomination)
+    for field in APPLICATION_FIELDS:
         if field in data:
             setattr(app, field, data.get(field) or '')
     for field in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
@@ -145,6 +159,9 @@ class ApplicationListCreateView(APIView):
             return _error('research_title is required.')
         _apply_application_fields(app, data, request.user)
         app.save()
+        nomination = nomination_for_application(app, approved_only=True)
+        if nomination:
+            seed_assignments_from_roster(app, nomination_roster(nomination), request.user)
         member_ids = data.get('group_member_ids') or []
         if isinstance(member_ids, (int, str)):
             member_ids = [member_ids]
@@ -190,19 +207,34 @@ class ApplicationSubmitView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, application_id):
-        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
-        if not can_submit_for_group(request.user, app):
-            return _error('Only a member of the research group may submit this application.', 403,
-                          code='forbidden')
-        reasons = submission_blockers(app)
-        if reasons:
-            return _error('Application is not ready to submit.', 409, code='panel_not_ready', reasons=reasons)
-        from django.utils import timezone
-        app.status = 'submitted'
-        app.submitted_at = timezone.now()
-        app.panel_locked = True
-        app.decision_reason = ''
-        app.save(update_fields=['status', 'submitted_at', 'panel_locked', 'decision_reason'])
+        with transaction.atomic():
+            app = get_object_or_404(
+                ApplicationDefense.objects.select_for_update(), applicationID=application_id
+            )
+            if not can_submit_for_group(request.user, app):
+                return _error('Only a member of the research group may submit this application.', 403,
+                              code='forbidden')
+            # A retry after a lost response must not create a second attempt.
+            if app.status in ('submitted', 'pending', 'approved'):
+                payload = serialize_application(app, request.user)
+                payload['already_submitted'] = True
+                return Response(payload)
+            reasons = submission_blockers(app)
+            if reasons:
+                return _error('Application is not ready to submit.', 409, code='panel_not_ready', reasons=reasons)
+            from django.utils import timezone
+            nomination = nomination_for_application(app, approved_only=True)
+            if nomination:
+                app.nomination = nomination
+                app.faculty_roster = nomination_roster(nomination)
+            app.status = 'submitted'
+            app.submitted_at = timezone.now()
+            app.panel_locked = True
+            app.decision_reason = ''
+            app.save(update_fields=[
+                'status', 'submitted_at', 'panel_locked', 'decision_reason',
+                'nomination', 'faculty_roster',
+            ])
         log_audit(request.user, 'application.submitted', target=app,
                   summary=f'Submitted {stage_of(app)} defense application.',
                   metadata={'attempt': app.current_attempt}, request=request)
@@ -226,7 +258,119 @@ class ApplicationReviseView(APIView):
             revise_application(app, request.user)
         except WorkflowError as exc:
             return _workflow_error_response(exc)
+        roster = app.faculty_roster or nomination_roster(nomination_for_application(app))
+        seed_assignments_from_roster(app, roster, request.user)
         return Response(serialize_application(app, request.user))
+
+
+def _nomination_visible(user, nomination):
+    return is_group_member(user, nomination) or can_manage_department(
+        user, nomination.department or user_department(user)
+    )
+
+
+def _nomination_editable(user, nomination):
+    return nomination.status in ('draft', 'rejected', 'revision_required') and _nomination_visible(
+        user, nomination
+    )
+
+
+class PanelNominationListCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        qs = PanelApplication.objects.select_related('user').order_by('-created_at', '-panelID')
+        scope = (request.GET.get('scope') or 'mine').strip()
+        if scope == 'mine':
+            qs = [n for n in qs if _nomination_visible(request.user, n)]
+            return Response([serialize_nomination(n, request.user, include_history=False) for n in qs[:200]])
+        if not (is_department_head(request.user) or is_superadmin(request.user)):
+            return _error('Department scope is restricted to Department Heads.', 403)
+        department = user_department(request.user)
+        if not is_superadmin(request.user):
+            qs = qs.filter(department__iexact=department)
+        return Response([serialize_nomination(n, request.user, include_history=False) for n in qs[:200]])
+
+    def post(self, request):
+        data = dict(request.data or {})
+        submit = bool(data.pop('submit', False))
+        try:
+            nomination, _ = save_nomination(request.user, data, submit=submit)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_nomination(nomination, request.user), status=201)
+
+
+class PanelNominationDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def _load(self, nomination_id):
+        return get_object_or_404(
+            PanelApplication.objects.select_related('user'), panelID=nomination_id
+        )
+
+    def get(self, request, nomination_id):
+        nomination = self._load(nomination_id)
+        if not _nomination_visible(request.user, nomination):
+            return _error('You do not have access to this nomination.', 403)
+        return Response(serialize_nomination(nomination, request.user))
+
+    def patch(self, request, nomination_id):
+        nomination = self._load(nomination_id)
+        if not _nomination_editable(request.user, nomination):
+            return _error('This nomination can no longer be edited.', 403,
+                          code='blocked', reasons=nomination_blockers(nomination))
+        payload = dict(request.data or {})
+        if 'faculty_roster' not in payload and not any(
+            key in payload for key in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3')
+        ):
+            payload['faculty_roster'] = nomination.faculty_roster
+        if 'proponents' not in payload:
+            payload['proponents'] = nomination.proponents
+        submit = bool(payload.pop('submit', False))
+        try:
+            save_nomination(request.user, payload, nomination=nomination, submit=submit)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_nomination(nomination, request.user))
+
+
+class PanelNominationSubmitView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, nomination_id):
+        nomination = get_object_or_404(PanelApplication, panelID=nomination_id)
+        if not is_group_member(request.user, nomination):
+            return _error('Only a member of the research group may submit this nomination.', 403,
+                          code='forbidden')
+        if nomination.status in ('submitted', 'pending', 'approved'):
+            payload = serialize_nomination(nomination, request.user)
+            payload['already_submitted'] = True
+            return Response(payload)
+        try:
+            save_nomination(
+                request.user, serialize_nomination(nomination, include_history=False),
+                nomination=nomination, submit=True,
+            )
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_nomination(nomination, request.user))
+
+
+class PanelNominationReviseView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, nomination_id):
+        nomination = get_object_or_404(PanelApplication, panelID=nomination_id)
+        if not (is_group_member(request.user, nomination) or can_manage_department(
+            request.user, nomination.department or user_department(request.user)
+        )):
+            return _error('Not authorized to revise this nomination.', 403)
+        try:
+            revise_nomination(nomination, request.user)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_nomination(nomination, request.user))
 
 
 class PanelAssignmentView(APIView):

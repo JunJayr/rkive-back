@@ -7,7 +7,8 @@ next step.
 """
 
 DEFAULT_DEFENSE_STAGES = [
-    {"key": "concept", "label": "Concept Defense", "requires": []},
+    {"key": "panel_nomination", "label": "Panel Nomination", "requires": []},
+    {"key": "concept", "label": "Concept Defense", "requires": ["panel_nomination"]},
     {"key": "proposal", "label": "Proposal Defense", "requires": ["concept"]},
     {"key": "final", "label": "Final Defense", "requires": ["proposal"]},
     {"key": "manuscript", "label": "Manuscript Publication", "requires": ["final"]},

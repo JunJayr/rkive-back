@@ -202,6 +202,14 @@ class ApplicationDefense(models.Model):
         UserAccount, blank=True, related_name='research_group_applications',
         help_text="Accounts allowed to edit/submit this research group's application.",
     )
+    # The approved Panel Nomination is the source of truth for the faculty
+    # roster. The snapshot below freezes that roster for this submission so a
+    # later nomination revision can never rewrite a historical Word form.
+    nomination = models.ForeignKey(
+        'PanelApplication', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='defenses',
+    )
+    faculty_roster = models.JSONField(default=list, blank=True)
 
     class Meta:
         verbose_name = "Application Defense"
@@ -445,6 +453,31 @@ class PanelApplication(models.Model):
     pdf_file = models.FileField(upload_to='panel_nomination/')
     created_at = models.DateTimeField(auto_now_add=True)
     user = models.ForeignKey(UserAccount, on_delete=models.CASCADE, related_name="panel_defenses")
+
+    # --- Stateful panel-nomination workflow (legacy columns preserved) ---
+    STATUS_CHOICES = [
+        ('draft', 'Draft'),
+        ('submitted', 'Submitted'),
+        ('pending', 'Pending Review'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('revision_required', 'Revision Required'),
+    ]
+    department = models.CharField(max_length=255, blank=True, default='')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='draft', db_index=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    current_attempt = models.PositiveIntegerField(default=1)
+    decision_reason = models.TextField(blank=True, default='')
+    # Dynamic proponent rows: [{"name": "...", "email": "...", "user": id|null}]
+    proponents = models.JSONField(default=list, blank=True)
+    # Ordered snapshot of the approved/proposed faculty roster.
+    faculty_roster = models.JSONField(default=list, blank=True)
+    form_data = models.JSONField(default=dict, blank=True)
+    group_members = models.ManyToManyField(
+        UserAccount, blank=True, related_name='research_group_nominations',
+        help_text="Accounts allowed to edit/submit this research group's nomination.",
+    )
 
     class Meta:
         verbose_name = "Panel Defense"

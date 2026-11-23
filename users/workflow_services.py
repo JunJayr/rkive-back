@@ -16,8 +16,8 @@ from django.utils import timezone
 
 from .models import (
     ApplicationDefense, DefenseSchedule, Department, Faculty, Notification,
-    OfficialTemplate, PanelApproval, PanelAssignment, SubmissionReview,
-    SystemSetting, UserAccount,
+    OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment,
+    SubmissionReview, SystemSetting, UserAccount,
 )
 from .services import (
     get_account_type, get_faculty_profile, is_research_admin, is_superadmin,
@@ -25,8 +25,9 @@ from .services import (
 )
 from .workflow import DEFAULT_DEFENSE_STAGES
 
-STAGE_ORDER = ['concept', 'proposal', 'final', 'manuscript']
+STAGE_ORDER = ['panel_nomination', 'concept', 'proposal', 'final', 'manuscript']
 STAGE_LABELS = {
+    'panel_nomination': 'Panel Nomination',
     'concept': 'Concept Defense',
     'proposal': 'Proposal Defense',
     'final': 'Final Defense',
@@ -35,6 +36,20 @@ STAGE_LABELS = {
 DEPARTMENT_HEAD_TYPES = {'department_head'}
 DEPARTMENT_ROLES = {'student', 'faculty', 'panel'}
 SIGNATURE_SLOTS = ('panel_chair', 'adviser', 'panel1', 'panel2', 'panel3')
+NOMINATION_ROLES = (
+    ('adviser', 'Research Adviser'),
+    ('panel_chair', 'Panel Chair'),
+    ('panel1', 'Panel Member 1'),
+    ('panel2', 'Panel Member 2'),
+    ('panel3', 'Panel Member 3'),
+)
+NOMINATION_FIELDS = (
+    'department', 'research_title', 'lead_researcher', 'lead_contactno',
+)
+APPLICATION_FIELDS = (
+    'department', 'research_title', 'lead_researcher', 'lead_contactno',
+    'datetime_defense', 'place_defense', 'documenter',
+)
 
 
 class WorkflowError(Exception):
@@ -162,6 +177,372 @@ def stage_of(app):
     return (getattr(app, 'defense_type', '') or 'concept').strip().lower()
 
 
+# ---------------------------------------------------------------------------
+# Panel Nomination: persisted first stage and approved faculty roster
+# ---------------------------------------------------------------------------
+def normalize_title(value):
+    return _normalize(value)
+
+
+def latest_nomination(user, title, approved_only=False):
+    """Find the nomination for this group, mirroring legacy title matching."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return None
+    qs = PanelApplication.objects.filter(user=user).order_by('-created_at', '-panelID')
+    title = (title or '').strip()
+    if title:
+        qs = qs.filter(Q(research_title__iexact=title) | Q(research_title__icontains=title))
+    if approved_only:
+        qs = qs.filter(status='approved')
+    return qs.first()
+
+
+def nomination_for_application(app, approved_only=False):
+    nomination = getattr(app, 'nomination', None)
+    if nomination is not None:
+        if not approved_only or nomination.status == 'approved':
+            return nomination
+        return None
+    return latest_nomination(app.user, app.research_title, approved_only=approved_only)
+
+
+def _roster_label(role):
+    for key, label in NOMINATION_ROLES:
+        if key == role:
+            return label
+    if role.startswith('panel'):
+        suffix = role.replace('panel', '')
+        return f'Panel Member {suffix}' if suffix.isdigit() else 'Panel Member'
+    return role.replace('_', ' ').title()
+
+
+def sanitize_roster(value):
+    """Build an ordered roster from database-backed faculty IDs only."""
+    entries = []
+    seen = set()
+    for item in value or []:
+        if not isinstance(item, dict):
+            continue
+        faculty_id = item.get('faculty_id', item.get('id'))
+        faculty = Faculty.objects.filter(facultyID=faculty_id).first() if faculty_id else None
+        if not faculty or faculty.facultyID in seen:
+            continue
+        seen.add(faculty.facultyID)
+        role = str(item.get('role') or 'extra').strip().lower()
+        if role not in {key for key, _ in NOMINATION_ROLES} and not role.startswith('panel'):
+            role = 'extra'
+        entries.append({
+            'role': role,
+            'label': _roster_label(role),
+            'faculty_id': faculty.facultyID,
+            'name': faculty.name,
+            'title': faculty.title or '',
+        })
+    return entries
+
+
+def nomination_roster(nomination):
+    """Ordered roster for a nomination, including backfilled legacy records."""
+    if not nomination:
+        return []
+    stored = sanitize_roster(nomination.faculty_roster or [])
+    if stored:
+        return stored
+    faculty_map = {f.facultyID: f for f in Faculty.objects.all()}
+    result = []
+    for role, label in NOMINATION_ROLES:
+        faculty_id = getattr(nomination, f'{role}_id', None)
+        if not faculty_id:
+            continue
+        faculty = faculty_map.get(faculty_id)
+        result.append({
+            'role': role,
+            'label': label,
+            'faculty_id': faculty_id,
+            'name': faculty.name if faculty else '',
+            'title': faculty.title if faculty else '',
+        })
+    return result
+
+
+def normalize_proponents(value):
+    result = []
+    if isinstance(value, str):
+        value = [value]
+    for item in value or []:
+        if isinstance(item, dict):
+            name = (item.get('name') or '').strip()
+            if not name:
+                continue
+            result.append({
+                'name': name,
+                'email': (item.get('email') or '').strip(),
+                'user': item.get('user') or None,
+            })
+        else:
+            name = str(item or '').strip()
+            if name:
+                result.append({'name': name, 'email': '', 'user': None})
+    return result
+
+
+def sync_legacy_roster_fields(obj, roster):
+    for role, _ in NOMINATION_ROLES:
+        setattr(obj, f'{role}_id', None)
+    for entry in roster:
+        role = entry.get('role')
+        if role in {key for key, _ in NOMINATION_ROLES}:
+            setattr(obj, f'{role}_id', entry.get('faculty_id'))
+
+
+def sync_legacy_proponent_fields(obj, proponents):
+    for index in range(1, 6):
+        field = 'co_researcher' if index == 1 else f'co_researcher{index}'
+        setattr(obj, field, '')
+    for index, item in enumerate(proponents[:5]):
+        field = 'co_researcher' if index == 0 else f'co_researcher{index + 1}'
+        setattr(obj, field, item.get('name', ''))
+
+
+def apply_nomination_data(nomination, data, actor=None):
+    """Persist submitted nomination values using server-resolved faculty."""
+    data = data or {}
+    for field in NOMINATION_FIELDS:
+        if field in data:
+            setattr(nomination, field, data.get(field) or '')
+    roster_value = data.get('faculty_roster')
+    if roster_value is None:
+        roster_value = [
+            {'role': role, 'faculty_id': data.get(role)}
+            for role, _ in NOMINATION_ROLES
+            if data.get(role)
+        ]
+    nomination.faculty_roster = sanitize_roster(roster_value)
+    nomination.proponents = normalize_proponents(data.get('proponents'))
+    nomination.form_data = dict(data) if isinstance(data, dict) else {}
+    sync_legacy_roster_fields(nomination, nomination.faculty_roster)
+    sync_legacy_proponent_fields(nomination, nomination.proponents)
+    nomination.department = nomination.department or (getattr(actor, 'department', '') or '')
+    return nomination
+
+
+def nomination_blockers(nomination):
+    """Reasons shown beside a disabled nomination Submit button."""
+    reasons = []
+    status = nomination.status
+    if status in ('submitted', 'pending'):
+        reasons.append('This Panel Nomination has already been submitted and is under review.')
+    elif status == 'approved':
+        reasons.append('This Panel Nomination is already approved.')
+    elif status in ('rejected', 'revision_required'):
+        reasons.append((
+            'A revision attempt is required before resubmitting. '
+            + (nomination.decision_reason or '').strip()
+        ).strip())
+    if not (nomination.research_title or '').strip():
+        reasons.append('Research title is required.')
+    if len(nomination.proponents or []) < 3:
+        reasons.append('At least three research proponents are required.')
+    roles = {entry.get('role') for entry in (nomination.faculty_roster or [])}
+    for role in ('adviser', 'panel_chair', 'panel1'):
+        if role not in roles:
+            reasons.append(f'{_roster_label(role)} is required.')
+    non_adviser_ids = {
+        entry.get('faculty_id') for entry in (nomination.faculty_roster or [])
+        if entry.get('role') != 'adviser' and entry.get('faculty_id')
+    }
+    if len(non_adviser_ids) < 3:
+        reasons.append(
+            'At least three distinct nominated faculty members are required '
+            f'(currently {len(non_adviser_ids)}).'
+        )
+    return reasons
+
+
+def nomination_status_reason(nomination):
+    if not nomination:
+        return 'No approved Panel Nomination was found for this research group.'
+    status = nomination.status
+    if status == 'approved':
+        return ''
+    if status in ('rejected', 'revision_required'):
+        return 'Panel Nomination requires revision: ' + (nomination.decision_reason or 'See review comments.')
+    if status in ('submitted', 'pending'):
+        return 'Panel Nomination is still pending approval.'
+    return 'Panel Nomination has not been approved yet.'
+
+
+@transaction.atomic
+def save_nomination(user, data, nomination=None, submit=False):
+    created = nomination is None
+    nomination = nomination or PanelApplication(user=user, status='draft')
+    apply_nomination_data(nomination, data, user)
+    if submit:
+        blockers = nomination_blockers(nomination)
+        if blockers:
+            raise WorkflowError('Panel Nomination is not ready to submit.', 'blocked')
+        nomination.status = 'submitted'
+        nomination.submitted_at = timezone.now()
+        nomination.decision_reason = ''
+    nomination.save()
+    nomination.group_members.add(user)
+    if created:
+        log_audit(user, 'nomination.created', target=nomination,
+                  summary='Created Panel Nomination.',
+                  metadata={'nomination_id': nomination.panelID}, request=None)
+    if submit:
+        log_audit(user, 'nomination.submitted', target=nomination,
+                  summary='Submitted Panel Nomination.',
+                  metadata={'nomination_id': nomination.panelID, 'attempt': nomination.current_attempt},
+                  request=None)
+    return nomination, created
+
+
+@transaction.atomic
+def revise_nomination(nomination, actor):
+    if nomination.status not in ('rejected', 'revision_required'):
+        raise WorkflowError('Only a rejected nomination can be revised.', 'invalid')
+    nomination.status = 'draft'
+    nomination.current_attempt += 1
+    nomination.submitted_at = None
+    nomination.approved_at = None
+    nomination.decision_reason = ''
+    nomination.save(update_fields=[
+        'status', 'current_attempt', 'submitted_at', 'approved_at', 'decision_reason',
+    ])
+    log_audit(actor, 'nomination.revised', target=nomination,
+              summary=f'Started nomination revision {nomination.current_attempt}.',
+              metadata={'attempt': nomination.current_attempt}, request=None)
+    return nomination
+
+
+@transaction.atomic
+def set_nomination_decision(nomination, status, actor, comments='', formal=False):
+    """Mirror a committee review decision onto the nomination workflow."""
+    if status not in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('Invalid nomination decision.', 'invalid')
+    if not formal:
+        nomination.status = 'pending'
+        nomination.decision_reason = comments or ''
+    else:
+        nomination.status = status
+        nomination.decision_reason = '' if status == 'approved' else (comments or 'See review comments.')
+        if status == 'approved':
+            nomination.approved_at = timezone.now()
+    nomination.save(update_fields=['status', 'decision_reason', 'approved_at'])
+    recipients = {nomination.user_id}
+    recipients.update(nomination.group_members.values_list('userID', flat=True))
+    for user in UserAccount.objects.filter(userID__in=recipients, is_active=True):
+        notify(user, 'Panel Nomination decision',
+               f'{nomination.research_title or "Your Panel Nomination"} was {status}.',
+               'application_decision', '/user/panel-nomination',
+               {'nomination_id': nomination.panelID})
+    return nomination
+
+
+def serialize_nomination(nomination, user=None, include_history=True):
+    reviews = panel_reviews(nomination)
+    data = {
+        'nomination_id': nomination.panelID,
+        'id': nomination.panelID,
+        'panelID': nomination.panelID,
+        'stage': 'panel_nomination',
+        'stage_label': STAGE_LABELS['panel_nomination'],
+        'department': nomination.department or '',
+        'research_title': nomination.research_title or '',
+        'lead_researcher': nomination.lead_researcher or '',
+        'lead_contactno': nomination.lead_contactno or '',
+        'proponents': nomination.proponents or [],
+        'faculty_roster': nomination.faculty_roster or nomination_roster(nomination),
+        'form_data': nomination.form_data or {},
+        'status': nomination.status,
+        'decision_reason': nomination.decision_reason or '',
+        'submitted_at': nomination.submitted_at.isoformat() if nomination.submitted_at else None,
+        'approved_at': nomination.approved_at.isoformat() if nomination.approved_at else None,
+        'attempt': nomination.current_attempt,
+        'created_at': nomination.created_at.isoformat() if nomination.created_at else None,
+        'docx_file': nomination.docx_file.name if nomination.docx_file else '',
+        'pdf_file': nomination.pdf_file.name if nomination.pdf_file else '',
+        'submit_blockers': nomination_blockers(nomination),
+        'reason': nomination_status_reason(nomination),
+        'stage_gate': {
+            'stage': 'panel_nomination',
+            'satisfied': nomination.status == 'approved',
+            'missing': [] if nomination.status == 'approved' else ['panel_nomination'],
+            'message': nomination_status_reason(nomination),
+        },
+    }
+    if include_history:
+        data['reviews'] = [
+            {
+                'review_id': r.reviewID,
+                'reviewer': r.reviewer.name if r.reviewer else '',
+                'status': r.status,
+                'comments': r.comments,
+                'reviewed_at': r.reviewed_at.isoformat() if r.reviewed_at else None,
+            }
+            for r in reviews
+        ]
+    if user:
+        data['permissions'] = {
+            'can_view': is_group_member(user, nomination) or can_manage_department(user, nomination.department),
+            'can_edit': (
+                nomination.status in ('draft', 'rejected', 'revision_required')
+                and (is_group_member(user, nomination) or can_manage_department(user, nomination.department))
+            ),
+            'can_submit': is_group_member(user, nomination),
+        }
+    return data
+
+
+def apply_application_data(app, data, roster, nomination):
+    """Persist defense form values while locking faculty to the approved roster."""
+    data = data or {}
+    for field in APPLICATION_FIELDS:
+        if field in data:
+            setattr(app, field, data.get(field) or '')
+    app.proponents = normalize_proponents(data.get('proponents'))
+    app.form_data = dict(data)
+    app.faculty_roster = roster or []
+    if nomination:
+        app.nomination = nomination
+    sync_legacy_roster_fields(app, app.faculty_roster)
+    sync_legacy_proponent_fields(app, app.proponents)
+    return app
+
+
+def seed_assignments_from_roster(app, roster, actor=None):
+    """Seed the Department Head's panel with the approved nomination roster."""
+    if not roster:
+        return []
+    existing = active_assignments(app)
+    seen = {a.panelist_id for a in existing if a.panelist_id}
+    created = []
+    slot = 0
+    for entry in roster:
+        role = entry.get('role')
+        faculty_id = entry.get('faculty_id')
+        if role == 'adviser' or not faculty_id or faculty_id in seen:
+            continue
+        position = role if role in ('panel_chair', 'panel1', 'panel2', 'panel3') else 'extra'
+        if position == 'extra':
+            slot += 1
+        assignment = PanelAssignment.objects.create(
+            application=app, panelist_id=faculty_id, position=position, slot=slot,
+            attempt=app.current_attempt, assigned_by=actor, response='pending',
+        )
+        seen.add(faculty_id)
+        created.append(assignment)
+        faculty = Faculty.objects.filter(facultyID=faculty_id).first()
+        if faculty and faculty.user and getattr(faculty.user, 'is_active', False):
+            notify(faculty.user, 'Defense panel assignment',
+                   f'You were nominated as {_roster_label(role)} for '
+                   f'{app.research_title or "a defense application"}. Please accept or decline.',
+                   'panel_assignment', '/panel',
+                   {'assignment_id': assignment.assignmentID, 'application_id': app.applicationID})
+    return created
+
+
 def active_assignments(app, include_adviser=True):
     qs = app.panel_assignments.filter(attempt=app.current_attempt, is_active=True)
     if not include_adviser:
@@ -188,6 +569,28 @@ def approved_stages(user, app):
     for defense in qs.filter(status='approved'):
         approved.add(stage_of(defense))
 
+    # The approved Panel Nomination is the mandatory first stage.
+    if nomination_for_application(app, approved_only=True):
+        approved.add('panel_nomination')
+    else:
+        from django.contrib.contenttypes.models import ContentType
+        try:
+            nomination_ct = ContentType.objects.get(app_label='users', model='panelapplication')
+        except ContentType.DoesNotExist:
+            nomination_ct = None
+        if nomination_ct is not None:
+            nomination_ids = set(
+                PanelApplication.objects.filter(user=app.user)
+                .filter(Q(research_title__iexact=title) | Q(research_title__icontains=title))
+                .values_list('panelID', flat=True)
+            ) if title else set(
+                PanelApplication.objects.filter(user=app.user).values_list('panelID', flat=True)
+            )
+            if SubmissionReview.objects.filter(
+                content_type=nomination_ct, object_id__in=nomination_ids, status='approved'
+            ).exists():
+                approved.add('panel_nomination')
+
     ct = None
     try:
         from django.contrib.contenttypes.models import ContentType
@@ -211,8 +614,10 @@ def stage_gate(app):
     prerequisites = []
     for item in DEFAULT_DEFENSE_STAGES:
         if item['key'] == stage:
-            prerequisites = item['requires']
+            prerequisites = list(item['requires'])
             break
+    if stage in ('concept', 'proposal', 'final') and 'panel_nomination' not in prerequisites:
+        prerequisites.insert(0, 'panel_nomination')
     blocked = [p for p in prerequisites if p not in done]
     return {
         'stage': stage,
@@ -262,7 +667,10 @@ def submission_blockers(app):
 
     gate = stage_gate(app)
     if not gate['satisfied']:
-        reasons.append(gate['message'])
+        if 'panel_nomination' in gate['missing']:
+            reasons.append(nomination_status_reason(nomination_for_application(app)))
+        else:
+            reasons.append(gate['message'])
 
     readiness = panel_readiness(app)
     if readiness['distinct_count'] < 3:
@@ -931,11 +1339,34 @@ def _ensure_signature_rows(path):
     doc.save(path)
 
 
+def _get_or_create_defense_draft(user, context, stage, roster, nomination):
+    """Reuse a draft for this group/stage/title instead of duplicating rows."""
+    title = (context.get('research_title') or '').strip()
+    qs = ApplicationDefense.objects.filter(
+        user=user, defense_type=stage, status='draft',
+    ).order_by('-applicationID')
+    app = qs.filter(research_title__iexact=title).first() if title else None
+    created = app is None
+    if created:
+        app = ApplicationDefense(
+            user=user, defense_type=stage, status='draft',
+            department=context.get('department') or '',
+            research_title=title,
+        )
+    apply_application_data(app, context, roster, nomination)
+    app.save()
+    app.group_members.add(user)
+    if created:
+        seed_assignments_from_roster(app, roster, user)
+    return app, created
+
+
 def render_application_preview(user, data, stage, application_id=None):
     """Render the student's unsigned application preview (DOCX or PDF).
 
-    Existing endpoints keep their original response contract: a PDF when Word
-    automation is available, otherwise the generated DOCX.
+    Faculty are resolved from the approved Panel Nomination on the server, so
+    a modified client request cannot substitute a different roster. Submitted
+    values are persisted before the file is returned.
     """
     from docxtpl import DocxTemplate
     import shutil
@@ -962,29 +1393,39 @@ def render_application_preview(user, data, stage, application_id=None):
         }
         for key, value in defaults.items():
             context.setdefault(key, value or '')
-        proponents = app.proponents or []
-        for index in range(1, 6):
-            field = 'co_researcher' if index == 1 else f'co_researcher{index}'
-            context.setdefault(field, '')
-        for index, item in enumerate(proponents):
-            name = item.get('name', '') if isinstance(item, dict) else str(item)
-            field = 'co_researcher' if index == 0 else f'co_researcher{index + 1}'
-            if index < 4:
-                context[field] = name
-            elif index == 4:
-                context['co_researcher5'] = name
-            else:
-                context['co_researcher5'] = (context.get('co_researcher5', '') + '; ' + name).strip('; ')
-        for field in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
-            faculty = getattr(app, field, None)
-            context.setdefault(field, faculty.facultyID if faculty else '')
+        if not context.get('proponents'):
+            context['proponents'] = app.proponents or []
 
-    faculty_id_map = {}
-    for key in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
-        faculty_id = context.get(key)
-        faculty_id_map[f'{key}_id'] = int(faculty_id) if str(faculty_id or '').isdigit() else None
-        faculty = Faculty.objects.filter(facultyID=faculty_id).first() if faculty_id else None
-        context[key] = faculty.name if faculty else (str(faculty_id) if faculty_id else '')
+    title = (context.get('research_title') or '').strip()
+    candidate = app or ApplicationDefense(
+        user=user, defense_type=stage, status='draft',
+        department=context.get('department') or '', research_title=title,
+    )
+    gate = stage_gate(candidate)
+    if not gate['satisfied']:
+        raise WorkflowError(gate['message'], 'stage_gate')
+
+    nomination = nomination_for_application(app, approved_only=True) if app else (
+        latest_nomination(user, title, approved_only=True)
+    )
+    if not nomination:
+        raise WorkflowError(nomination_status_reason(None), 'stage_gate')
+    roster = nomination_roster(nomination)
+
+    if app:
+        apply_application_data(app, context, roster, nomination)
+        app.save()
+    else:
+        app, _ = _get_or_create_defense_draft(user, context, stage, roster, nomination)
+
+    for index in range(1, 6):
+        field = 'co_researcher' if index == 1 else f'co_researcher{index}'
+        context[field] = getattr(app, field, '') or ''
+    for entry in roster:
+        role = entry.get('role')
+        if role in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
+            context[role] = entry.get('name', '')
+            context[f'{role}_id'] = entry.get('faculty_id')
 
     for slot in SIGNATURE_SLOTS:
         context[f'signature_{slot}'] = '________________'
@@ -1033,35 +1474,9 @@ def render_application_preview(user, data, stage, application_id=None):
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         )
 
-    if app:
-        app.pdf_file = f'defense_application/{stored_name}'
-        app.save(update_fields=['pdf_file'])
-    else:
-        app = _create_application_from_context(user, context, stage, stored_name, faculty_id_map)
+    app.pdf_file = f'defense_application/{stored_name}'
+    app.save(update_fields=['pdf_file'])
     return serve_path, stored_name, content_type, app
-
-
-def _create_application_from_context(user, context, stage, stored_name, faculty_ids):
-    app = ApplicationDefense(
-        user=user, defense_type=stage, status='draft',
-        department=context.get('department') or '',
-        research_title=context.get('research_title') or '',
-        lead_researcher=context.get('lead_researcher') or '',
-        lead_contactno=context.get('lead_contactno') or '',
-        co_researcher=context.get('co_researcher') or '',
-        co_researcher1=context.get('co_researcher1') or '',
-        co_researcher2=context.get('co_researcher2') or '',
-        co_researcher3=context.get('co_researcher3') or '',
-        co_researcher4=context.get('co_researcher4') or '',
-        datetime_defense=context.get('datetime_defense') or '',
-        place_defense=context.get('place_defense') or '',
-        documenter=context.get('documenter') or '',
-        pdf_file=f'defense_application/{stored_name}',
-        **faculty_ids,
-    )
-    app.save()
-    app.group_members.add(user)
-    return app
 
 
 def _approval_for(app, faculty):
@@ -1113,35 +1528,56 @@ def render_signed_form(app):
         else:
             context['co_researcher5'] = (context.get('co_researcher5', '') + '; ' + name).strip('; ')
 
+    # The frozen roster is authoritative. Legacy records without a snapshot
+    # still fall back to their historical assignments/fields.
+    roster = app.faculty_roster or nomination_roster(app.nomination)
     faculty_by_position = {}
-    for assignment in active_assignments(app):
-        if assignment.panelist and assignment.position not in faculty_by_position:
-            faculty_by_position[assignment.position] = assignment.panelist
-    for position, field in (
-        ('panel_chair', 'panel_chair'), ('adviser', 'adviser'),
-        ('panel1', 'panel1'), ('panel2', 'panel2'), ('panel3', 'panel3'),
-    ):
-        faculty = faculty_by_position.get(position) or getattr(app, field, None)
-        context[field] = faculty.name if faculty else ''
+    extra_entries = []
+    if roster:
+        for entry in roster:
+            faculty = Faculty.objects.filter(facultyID=entry.get('faculty_id')).first()
+            role = entry.get('role')
+            display = entry.get('label') or _roster_label(role or 'extra')
+            if role in SIGNATURE_SLOTS:
+                faculty_by_position[role] = faculty
+                context[role] = entry.get('name') or (faculty.name if faculty else '')
+            else:
+                extra_entries.append({
+                    'name': entry.get('name') or (faculty.name if faculty else ''),
+                    'role': display,
+                    'faculty': faculty,
+                })
+    else:
+        for assignment in active_assignments(app):
+            if assignment.panelist and assignment.position not in faculty_by_position:
+                faculty_by_position[assignment.position] = assignment.panelist
+        for field in SIGNATURE_SLOTS:
+            faculty = faculty_by_position.get(field) or getattr(app, field, None)
+            context[field] = faculty.name if faculty else ''
+        for assignment in active_assignments(app):
+            if assignment.position in SIGNATURE_SLOTS or not assignment.panelist:
+                continue
+            extra_entries.append({
+                'name': assignment.panelist.name,
+                'role': assignment.get_position_display(),
+                'faculty': assignment.panelist,
+            })
 
     signature_count = 0
     extra_signatures = []
     for slot in SIGNATURE_SLOTS:
-        faculty = faculty_by_position.get(slot) or getattr(app, slot, None)
+        faculty = faculty_by_position.get(slot)
         approval = _approval_for(app, faculty)
         if approval and approval.signature and os.path.exists(approval.signature.path):
             context[f'signature_{slot}'] = InlineImage(doc, approval.signature.path, width=Inches(1.05))
             signature_count += 1
         else:
             context[f'signature_{slot}'] = '________________'
-    for assignment in active_assignments(app):
-        if assignment.position in SIGNATURE_SLOTS or not assignment.panelist:
-            continue
-        approval = _approval_for(app, assignment.panelist)
+    for entry in extra_entries:
         extra_signatures.append({
-            'name': assignment.panelist.name,
-            'role': assignment.get_position_display(),
-            'approval': approval,
+            'name': entry['name'],
+            'role': entry['role'],
+            'approval': _approval_for(app, entry.get('faculty')),
         })
     if any(item['approval'] and item['approval'].signature for item in extra_signatures):
         context['signature_extra'] = 'See appendix'
@@ -1212,6 +1648,13 @@ def serialize_approval(approval, include_signature=True):
 
 def serialize_application(app, user=None, include_history=True):
     assignments = list(active_assignments(app))
+    gate = stage_gate(app)
+    blockers = submission_blockers(app)
+    reason = (
+        (app.decision_reason or '').strip()
+        or ('' if gate['satisfied'] else gate['message'])
+        or (blockers[0] if blockers else '')
+    )
     data = {
         'application_id': app.applicationID,
         'id': app.applicationID,
@@ -1222,6 +1665,10 @@ def serialize_application(app, user=None, include_history=True):
         'lead_researcher': app.lead_researcher or '',
         'lead_contactno': app.lead_contactno or '',
         'proponents': app.proponents or [],
+        'form_data': app.form_data or {},
+        'faculty_roster': app.faculty_roster or nomination_roster(app.nomination),
+        'nomination_id': getattr(app, 'nomination_id', None),
+        'roster_read_only': bool(getattr(app, 'nomination_id', None) or app.faculty_roster),
         'co_researcher1': app.co_researcher1 or '',
         'co_researcher2': app.co_researcher2 or '',
         'co_researcher3': app.co_researcher3 or '',
@@ -1246,8 +1693,9 @@ def serialize_application(app, user=None, include_history=True):
         'created_at': app.created_at.isoformat() if app.created_at else None,
         'panel': [serialize_assignment(a) for a in assignments],
         'panel_readiness': panel_readiness(app),
-        'stage_gate': stage_gate(app),
-        'submit_blockers': submission_blockers(app),
+        'stage_gate': gate,
+        'submit_blockers': blockers,
+        'reason': reason,
         'other_reviewers': other_reviewers_complete(app),
         'form_url': f'/api/applications/{app.applicationID}/form/',
     }
