@@ -26,9 +26,10 @@ from .workflow_services import (
     assign_panelist, attach_signature, can_assign_panels, can_edit_application,
     can_manage_department, can_manage_settings, can_submit_for_group,
     can_view_application, confirm_schedule, find_schedule_conflicts,
-    is_department_head, is_group_member, latest_nomination,
+    approved_stages, is_department_head, is_group_member, latest_nomination,
     nomination_blockers, nomination_for_application, nomination_roster,
-    normalize_proponents, notify, panelist_schedules, propose_schedule,
+    nomination_status_reason, normalize_proponents, notify, panelist_schedules,
+    propose_schedule,
     record_panel_decision, refresh_panel_lock, remove_panelist,
     render_signed_form, respond_to_assignment, revise_application,
     revise_nomination, save_nomination, seed_assignments_from_roster,
@@ -817,21 +818,37 @@ class WorkflowStatusView(APIView):
     def get(self, request):
         from .workflow import get_workflow_config
         stages = []
-        apps = ApplicationDefense.objects.filter(user=request.user)
+        apps = list(ApplicationDefense.objects.filter(user=request.user))
+        nomination = latest_nomination(request.user, None)
+        probe = ApplicationDefense(user=request.user, research_title='')
+        done = approved_stages(request.user, probe)
         for item in get_workflow_config()['defense_stages']:
             key = item['key']
-            stage_apps = [a for a in apps if stage_of(a) == key]
-            latest = max(stage_apps, key=lambda a: (a.created_at, a.applicationID)) if stage_apps else None
+            if key == 'panel_nomination':
+                latest = nomination
+                available = True
+                missing = []
+                reason = nomination_status_reason(nomination)
+            else:
+                stage_apps = [a for a in apps if stage_of(a) == key]
+                latest = max(stage_apps, key=lambda a: (a.created_at, a.applicationID)) if stage_apps else None
+                probe.defense_type = key
+                probe.research_title = latest.research_title if latest else ''
+                gate = stage_gate(probe)
+                missing = gate['missing']
+                available = gate['satisfied']
+                reason = gate['message']
+                if not available and 'panel_nomination' in missing:
+                    reason = nomination_status_reason(nomination)
             stages.append({
                 'key': key,
                 'label': item['label'],
                 'requires': item['requires'],
-                'available': all(
-                    any(stage_of(a) == req and a.status == 'approved' for a in apps)
-                    for req in item['requires']
-                ),
+                'available': available,
                 'status': latest.status if latest else None,
-                'application_id': latest.applicationID if latest else None,
+                'reason': reason if not available else '',
+                'application_id': getattr(latest, 'applicationID', None),
+                'nomination_id': getattr(latest, 'panelID', None),
             })
         return Response({
             'stages': stages,

@@ -613,43 +613,59 @@ class ApplicationAdminDocxView(APIView):
 
 
 class PanelDocxView(APIView):
+    """Generate the official nomination form from the persisted nomination.
+
+    Repeated clicks reuse the same draft (or approved record) instead of
+    creating duplicate PanelApplication rows. Submitted values are written to
+    the database before the document is returned.
+    """
     def post(self, request, *args, **kwargs):
-        context = dict(request.data or {})
-        user = request.user
-        template_path = os.path.join(
-            settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_panel.docx'
+        from .workflow_services import (
+            PanelApplication, WorkflowError, render_panel_nomination_docx,
         )
 
-        if not os.path.exists(template_path):
-            return JsonResponse({'error': 'Template file not found.'}, status=404)
-        if DocxTemplate is None:
-            return JsonResponse({'error': 'DOCX template renderer is not available.'}, status=500)
+        payload = dict(request.data or {})
+        nomination_id = payload.pop('nomination_id', None)
+        submit = bool(payload.pop('submit', False))
+        nomination = None
+        if nomination_id:
+            nomination = PanelApplication.objects.filter(panelID=nomination_id).first()
+            if not nomination:
+                return JsonResponse({'error': 'Nomination not found.'}, status=404)
 
         docx_file_path = None
         pdf_file_path = None
         try:
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            docx_filename = f'Panel-Nomination_{timestamp}.docx'
+            docx_file_path, docx_filename, nomination = render_panel_nomination_docx(
+                request.user, payload, nomination=nomination, submit=submit,
+            )
             pdf_filename = docx_filename.replace('.docx', '.pdf')
-            docx_file_path = os.path.join(settings.MEDIA_ROOT, 'panel_nomination', docx_filename)
-            pdf_file_path = os.path.join(settings.MEDIA_ROOT, 'panel_nomination', pdf_filename)
-
-            os.makedirs(os.path.dirname(docx_file_path), exist_ok=True)
-
-            doc = DocxTemplate(template_path)
-            doc.render(self._prepare_docx_context(context))
-            doc.save(docx_file_path)
-
+            pdf_file_path = os.path.join(
+                settings.MEDIA_ROOT, 'panel_nomination', pdf_filename
+            )
             if self._convert_to_pdf(docx_file_path, pdf_file_path):
-                self._save_panel_record(user, context, docx_filename, pdf_filename)
+                nomination.pdf_file = f'panel_nomination/{pdf_filename}'
+                nomination.save(update_fields=['pdf_file'])
                 os.remove(docx_file_path)
-                return self._serve_file_response(pdf_file_path, pdf_filename, 'application/pdf')
-
-            # Word automation is optional: keep the generated DOCX and record it
-            # as the served artifact instead of failing the whole request.
-            self._save_panel_record(user, context, docx_filename, '')
-            return self._serve_file_response(docx_file_path, docx_filename, DOCX_CONTENT_TYPE)
-
+                response = self._serve_file_response(pdf_file_path, pdf_filename, 'application/pdf')
+            else:
+                # Word automation is optional: keep the generated DOCX.
+                response = self._serve_file_response(
+                    docx_file_path, docx_filename, DOCX_CONTENT_TYPE
+                )
+            response['X-Nomination-ID'] = str(nomination.panelID)
+            return response
+        except WorkflowError as exc:
+            for path in (docx_file_path, pdf_file_path):
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            status = {
+                'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404,
+            }.get(exc.code, 400)
+            return JsonResponse({'error': exc.message, 'code': exc.code}, status=status)
         except Exception as exc:
             for path in (docx_file_path, pdf_file_path):
                 if path and os.path.exists(path):
@@ -658,19 +674,6 @@ class PanelDocxView(APIView):
                     except OSError:
                         pass
             return JsonResponse({'error': str(exc)}, status=500)
-
-    def _prepare_docx_context(self, context):
-        docx_context = context.copy()
-        for key in ['adviser', 'panel_chair', 'panel1', 'panel2', 'panel3']:
-            docx_context[key] = self._get_faculty_name(context.get(key))
-        return docx_context
-
-    def _get_faculty_name(self, faculty_id):
-        faculty = Faculty.objects.filter(facultyID=faculty_id).first()
-        return faculty.name if faculty else 'Unknown'
-
-    def _get_faculty_object(self, faculty_id):
-        return Faculty.objects.filter(facultyID=faculty_id).first()
 
     def _convert_to_pdf(self, docx_path, pdf_path):
         if Dispatch is None:
@@ -702,25 +705,6 @@ class PanelDocxView(APIView):
                     pythoncom.CoUninitialize()
                 except Exception:
                     pass
-
-    def _save_panel_record(self, user, context, docx_filename, pdf_filename):
-        return PanelApplication.objects.create(
-            user=user,
-            research_title=context.get('research_title'),
-            lead_researcher=context.get('lead_researcher'),
-            co_researcher=context.get('co_researcher'),
-            co_researcher1=context.get('co_researcher1'),
-            co_researcher2=context.get('co_researcher2'),
-            co_researcher3=context.get('co_researcher3'),
-            co_researcher4=context.get('co_researcher4'),
-            adviser=self._get_faculty_object(context.get('adviser')),
-            panel_chair=self._get_faculty_object(context.get('panel_chair')),
-            panel1=self._get_faculty_object(context.get('panel1')),
-            panel2=self._get_faculty_object(context.get('panel2')),
-            panel3=self._get_faculty_object(context.get('panel3')),
-            docx_file=f'panel_nomination/{docx_filename}',
-            pdf_file=f'panel_nomination/{pdf_filename}' if pdf_filename else '',
-        )
 
     def _serve_file_response(self, file_path, filename, content_type):
         response = FileResponse(open(file_path, 'rb'), content_type=content_type)

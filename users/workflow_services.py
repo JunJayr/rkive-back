@@ -44,7 +44,7 @@ NOMINATION_ROLES = (
     ('panel3', 'Panel Member 3'),
 )
 NOMINATION_FIELDS = (
-    'department', 'research_title', 'lead_researcher', 'lead_contactno',
+    'department', 'research_title', 'lead_researcher',
 )
 APPLICATION_FIELDS = (
     'department', 'research_title', 'lead_researcher', 'lead_contactno',
@@ -451,7 +451,7 @@ def serialize_nomination(nomination, user=None, include_history=True):
         'department': nomination.department or '',
         'research_title': nomination.research_title or '',
         'lead_researcher': nomination.lead_researcher or '',
-        'lead_contactno': nomination.lead_contactno or '',
+        'lead_contactno': (nomination.form_data or {}).get('lead_contactno', ''),
         'proponents': nomination.proponents or [],
         'faculty_roster': nomination.faculty_roster or nomination_roster(nomination),
         'form_data': nomination.form_data or {},
@@ -605,6 +605,19 @@ def approved_stages(user, app):
             legacy = qs.filter(applicationID=row).first()
             if legacy:
                 approved.add(stage_of(legacy))
+
+    # Groups that predate Panel Nomination have no nomination row at all. An
+    # approved historical defense is enough evidence that they were allowed to
+    # continue, so keep those approvals usable without weakening the gate for
+    # groups that do have an explicit pending/rejected nomination.
+    explicit = PanelApplication.objects.filter(user=app.user)
+    explicit = explicit.filter(
+        Q(research_title__iexact=title) | Q(research_title__icontains=title)
+    ) if title else explicit
+    if not explicit.exists() and any(
+        stage in approved for stage in ('concept', 'proposal', 'final', 'manuscript')
+    ):
+        approved.add('panel_nomination')
     return approved
 
 
@@ -619,16 +632,24 @@ def stage_gate(app):
     if stage in ('concept', 'proposal', 'final') and 'panel_nomination' not in prerequisites:
         prerequisites.insert(0, 'panel_nomination')
     blocked = [p for p in prerequisites if p not in done]
+    if not blocked:
+        message = ''
+    elif blocked[0] == 'panel_nomination':
+        # Give students the actionable state (pending/rejected/no record) rather
+        # than only the generic prerequisite label.
+        message = nomination_status_reason(nomination_for_application(app))
+    else:
+        message = (
+            f'{STAGE_LABELS.get(blocked[0], blocked[0])} must be approved before '
+            f'{STAGE_LABELS.get(stage, stage)} can proceed.'
+        )
     return {
         'stage': stage,
         'prerequisites': prerequisites,
         'completed': sorted(done),
         'satisfied': not blocked,
         'missing': blocked,
-        'message': '' if not blocked else (
-            f'{STAGE_LABELS.get(blocked[0], blocked[0])} must be approved before '
-            f'{STAGE_LABELS.get(stage, stage)} can proceed.'
-        ),
+        'message': message,
     }
 
 
@@ -1278,6 +1299,104 @@ def confirm_schedule(schedule, actor):
               summary=f'Confirmed {schedule.stage} defense on {schedule.defense_date}.',
               metadata={'schedule_id': schedule.scheduleID})
     return schedule
+
+
+# ---------------------------------------------------------------------------
+# Panel Nomination Word form
+# ---------------------------------------------------------------------------
+def panel_nomination_context(nomination):
+    """Build the official template context from the persisted nomination."""
+    stored = serialize_nomination(nomination, include_history=False)
+    context = {
+        key: value for key, value in (nomination.form_data or {}).items()
+        if isinstance(key, str)
+    }
+    context.update({
+        'research_title': stored['research_title'],
+        'lead_researcher': stored['lead_researcher'],
+        'lead_contactno': stored['lead_contactno'],
+        'department': stored['department'],
+    })
+    for index in range(1, 6):
+        context[f'co_researcher{index}'] = ''
+    for index, proponent in enumerate(stored['proponents']):
+        name = proponent.get('name', '') if isinstance(proponent, dict) else str(proponent)
+        field = f'co_researcher{index + 1}' if index < 4 else 'co_researcher5'
+        if index < 4:
+            context[field] = name
+        else:
+            context[field] = (context.get(field, '') + '; ' + name).strip('; ')
+
+    roster = nomination_roster(nomination)
+    extras = []
+    for entry in roster:
+        role = entry.get('role')
+        name = entry.get('name', '')
+        if role in SIGNATURE_SLOTS:
+            context[role] = name
+        else:
+            extras.append(entry)
+    for role in SIGNATURE_SLOTS:
+        context.setdefault(role, '')
+    context['faculty_roster'] = roster
+    return context, extras
+
+
+def render_panel_nomination_docx(user, data, nomination=None, submit=False):
+    """Persist a nomination and render its official Word form without duplicates."""
+    from docx import Document
+    from docxtpl import DocxTemplate
+    import shutil
+
+    template = os.path.join(
+        settings.BASE_DIR, 'rkive', 'templates', 'word_templates', 'template_panel.docx'
+    )
+    if not os.path.exists(template):
+        raise WorkflowError('Template file not found.', 'not_found')
+
+    if nomination is None:
+        nomination = latest_nomination(user, (data or {}).get('research_title'))
+    if nomination is not None and not (
+        is_group_member(user, nomination)
+        or can_manage_department(user, nomination.department)
+    ):
+        raise WorkflowError('You do not have access to this nomination.', 'forbidden')
+
+    if nomination and nomination.status in ('rejected', 'revision_required'):
+        raise WorkflowError(
+            'Start a revision before generating an updated nomination form.', 'locked'
+        )
+    if not nomination or nomination.status == 'draft':
+        nomination, _ = save_nomination(
+            user, data or {}, nomination=nomination, submit=submit
+        )
+
+    context, extras = panel_nomination_context(nomination)
+    output_dir = os.path.join(settings.MEDIA_ROOT, 'panel_nomination')
+    os.makedirs(output_dir, exist_ok=True)
+    timestamp = timezone.now().strftime('%Y%m%d_%H%M%S_%f')
+    stored_name = f'Panel-Nomination_{timestamp}.docx'
+    path = os.path.join(output_dir, stored_name)
+    shutil.copy2(template, path)
+    doc = DocxTemplate(path)
+    doc.render(context)
+    doc.save(path)
+
+    if extras:
+        rendered = Document(path)
+        table = rendered.add_table(rows=1, cols=2)
+        table.rows[0].cells[0].text = 'Additional Panel Member'
+        table.rows[0].cells[1].text = 'Role'
+        for entry in extras:
+            row = table.add_row()
+            row.cells[0].text = entry.get('name', '')
+            row.cells[1].text = entry.get('label', 'Panel Member')
+        rendered.save(path)
+
+    nomination.docx_file = f'panel_nomination/{stored_name}'
+    nomination.pdf_file = ''
+    nomination.save(update_fields=['docx_file', 'pdf_file'])
+    return path, stored_name, nomination
 
 
 # ---------------------------------------------------------------------------
