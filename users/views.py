@@ -23,6 +23,7 @@ except Exception:  # pragma: no cover
     convert = None
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.db.models import F, Q
 from django.http import HttpResponse, JsonResponse, FileResponse, Http404
 from djoser.social.views import ProviderAuthView
@@ -1708,6 +1709,8 @@ class ListUsersView(APIView):
             account_type = normalize_account_type(data.get('account_type'))
             if account_type not in self.VALID_TYPES:
                 return JsonResponse({'error': 'Invalid account type.'}, status=400)
+            if account_type == 'superadmin':
+                return JsonResponse({'error': 'Superadmin access cannot be granted from account management.'}, status=403)
             if not root and account_type in self.PRIVILEGED_TYPES:
                 return JsonResponse({'error': 'You cannot grant Admin, Superadmin or Department Head access.'}, status=403)
             if head and account_type not in self.DEPARTMENT_TYPES:
@@ -1717,6 +1720,8 @@ class ListUsersView(APIView):
             # Legacy boolean payloads remain supported for Superadmin only.
             legacy_fields = {'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_department_head', 'is_faculty', 'is_student'}
             if legacy_fields.intersection(data.keys()):
+                if bool(data.get('is_superuser')) and not user.is_superuser:
+                    return JsonResponse({'error': 'Superadmin access cannot be granted from account management.'}, status=403)
                 user.is_staff = bool(data.get('is_staff', user.is_staff))
                 user.is_superuser = bool(data.get('is_superuser', user.is_superuser))
                 is_head = bool(data.get('is_department_head', data.get('is_headdept', user.is_department_head)))
@@ -1775,6 +1780,65 @@ class ListUsersView(APIView):
         user.delete()
         log_audit(actor, 'user.delete', summary=f'Deleted account {email}.', metadata={'userID': userID}, request=request)
         return JsonResponse({'message': 'User deleted successfully.'}, status=200)
+
+
+class BulkDeleteAccountsView(APIView):
+    """Delete many accounts in one audited request (Superadmin only)."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        if not is_superadmin(request.user):
+            return JsonResponse({'error': 'Only a Superadmin may delete accounts.'}, status=403)
+
+        raw_ids = request.data.get('userIDs')
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return JsonResponse({'error': 'Select at least one account to delete.'}, status=400)
+        if len(raw_ids) > 500:
+            return JsonResponse({'error': 'Delete at most 500 accounts at a time.'}, status=400)
+
+        user_ids = []
+        invalid_ids = []
+        for value in raw_ids:
+            try:
+                user_ids.append(int(value))
+            except (TypeError, ValueError):
+                invalid_ids.append(str(value))
+
+        actor_id = request.user.userID
+        users = {user.userID: user for user in User.objects.filter(userID__in=user_ids)}
+        deleted = []
+        skipped = [
+            {'userID': value, 'reason': 'Invalid account ID.'} for value in invalid_ids
+        ]
+
+        with transaction.atomic():
+            for user_id in user_ids:
+                if user_id == actor_id:
+                    skipped.append({'userID': user_id, 'reason': 'You cannot delete your own account.'})
+                    continue
+                user = users.get(user_id)
+                if user is None:
+                    skipped.append({'userID': user_id, 'reason': 'Account not found.'})
+                    continue
+                deleted.append({'userID': user_id, 'email': user.email})
+                user.delete()
+
+        log_audit(
+            request.user, 'user.bulk_delete',
+            summary=f'Deleted {len(deleted)} account(s).',
+            metadata={'deleted': deleted, 'skipped': skipped, 'requested': len(raw_ids)},
+            request=request,
+        )
+        return JsonResponse({
+            'message': f'Deleted {len(deleted)} account(s).',
+            'deleted': deleted,
+            'skipped': skipped,
+            'counts': {
+                'requested': len(raw_ids),
+                'deleted': len(deleted),
+                'skipped': len(skipped),
+            },
+        }, status=200)
 
 
 class UserActivationView(APIView):

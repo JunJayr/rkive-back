@@ -33,6 +33,7 @@ from .views import(
     DocumentCountView,
     ListDocumentFilesView,
     ListUsersView,
+    BulkDeleteAccountsView,
     UserActivationView,
     AccountTemplateView,
     AccountImportView,
@@ -126,6 +127,7 @@ urlpatterns = [
     path('list-users/', ListUsersView.as_view()),
     path('list-users/<int:userID>/', ListUsersView.as_view()),
     path('list-users/<int:userID>/send-activation/', UserActivationView.as_view()),
+    path('accounts/bulk-delete/', BulkDeleteAccountsView.as_view()),
     path('account-template/', AccountTemplateView.as_view()),
     path('accounts/import/', AccountImportView.as_view()),
 

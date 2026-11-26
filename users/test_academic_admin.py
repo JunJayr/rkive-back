@@ -163,6 +163,45 @@ class AccountAdministrationTests(WorkflowTestBase):
         self_delete = self.client.delete(f'/api/list-users/{self.root.userID}/')
         self.assertEqual(self_delete.status_code, 400, _body(self_delete))
 
+    def test_bulk_delete_removes_many_accounts_in_one_request(self):
+        user_ids = []
+        for index in range(3):
+            created = self._create_account(
+                self.root,
+                self._password_payload(f'bulk-{index}@example.com', 'student'),
+            )
+            self.assertEqual(created.status_code, 201, _body(created))
+            user_ids.append(_body(created)['userID'])
+
+        response = self.client.post('/api/accounts/bulk-delete/', {
+            'userIDs': user_ids + [self.root.userID, 'not-an-id'],
+        }, format='json')
+        self.assertEqual(response.status_code, 200, _body(response))
+        payload = _body(response)
+        self.assertEqual(payload['counts']['deleted'], 3)
+        self.assertEqual(payload['counts']['skipped'], 2)
+        self.assertFalse(UserAccount.objects.filter(userID__in=user_ids).exists())
+        self.assertTrue(UserAccount.objects.filter(userID=self.root.userID).exists())
+
+    def test_superadmin_role_cannot_be_granted_through_update(self):
+        created = self._create_account(
+            self.root,
+            self._password_payload('promote-owner@example.com', 'student'),
+        )
+        self.assertEqual(created.status_code, 201, _body(created))
+        userID = _body(created)['userID']
+
+        elevated = self.client.put(
+            f'/api/list-users/{userID}/', {'account_type': 'superadmin'}, format='json'
+        )
+        self.assertEqual(elevated.status_code, 403, _body(elevated))
+        self.assertFalse(UserAccount.objects.get(userID=userID).is_superuser)
+
+        flag_elevated = self.client.put(
+            f'/api/list-users/{userID}/', {'is_superuser': True}, format='json'
+        )
+        self.assertEqual(flag_elevated.status_code, 403, _body(flag_elevated))
+
     @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_resend_activation_is_superadmin_only_and_audited(self):
         inactive = UserAccount.objects.create_user(
