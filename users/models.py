@@ -7,6 +7,21 @@ from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 
 class UserAccount(AbstractBaseUser, PermissionsMixin):
+    """Login account with one of RKIVE's five account roles.
+
+    The legacy boolean flags are retained so existing records and approval
+    history remain valid. `account_type` is the canonical role and is derived
+    from those flags by migration 0010.
+    """
+
+    ROLE_CHOICES = [
+        ('student', 'Student'),
+        ('panel', 'Panel / Adviser'),
+        ('department_head', 'Department Head'),
+        ('admin', 'Admin'),
+        ('superadmin', 'Superadmin'),
+    ]
+
     userID = models.AutoField(primary_key=True)
     email = models.EmailField(unique=True, max_length=255)
     password = models.CharField(max_length=100)
@@ -24,6 +39,13 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
     # alias; `is_department_head` is the canonical flag used by the workflow.
     is_department_head = models.BooleanField(default=False)
     department = models.CharField(max_length=255, blank=True, default='')
+
+    # Canonical five-role model and explicit Department Head program scope.
+    account_type = models.CharField(
+        max_length=20, choices=ROLE_CHOICES, default='student', db_index=True,
+    )
+    program_scope = models.JSONField(default=list, blank=True)
+    role_needs_review = models.BooleanField(default=False)
 
     objects = UserAccountManager()
 
@@ -570,3 +592,192 @@ class AuditLog(models.Model):
     def __str__(self):
         actor = getattr(self.actor, 'email', 'system')
         return f'{self.created_at:%Y-%m-%d %H:%M} {actor} {self.action}'
+
+
+class MentorshipRequest(models.Model):
+    """Formal student request for an adviser; response history is retained."""
+
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('accepted', 'Accepted'),
+        ('declined', 'Declined'),
+    ]
+
+    requestID = models.AutoField(primary_key=True)
+    requester = models.ForeignKey(
+        UserAccount, on_delete=models.CASCADE, related_name='mentorship_requests'
+    )
+    panelist = models.ForeignKey(
+        Faculty, on_delete=models.CASCADE, related_name='mentorship_requests'
+    )
+    nomination = models.ForeignKey(
+        PanelApplication, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='mentorship_requests',
+    )
+    research_title = models.CharField(max_length=500, blank=True, default='')
+    message = models.TextField(blank=True, default='')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
+    response_note = models.TextField(blank=True, default='')
+    responded_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-requestID']
+
+    def __str__(self):
+        return f'{self.research_title}: {self.panelist} ({self.status})'
+
+
+class DefenseEndorsement(models.Model):
+    """Adviser's official approval for defense, required before scheduling."""
+
+    endorsementID = models.AutoField(primary_key=True)
+    application = models.ForeignKey(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='endorsements'
+    )
+    adviser = models.ForeignKey(
+        Faculty, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='defense_endorsements',
+    )
+    reviewer = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='defense_endorsements',
+    )
+    endorsed = models.BooleanField(default=False)
+    comments = models.TextField(blank=True, default='')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-endorsementID']
+
+    def __str__(self):
+        return f'{self.application}: {"endorsed" if self.endorsed else "withheld"}'
+
+
+class GradingRubric(models.Model):
+    """Versioned CITC rubric. Scores keep a snapshot of the version used."""
+
+    rubricID = models.AutoField(primary_key=True)
+    name = models.CharField(max_length=255)
+    version = models.CharField(max_length=50, default='1.0')
+    description = models.TextField(blank=True, default='')
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='grading_rubrics',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['name', '-version']
+
+    def __str__(self):
+        return f'{self.name} v{self.version}'
+
+
+class RubricCriterion(models.Model):
+    criterionID = models.AutoField(primary_key=True)
+    rubric = models.ForeignKey(
+        GradingRubric, on_delete=models.CASCADE, related_name='criteria'
+    )
+    name = models.CharField(max_length=255)
+    description = models.TextField(blank=True, default='')
+    max_score = models.DecimalField(max_digits=6, decimal_places=2, default=100)
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['order', 'criterionID']
+
+    def __str__(self):
+        return self.name
+
+
+class PanelScore(models.Model):
+    """One panelist's criterion score, tied to the rubric used at scoring time."""
+
+    scoreID = models.AutoField(primary_key=True)
+    application = models.ForeignKey(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='panel_scores'
+    )
+    panelist = models.ForeignKey(
+        Faculty, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='panel_scores',
+    )
+    reviewer = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='panel_scores',
+    )
+    rubric = models.ForeignKey(
+        GradingRubric, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='scores',
+    )
+    rubric_snapshot = models.JSONField(default=dict, blank=True)
+    criterion = models.ForeignKey(
+        RubricCriterion, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='scores',
+    )
+    criterion_name = models.CharField(max_length=255, blank=True, default='')
+    score = models.DecimalField(max_digits=6, decimal_places=2)
+    max_score = models.DecimalField(max_digits=6, decimal_places=2, default=100)
+    attempt = models.PositiveIntegerField(default=1)
+    recorded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-recorded_at', '-scoreID']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['application', 'panelist', 'rubric', 'criterion', 'attempt'],
+                name='uniq_panel_score_per_attempt',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.panelist}: {self.criterion_name} {self.score}/{self.max_score}'
+
+
+class RevisionItem(models.Model):
+    """A panel revision requirement with separate student and panel states."""
+
+    itemID = models.AutoField(primary_key=True)
+    application = models.ForeignKey(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='revision_items'
+    )
+    approval = models.ForeignKey(
+        PanelApproval, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='revision_items',
+    )
+    requirement = models.TextField()
+    student_addressed = models.BooleanField(default=False)
+    student_note = models.TextField(blank=True, default='')
+    student_addressed_at = models.DateTimeField(null=True, blank=True)
+    panel_verified = models.BooleanField(default=False)
+    panel_note = models.TextField(blank=True, default='')
+    panel_verified_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['itemID']
+
+    def __str__(self):
+        return self.requirement[:80]
+
+
+class DepartmentalClearance(models.Model):
+    """Department Head clearance after grades and verified revisions."""
+
+    clearanceID = models.AutoField(primary_key=True)
+    application = models.OneToOneField(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='clearance'
+    )
+    head = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='departmental_clearances',
+    )
+    final_grade = models.CharField(max_length=20, blank=True, default='')
+    notes = models.TextField(blank=True, default='')
+    granted_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f'Clearance for {self.application} ({self.final_grade or "pending"})'

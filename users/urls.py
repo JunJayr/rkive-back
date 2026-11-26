@@ -33,8 +33,21 @@ from .views import(
     DocumentCountView,
     ListDocumentFilesView,
     ListUsersView,
+    UserActivationView,
+    AccountTemplateView,
+    AccountImportView,
     SubmissionReviewViewSet,
     ContentTypeViewSet
+)
+from .academic_admin_views import (
+    MentorshipRequestListCreateView,
+    MentorshipRequestRespondView,
+    DefenseEndorsementView,
+    RubricListCreateView,
+    PanelScoreView,
+    RevisionItemListCreateView,
+    RevisionItemActionView,
+    DepartmentalClearanceView,
 )
 from .workflow_views import (
     ApplicationListCreateView,
@@ -112,6 +125,22 @@ urlpatterns = [
     path('workflow-config/', WorkflowConfigView.as_view()),
     path('list-users/', ListUsersView.as_view()),
     path('list-users/<int:userID>/', ListUsersView.as_view()),
+    path('list-users/<int:userID>/send-activation/', UserActivationView.as_view()),
+    path('account-template/', AccountTemplateView.as_view()),
+    path('accounts/import/', AccountImportView.as_view()),
+
+    # Role-scoped academic administration
+    path('mentorship/requests/', MentorshipRequestListCreateView.as_view()),
+    path('mentorship/requests/<int:request_id>/respond/', MentorshipRequestRespondView.as_view()),
+    path('academic/applications/<int:application_id>/endorsement/', DefenseEndorsementView.as_view()),
+    path('academic/rubrics/', RubricListCreateView.as_view()),
+    path('academic/applications/<int:application_id>/scores/', PanelScoreView.as_view()),
+    path('academic/applications/<int:application_id>/revisions/', RevisionItemListCreateView.as_view()),
+    path(
+        'academic/applications/<int:application_id>/revisions/<int:item_id>/<str:action>/',
+        RevisionItemActionView.as_view(),
+    ),
+    path('academic/applications/<int:application_id>/clearance/', DepartmentalClearanceView.as_view()),
 
     # Stateful defense workflow
     path('workflow/status/', WorkflowStatusView.as_view()),

@@ -29,7 +29,7 @@ from djoser.social.views import ProviderAuthView
 from rest_framework import viewsets
 from rest_framework.permissions import IsAdminUser
 from rest_framework import status
-from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -38,6 +38,7 @@ from rest_framework_simplejwt.views import (
     TokenRefreshView,
     TokenVerifyView,
 )
+from . import accounts_admin
 from .models import *
 from .serializers import *  # noqa: F401,F403
 from .serializers import AuditLogSerializer
@@ -55,6 +56,7 @@ from .services import (
     can_manage_system,
     can_review_application,
     can_view_manuscript,
+    ensure_faculty_profile,
     find_final_defense_application,
     get_account_type,
     get_faculty_profile,
@@ -132,21 +134,21 @@ class UserRoleView(APIView):
             can_create_department_accounts, can_manage_settings,
             is_department_head, user_department,
         )
-        if is_department_head(user):
-            account_type = 'department_head'
-        else:
-            account_type = get_account_type(user) or 'student'
+        from .services import can_import_accounts, can_manage_accounts
+        account_type = get_account_type(user) or 'student'
         faculty_profile = getattr(user, 'faculty_profile', None)
-        # Back-compat: "panel" meant faculty reviewer.
-        is_faculty = bool(getattr(user, 'is_faculty', False))
-        is_admin_role = bool(getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
+        # Legacy aliases are exposed for older clients; canonical role is
+        # `account_type`/`role` and uses exactly the five supported values.
+        is_panel = account_type == 'panel'
+        is_admin_role = account_type in ('admin', 'superadmin')
         return Response({
             'account_type': account_type,
+            'role': account_type,
             'is_superadmin': is_superadmin(user),
             'is_research_admin': is_research_admin(user),
             'is_admin': is_admin_role,
-            'is_panel': is_faculty,  # legacy alias
-            'is_faculty': is_faculty,
+            'is_panel': is_panel,
+            'is_faculty': is_panel,  # legacy alias
             'is_active': bool(user.is_active),
             'faculty_id': getattr(faculty_profile, 'facultyID', None),
             # Legacy-compatible flags retained.
@@ -155,6 +157,7 @@ class UserRoleView(APIView):
             'is_dean': bool(getattr(user, 'is_dean', False)),
             'is_headdept': bool(getattr(user, 'is_headdept', False)),
             'is_student': account_type == 'student',
+            'program_scope': getattr(user, 'program_scope', None) or [],
             'can_manage_system': can_manage_system(user),
             'can_administer_academics': can_administer_academics(user),
             'is_department_head': is_department_head(user),
@@ -162,6 +165,8 @@ class UserRoleView(APIView):
             'department_normalized': user_department(user),
             'can_manage_settings': can_manage_settings(user),
             'can_create_accounts': can_create_department_accounts(user),
+            'can_manage_accounts': can_manage_accounts(user),
+            'can_import_accounts': can_import_accounts(user),
             'can_assign_panels': bool(is_department_head(user) or is_superadmin(user)),
         })
 
@@ -1133,6 +1138,18 @@ class ManuscriptReviewView(APIView):
                 'error': "status must be one of: 'approved', 'rejected', 'revision_required'."
             }, status=400)
 
+        application = manuscript.application
+        if review_status == 'approved' and application is not None:
+            clearance = getattr(application, 'clearance', None)
+            if not clearance or not clearance.granted_at:
+                return JsonResponse({
+                    'error': 'Departmental clearance is required before publication.'
+                }, status=409)
+            if application.revision_items.filter(panel_verified=False).exists():
+                return JsonResponse({
+                    'error': 'All revision requirements must be verified by the panel before publication.'
+                }, status=409)
+
         review, manuscript = record_manuscript_review(
             manuscript=manuscript,
             status=review_status,
@@ -1285,6 +1302,13 @@ class AuditLogListView(APIView):
         action = (request.GET.get('action') or '').strip()
         if action:
             qs = qs.filter(action__icontains=action)
+        target_id = (request.GET.get('target_id') or '').strip()
+        if target_id:
+            qs = qs.filter(
+                Q(target_id=target_id)
+                | Q(metadata__userID=target_id)
+                | Q(summary__icontains=target_id)
+            )
         limit = min(max(int(request.GET.get('limit') or 100), 1), 500)
         qs = qs.order_by('-created_at')[:limit]
         return Response(AuditLogSerializer(qs, many=True).data, status=200)
@@ -1364,6 +1388,86 @@ class ListDocumentFilesView(APIView):
         return []
 
 
+class AccountTemplateView(APIView):
+    """Download the canonical CSV template for high-volume account imports."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        from .services import can_manage_accounts
+        if not can_manage_accounts(request.user):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        response = HttpResponse(accounts_admin.csv_template(), content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = 'attachment; filename="rkive-account-template.csv"'
+        return response
+
+
+class AccountImportView(APIView):
+    """Preview and commit CSV account imports with row-level validation."""
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def post(self, request, *args, **kwargs):
+        from .services import can_import_accounts
+        if not can_import_accounts(request.user):
+            return JsonResponse({'error': 'Only a Superadmin may import accounts.'}, status=403)
+
+        action = (request.data.get('action') or 'preview').strip().lower()
+        upload = request.FILES.get('file')
+        content = request.data.get('content')
+        rows = request.data.get('rows')
+        if upload is not None:
+            rows, parse_errors = accounts_admin.parse_csv(upload.read())
+        elif rows is not None:
+            if isinstance(rows, str):
+                rows, parse_errors = accounts_admin.parse_csv(rows)
+            elif isinstance(rows, list):
+                parse_errors = []
+            else:
+                rows, parse_errors = [], ['rows must be a list.']
+        else:
+            rows, parse_errors = accounts_admin.parse_csv(content)
+
+        if parse_errors:
+            return JsonResponse({'rows': [], 'errors': parse_errors}, status=400)
+
+        validated = accounts_admin.validate_rows(rows, request.user)
+        if action != 'commit':
+            return Response({
+                'rows': validated,
+                'summary': {
+                    'total': len(validated),
+                    'valid': sum(1 for row in validated if row['status'] == 'valid'),
+                    'invalid': sum(1 for row in validated if row['status'] == 'invalid'),
+                },
+                'headers': accounts_admin.CSV_HEADERS,
+            })
+
+        results = []
+        for row in validated:
+            if row['status'] != 'valid':
+                results.append(row)
+                continue
+            user, error = accounts_admin.create_account(row, request.user, request=request)
+            item = dict(row)
+            if error:
+                item.update({'status': 'failed', 'errors': [error]})
+            else:
+                item.update({
+                    'status': 'success',
+                    'userID': user.userID,
+                    'role_label': row.get('role_label') or row['account_type'],
+                })
+            results.append(item)
+        return Response({
+            'rows': results,
+            'summary': {
+                'total': len(results),
+                'created': sum(1 for row in results if row['status'] == 'success'),
+                'failed': sum(1 for row in results if row['status'] != 'success'),
+            },
+        })
+
+
 class ListUsersView(APIView):
     """Account administration with department-scoped Department Heads.
 
@@ -1374,8 +1478,8 @@ class ListUsersView(APIView):
     """
     permission_classes = [IsAuthenticated]
 
-    VALID_TYPES = ('superadmin', 'admin', 'department_head', 'faculty', 'student')
-    DEPARTMENT_TYPES = ('student', 'faculty')
+    VALID_TYPES = ('student', 'panel', 'department_head', 'admin', 'superadmin')
+    DEPARTMENT_TYPES = ('student', 'panel')
     PRIVILEGED_TYPES = ('superadmin', 'admin', 'department_head')
     ROLE_FIELDS = {
         'account_type', 'department', 'is_staff', 'is_superuser', 'is_dean',
@@ -1437,17 +1541,22 @@ class ListUsersView(APIView):
             'department_normalized': user_department(user),
             'is_faculty': user.is_faculty,
             'is_student': user.is_student,
-            'is_panel': user.is_faculty,
+            'is_panel': get_account_type(user) == 'panel',
             'account_type': get_account_type(user),
+            'role': get_account_type(user),
+            'program_scope': getattr(user, 'program_scope', None) or [],
+            'role_needs_review': bool(getattr(user, 'role_needs_review', False)),
         }
 
     def _apply_account_type(self, user, account_type):
+        account_type = normalize_account_type(account_type)
+        user.account_type = account_type
         user.is_staff = account_type in ('admin', 'superadmin')
         user.is_superuser = account_type == 'superadmin'
         is_head = account_type == 'department_head'
         user.is_department_head = is_head
         user.is_headdept = is_head
-        user.is_faculty = account_type == 'faculty'
+        user.is_faculty = account_type == 'panel'
         user.is_student = account_type == 'student'
         user.is_dean = False
 
@@ -1463,6 +1572,25 @@ class ListUsersView(APIView):
                 Q(department__iexact=self._raw_department(actor))
                 | Q(faculty_profile__department__iexact=self._raw_department(actor))
             ).distinct()
+
+        query = (request.GET.get('search') or '').strip()
+        if query:
+            users = users.filter(
+                Q(first_name__icontains=query) | Q(last_name__icontains=query)
+                | Q(email__icontains=query)
+            )
+        role = normalize_account_type(request.GET.get('role') or request.GET.get('account_type'))
+        if role:
+            users = users.filter(account_type=role)
+        department = (request.GET.get('department') or '').strip()
+        if department:
+            users = users.filter(Q(department__iexact=department) | Q(faculty_profile__department__iexact=department))
+        program = (request.GET.get('program') or '').strip()
+        if program:
+            users = users.filter(program_scope__icontains=program)
+        status = (request.GET.get('status') or '').strip().lower()
+        if status in ('active', 'inactive'):
+            users = users.filter(is_active=(status == 'active'))
         return Response([self._serialize(u) for u in users])
 
     def post(self, request, *args, **kwargs):
@@ -1478,14 +1606,20 @@ class ListUsersView(APIView):
             return JsonResponse({'error': 'Email is required.'}, status=400)
         if User.objects.filter(email__iexact=email).exists():
             return JsonResponse({'error': 'Email already exists.'}, status=400)
+        activation_required = bool(data.get('activation_required'))
         password = data.get('password')
         repassword = data.get('repassword')
-        if not password or password != repassword:
+        if activation_required:
+            if password or repassword:
+                return JsonResponse({'error': 'Use either a password or activation_required, not both.'}, status=400)
+        elif not password or password != repassword:
             return JsonResponse({'error': 'Password validation failed.'}, status=400)
 
         account_type = normalize_account_type(data.get('account_type') or 'student')
         if account_type not in self.VALID_TYPES:
             return JsonResponse({'error': 'Invalid account type.'}, status=400)
+        if account_type == 'superadmin':
+            return JsonResponse({'error': 'Superadmin accounts cannot be created here.'}, status=403)
         if not root and account_type in self.PRIVILEGED_TYPES:
             return JsonResponse({'error': 'Department Heads cannot create Admin, Superadmin or Department Head accounts.'}, status=403)
         if not root and account_type not in self.DEPARTMENT_TYPES:
@@ -1502,19 +1636,38 @@ class ListUsersView(APIView):
         elif not root:
             return JsonResponse({'error': 'Not authorized to create accounts.'}, status=403)
 
+        programs = data.get('program_scope') or []
+        if isinstance(programs, str):
+            programs = [part.strip() for part in programs.replace('|', ';').split(';') if part.strip()]
         user = User(
             first_name=(data.get('first_name') or '').strip(),
             last_name=(data.get('last_name') or '').strip(),
             email=email,
             department=department,
+            program_scope=programs,
             is_active=bool(data.get('is_active', True)),
         )
         self._apply_account_type(user, account_type)
-        user.set_password(password)
+        if activation_required:
+            from djoser.email import ActivationEmail
+            user.set_unusable_password()
+            user.is_active = False
+        else:
+            user.set_password(password)
         user.save()
+        faculty = ensure_faculty_profile(user)
+        if activation_required:
+            try:
+                ActivationEmail(context={'user': user}).send(to=[user.email])
+            except Exception:
+                pass
         log_audit(actor, 'user.create', target=user,
                   summary=f'Created {account_type} account {user.email}.',
-                  metadata={'account_type': account_type, 'department': department}, request=request)
+                  metadata={
+                      'account_type': account_type, 'department': department,
+                      'program_scope': programs, 'activation_required': activation_required,
+                      'faculty_roster_id': faculty.facultyID if faculty else None,
+                  }, request=request)
         return JsonResponse({'message': 'User created successfully', **self._serialize(user)}, status=201)
 
     def put(self, request, *args, **kwargs):
@@ -1596,8 +1749,12 @@ class ListUsersView(APIView):
             user.is_active = bool(data.get('is_active'))
 
         user.save()
+        faculty = ensure_faculty_profile(user)
         log_audit(actor, 'user.update', target=user, summary=f'Updated account {user.email}.',
-                  metadata={'account_type': get_account_type(user)}, request=request)
+                  metadata={
+                      'account_type': get_account_type(user),
+                      'faculty_roster_id': faculty.facultyID if faculty else None,
+                  }, request=request)
         return JsonResponse({'message': 'User updated successfully', **self._serialize(user)}, status=200)
 
     def delete(self, request, *args, **kwargs):
@@ -1618,6 +1775,32 @@ class ListUsersView(APIView):
         user.delete()
         log_audit(actor, 'user.delete', summary=f'Deleted account {email}.', metadata={'userID': userID}, request=request)
         return JsonResponse({'message': 'User deleted successfully.'}, status=200)
+
+
+class UserActivationView(APIView):
+    """Resend an activation link to an inactive account (Superadmin only)."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, userID, *args, **kwargs):
+        if not is_superadmin(request.user):
+            return JsonResponse({'error': 'Only a Superadmin may resend activation links.'}, status=403)
+        try:
+            user = User.objects.get(userID=userID)
+        except User.DoesNotExist:
+            return JsonResponse({'error': 'User not found.'}, status=404)
+        if user.is_active:
+            return JsonResponse({'error': 'This account is already active.'}, status=400)
+
+        from djoser.email import ActivationEmail
+        try:
+            ActivationEmail(context={'user': user}).send(to=[user.email])
+        except Exception:
+            log_audit(request.user, 'user.activation_resent', target=user,
+                      summary=f'Activation resend failed for {user.email}.', request=request)
+            return JsonResponse({'error': 'The activation email could not be sent. Check mail settings.'}, status=502)
+        log_audit(request.user, 'user.activation_resent', target=user,
+                  summary=f'Activation link resent to {user.email}.', request=request)
+        return JsonResponse({'message': f'Activation link resent to {user.email}.'}, status=200)
 
 
 class SubmissionReviewViewSet(viewsets.ModelViewSet):

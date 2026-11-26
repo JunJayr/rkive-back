@@ -12,9 +12,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import (
-    ApplicationDefense, DefenseSchedule, Department, Faculty, Notification,
-    OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment,
-    SystemSetting, UserAccount,
+    ApplicationDefense, DefenseEndorsement, DefenseSchedule, Department, Faculty,
+    Notification, OfficialTemplate, PanelApplication, PanelApproval,
+    PanelAssignment, SystemSetting, UserAccount,
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
@@ -613,6 +613,11 @@ class ApplicationScheduleView(APIView):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         if not self._authorize(request.user, app):
             return _error('You are not authorized to schedule this defense.', 403)
+        if not DefenseEndorsement.objects.filter(application=app, endorsed=True).exists():
+            return _error(
+                'Adviser endorsement is required before this defense can be scheduled.',
+                409, code='endorsement_required',
+            )
         try:
             schedule, conflicts = propose_schedule(
                 app, request.data, request.user,

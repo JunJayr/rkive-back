@@ -1,6 +1,7 @@
 from django.test import override_settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.contrib.contenttypes.models import ContentType
+from django.utils import timezone
 from rest_framework.test import APITestCase
 from django.urls import reverse
 import json
@@ -8,7 +9,8 @@ import tempfile
 import shutil
 
 from .models import (
-    UserAccount, Faculty, Manuscript, ApplicationDefense, SubmissionReview, ManuscriptBookmark,
+    UserAccount, Faculty, Manuscript, ApplicationDefense, SubmissionReview,
+    ManuscriptBookmark, DepartmentalClearance,
 )
 
 
@@ -52,6 +54,11 @@ class RepositoryTestsBase(APITestCase):
             lead_researcher='Gomer Godmalin',
             adviser=cls.faculty,
             status='approved',
+        )
+        # Publication requires departmental clearance after verified revisions.
+        DepartmentalClearance.objects.create(
+            application=cls.defense, head=cls.admin, final_grade='Passed',
+            notes='Fixture clearance.', granted_at=timezone.now(),
         )
 
     def setUp(self):

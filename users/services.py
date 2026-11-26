@@ -8,9 +8,20 @@ from .models import ApplicationDefense, AuditLog, Faculty, Manuscript, PanelAppl
 
 REVIEW_DECISIONS = {'approved', 'rejected', 'revision_required'}
 PRIVILEGED_ROLES = ('is_staff', 'is_superuser')
-ACCOUNT_TYPES = ('superadmin', 'admin', 'department_head', 'faculty', 'student')
+# The five supported account roles. "Faculty" is an academic descriptor and a
+# legacy alias, never a selectable account role.
+ACCOUNT_TYPES = ('student', 'panel', 'department_head', 'admin', 'superadmin')
+ACCOUNT_TYPE_LABELS = {
+    'student': 'Student',
+    'panel': 'Panel / Adviser',
+    'department_head': 'Department Head',
+    'admin': 'Admin',
+    'superadmin': 'Superadmin',
+}
 LEGACY_ACCOUNT_ALIASES = {
-    'panel': 'faculty',
+    'faculty': 'panel',
+    'panelist': 'panel',
+    'adviser': 'panel',
     'user': 'student',
     'headdept': 'department_head',
     'head_department': 'department_head',
@@ -53,26 +64,48 @@ def is_privileged_user(user):
 
 
 def normalize_account_type(value):
-    value = (value or '').strip().lower()
-    return LEGACY_ACCOUNT_ALIASES.get(value, value)
+    """Return one of the five canonical roles; legacy names are accepted."""
+    value = (value or '').strip().lower().replace('-', '_').replace(' ', '_')
+    if value in LEGACY_ACCOUNT_ALIASES:
+        return LEGACY_ACCOUNT_ALIASES[value]
+    if value == 'panel_adviser' or value == 'panel___adviser':
+        return 'panel'
+    return value if value in ACCOUNT_TYPES else ''
 
 
 def get_account_type(user):
-    """Canonical account type with system > department > faculty > user precedence."""
+    """Canonical role with system > department > panel > student precedence.
+
+    A non-stored/default legacy account keeps working from its boolean flags.
+    Explicit canonical values other than ``student`` always win so an audited
+    role assignment is never silently overridden by a stale alias.
+    """
     if not user or not getattr(user, 'is_authenticated', False):
         return None
+    stored = normalize_account_type(getattr(user, 'account_type', ''))
+    if stored and stored != 'student':
+        return stored
     if bool(getattr(user, 'is_superuser', False)):
         return 'superadmin'
     if bool(getattr(user, 'is_staff', False)):
         return 'admin'
-    if (
-        bool(getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
-        and not bool(getattr(user, 'is_staff', False))
-    ):
+    if bool(getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False)):
         return 'department_head'
     if bool(getattr(user, 'is_faculty', False)):
-        return 'faculty'
+        return 'panel'
     return 'student'
+
+
+def can_manage_accounts(user):
+    return is_superadmin(user) or is_research_admin(user) or bool(
+        _is_active_user(user)
+        and (getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
+    )
+
+
+def can_import_accounts(user):
+    """Bulk imports are only available to the system owner."""
+    return is_superadmin(user)
 
 
 def log_audit(actor, action, target=None, summary='', metadata=None, request=None):
@@ -111,6 +144,46 @@ def get_faculty_profile(user):
         return user.faculty_profile
     except Faculty.DoesNotExist:
         return None
+
+
+def ensure_faculty_profile(user):
+    """Link a Panel / Adviser account to a Faculty record for nomination rosters.
+
+    Panel nominations and defense rosters select from ``Faculty`` records, so a
+    panel account without one is invisible to those workflows. This keeps the
+    academic list in sync with account creation and role assignment without
+    overwriting an existing manually curated name.
+    """
+    if not user or get_account_type(user) != 'panel':
+        return None
+
+    department = (getattr(user, 'department', '') or '').strip() or None
+    existing = Faculty.objects.filter(user=user).first()
+    if existing:
+        updated = []
+        if not (existing.name or '').strip():
+            existing.name = (getattr(user, 'email', '') or 'Panel Adviser')
+            updated.append('name')
+        if not (existing.department or '').strip() and department:
+            existing.department = department
+            updated.append('department')
+        if updated:
+            existing.save(update_fields=updated)
+        return existing
+
+    base_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
+    base_name = base_name or (getattr(user, 'email', '') or 'Panel Adviser')
+    name = base_name
+    suffix = 2
+    while Faculty.objects.filter(name__iexact=name).exists():
+        name = f'{base_name} ({suffix})'
+        suffix += 1
+
+    return Faculty.objects.create(
+        name=name,
+        department=department,
+        user=user,
+    )
 
 
 def _full_name(user):

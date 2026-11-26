@@ -34,7 +34,7 @@ STAGE_LABELS = {
     'manuscript': 'Manuscript Publication',
 }
 DEPARTMENT_HEAD_TYPES = {'department_head'}
-DEPARTMENT_ROLES = {'student', 'faculty', 'panel'}
+DEPARTMENT_ROLES = {'student', 'panel'}
 SIGNATURE_SLOTS = ('panel_chair', 'adviser', 'panel1', 'panel2', 'panel3')
 NOMINATION_ROLES = (
     ('adviser', 'Research Adviser'),
@@ -99,9 +99,16 @@ def can_create_department_accounts(user):
 def can_manage_department(user, department):
     if is_superadmin(user):
         return True
-    return is_department_head(user) and bool(user_department(user)) and (
-        user_department(user) == _normalize(department)
-    )
+    if not is_department_head(user) or not user_department(user):
+        return False
+    if _normalize(department) == user_department(user):
+        return True
+    # A Department Head may also manage records explicitly scoped to one of
+    # their assigned programs when the department field is a broader unit.
+    program = _normalize(department)
+    return bool(program) and program in {
+        _normalize(value) for value in (getattr(user, 'program_scope', None) or [])
+    }
 
 
 def full_name(user):

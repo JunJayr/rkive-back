@@ -13,8 +13,8 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from .models import (
-    ApplicationDefense, DefenseSchedule, Faculty, Notification, PanelApplication,
-    PanelApproval, PanelAssignment, SubmissionReview, UserAccount,
+    ApplicationDefense, DefenseEndorsement, DefenseSchedule, Faculty, Notification,
+    PanelApplication, PanelApproval, PanelAssignment, SubmissionReview, UserAccount,
 )
 
 
@@ -162,7 +162,18 @@ class WorkflowTestBase(APITestCase):
             status=status,
         )
         defaults.update(extra)
-        return ApplicationDefense.objects.create(**defaults)
+        app = ApplicationDefense.objects.create(**defaults)
+        # Scheduling is gated on adviser endorsement. Test fixtures represent
+        # applications that have already passed adviser review.
+        DefenseEndorsement.objects.create(
+            application=app,
+            adviser=defaults.get('adviser') or self.p1,
+            endorsed=True,
+            reviewer=self.head,
+            comments='Fixture endorsement.',
+            decided_at=timezone.now(),
+        )
+        return app
 
     def assign(self, app, faculty, position='extra', actor=None):
         self.client.force_authenticate(user=actor or self.head)
@@ -284,7 +295,7 @@ class RoleAndAccountScopeTests(WorkflowTestBase):
 
     def test_superadmin_can_create_privileged_accounts(self):
         self.client.force_authenticate(user=self.root)
-        for account_type in ('admin', 'department_head', 'superadmin'):
+        for account_type in ('admin', 'department_head'):
             response = self.client.post('/api/list-users/', {
                 'email': f'new-{account_type}@example.com', 'password': 'pass12345',
                 'repassword': 'pass12345', 'account_type': account_type,
@@ -292,6 +303,13 @@ class RoleAndAccountScopeTests(WorkflowTestBase):
             }, format='json')
             self.assertEqual(response.status_code, 201, _body(response))
             self.assertEqual(_body(response)['account_type'], account_type)
+
+        blocked = self.client.post('/api/list-users/', {
+            'email': 'new-superadmin@example.com', 'password': 'pass12345',
+            'repassword': 'pass12345', 'account_type': 'superadmin',
+            'department': 'Information Technology',
+        }, format='json')
+        self.assertEqual(blocked.status_code, 403, _body(blocked))
 
 
 class StageAndPanelWorkflowTests(WorkflowTestBase):
