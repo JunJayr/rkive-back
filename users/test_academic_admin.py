@@ -203,6 +203,20 @@ class AccountAdministrationTests(WorkflowTestBase):
         self.assertEqual(flag_elevated.status_code, 403, _body(flag_elevated))
 
     @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_password_and_activation_email_can_be_used_together(self):
+        payload = self._password_payload('password-and-activation@example.com')
+        payload['activation_required'] = True
+        mail.outbox = []
+
+        response = self._create_account(self.root, payload)
+        self.assertEqual(response.status_code, 201, _body(response))
+
+        user = UserAccount.objects.get(email='password-and-activation@example.com')
+        self.assertTrue(user.check_password('pass12345'))
+        self.assertFalse(user.is_active)
+        self.assertEqual(len(mail.outbox), 1)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_resend_activation_is_superadmin_only_and_audited(self):
         inactive = UserAccount.objects.create_user(
             email='awaiting@example.com', password='pass12345',

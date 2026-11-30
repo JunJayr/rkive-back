@@ -133,8 +133,6 @@ def validate_rows(rows, actor):
         activation_required = _as_bool(row.get('activation_required'), default=not password)
         if not password and not activation_required:
             errors.append('Provide a password or enable activation_required.')
-        if password and activation_required:
-            errors.append('Use either a password or activation_required, not both.')
         if email:
             key = email.casefold()
             if key in seen:
@@ -196,11 +194,15 @@ def create_account(row, actor, request=None):
     )
     _set_role(user, row['account_type'])
     activation_required = bool(row.get('activation_required'))
-    if activation_required:
+    password = _clean(row.get('password'))
+    if password:
+        user.set_password(password)
+    elif activation_required:
         user.set_unusable_password()
-        user.is_active = False
     else:
-        user.set_password(row.get('password') or UserAccount.objects.make_random_password())
+        user.set_password(UserAccount.objects.make_random_password())
+    if activation_required:
+        user.is_active = False
     try:
         user.save()
     except IntegrityError:

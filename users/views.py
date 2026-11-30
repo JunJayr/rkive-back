@@ -1608,13 +1608,13 @@ class ListUsersView(APIView):
         if User.objects.filter(email__iexact=email).exists():
             return JsonResponse({'error': 'Email already exists.'}, status=400)
         activation_required = bool(data.get('activation_required'))
-        password = data.get('password')
-        repassword = data.get('repassword')
-        if activation_required:
-            if password or repassword:
-                return JsonResponse({'error': 'Use either a password or activation_required, not both.'}, status=400)
-        elif not password or password != repassword:
-            return JsonResponse({'error': 'Password validation failed.'}, status=400)
+        password = (data.get('password') or '').strip() or None
+        repassword = (data.get('repassword') or '').strip() or None
+        if password or repassword:
+            if not password or password != repassword:
+                return JsonResponse({'error': 'Password validation failed.'}, status=400)
+        elif not activation_required:
+            return JsonResponse({'error': 'A password is required when the activation email is disabled.'}, status=400)
 
         account_type = normalize_account_type(data.get('account_type') or 'student')
         if account_type not in self.VALID_TYPES:
@@ -1649,15 +1649,16 @@ class ListUsersView(APIView):
             is_active=bool(data.get('is_active', True)),
         )
         self._apply_account_type(user, account_type)
-        if activation_required:
-            from djoser.email import ActivationEmail
-            user.set_unusable_password()
-            user.is_active = False
-        else:
+        if password:
             user.set_password(password)
+        else:
+            user.set_unusable_password()
+        if activation_required:
+            user.is_active = False
         user.save()
         faculty = ensure_faculty_profile(user)
         if activation_required:
+            from djoser.email import ActivationEmail
             try:
                 ActivationEmail(context={'user': user}).send(to=[user.email])
             except Exception:
