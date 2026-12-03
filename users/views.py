@@ -1565,7 +1565,7 @@ class ListUsersView(APIView):
         actor = request.user
         if not (self._is_root(actor) or self._is_admin(actor) or self._is_head(actor)):
             return JsonResponse({'error': 'Not authorized.'}, status=403)
-        users = User.objects.all().order_by('last_name', 'first_name', 'email')
+        users = User.objects.all().order_by('userID')
         if self._is_head(actor):
             if not user_department(actor):
                 return JsonResponse({'error': 'No department is assigned to your account.'}, status=403)

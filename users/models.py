@@ -56,6 +56,19 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
         verbose_name = "User Account"
         verbose_name_plural = "User Accounts"
 
+    def save(self, *args, **kwargs):
+        # SQLite's AUTOINCREMENT never reuses a deleted ID. Assign the lowest
+        # free ID explicitly so account numbers stay contiguous (1..N).
+        if self._state.adding and self.userID is None:
+            used_ids = set(
+                type(self).objects.values_list('userID', flat=True)
+            )
+            next_id = 1
+            while next_id in used_ids:
+                next_id += 1
+            self.userID = next_id
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return self.email
 
