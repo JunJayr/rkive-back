@@ -627,7 +627,8 @@ class PanelDocxView(APIView):
     """
     def post(self, request, *args, **kwargs):
         from .workflow_services import (
-            PanelApplication, WorkflowError, render_panel_nomination_docx,
+            PanelApplication, WorkflowError, latest_nomination,
+            render_panel_nomination_docx,
         )
 
         payload = dict(request.data or {})
@@ -638,6 +639,19 @@ class PanelDocxView(APIView):
             nomination = PanelApplication.objects.filter(panelID=nomination_id).first()
             if not nomination:
                 return JsonResponse({'error': 'Nomination not found.'}, status=404)
+        else:
+            nomination = latest_nomination(
+                request.user, (payload or {}).get('research_title'),
+            )
+
+        if nomination is None or nomination.status != 'approved':
+            return JsonResponse({
+                'error': (
+                    'The official Panel Nomination form becomes downloadable '
+                    'only after the nomination is approved.'
+                ),
+                'code': 'approval_required',
+            }, status=409)
 
         docx_file_path = None
         pdf_file_path = None

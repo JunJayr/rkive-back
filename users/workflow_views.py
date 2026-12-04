@@ -4,6 +4,7 @@ from datetime import datetime
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -32,6 +33,7 @@ from .workflow_services import (
     propose_schedule,
     record_panel_decision, refresh_panel_lock, remove_panelist,
     render_signed_form, respond_to_assignment, revise_application,
+    signed_download_gate,
     revise_nomination, save_nomination, seed_assignments_from_roster,
     serialize_application, serialize_assignment, serialize_nomination,
     serialize_schedule, set_nomination_decision, stage_of, stage_gate,
@@ -148,16 +150,27 @@ class ApplicationListCreateView(APIView):
         stage = (data.get('stage') or data.get('defense_type') or 'concept').strip().lower()
         if stage not in ('concept', 'proposal', 'final'):
             return _error('stage must be concept, proposal or final.')
+        title = (data.get('research_title') or '').strip()
         app = ApplicationDefense(
             user=request.user, defense_type=stage, status='draft',
             department=(data.get('department') or '').strip(),
-            research_title=(data.get('research_title') or '').strip(),
+            research_title=title,
         )
         gate = stage_gate(app)
         if not gate['satisfied']:
             return _error(gate['message'], 403, code='stage_gate', gate=gate)
-        if not (app.research_title or '').strip():
+        if not title:
             return _error('research_title is required.')
+
+        # A submitted nomination seeds the first defense draft so panel
+        # invitations can go out early. Reuse that draft when the student opens
+        # the form instead of creating a duplicate row.
+        existing = ApplicationDefense.objects.filter(
+            user=request.user, defense_type=stage, status='draft',
+            research_title__iexact=title,
+        ).order_by('-applicationID').first()
+        if existing is not None:
+            app = existing
         _apply_application_fields(app, data, request.user)
         app.save()
         nomination = nomination_for_application(app, approved_only=True)
@@ -227,7 +240,11 @@ class ApplicationSubmitView(APIView):
             nomination = nomination_for_application(app, approved_only=True)
             if nomination:
                 app.nomination = nomination
-                app.faculty_roster = nomination_roster(nomination)
+                # Keep the roster snapshot captured when this application was
+                # created. Later nomination edits must not rewrite a defense
+                # form that has already been filled out.
+                if not app.faculty_roster:
+                    app.faculty_roster = nomination_roster(nomination)
             app.status = 'submitted'
             app.submitted_at = timezone.now()
             app.panel_locked = True
@@ -450,11 +467,17 @@ class PanelInvitationListView(APIView):
 
     def get(self, request):
         faculty = get_faculty_profile(request.user)
-        if not faculty:
-            return Response([])
+        user_name = f'{getattr(request.user, "first_name", "") or ""} {getattr(request.user, "last_name", "") or ""}'.strip()
+        query = Q(panelist__user=request.user)
+        if faculty:
+            query |= Q(panelist=faculty)
+            if (faculty.name or '').strip():
+                query |= Q(panelist__user__isnull=True, panelist__name__iexact=faculty.name.strip())
+        elif user_name:
+            query |= Q(panelist__user__isnull=True, panelist__name__iexact=user_name)
         qs = PanelAssignment.objects.filter(
-            panelist=faculty, is_active=True, response='pending',
-        ).select_related('application').order_by('-created_at')
+            is_active=True, response='pending',
+        ).filter(query).select_related('application', 'panelist', 'panelist__user').order_by('-created_at').distinct()
         result = []
         for assignment in qs:
             app = assignment.application
@@ -570,6 +593,9 @@ class ApplicationFormView(APIView):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         if not can_view_application(request.user, app):
             return _error('You do not have access to this signed form.', 403)
+        ready, reason = signed_download_gate(app)
+        if not ready:
+            return JsonResponse({'error': reason, 'code': 'locked'}, status=409)
         try:
             path, count = render_signed_form(app)
         except WorkflowError as exc:

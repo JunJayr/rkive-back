@@ -150,29 +150,37 @@ def ensure_faculty_profile(user):
     """Link a Panel / Adviser account to a Faculty record for nomination rosters.
 
     Panel nominations and defense rosters select from ``Faculty`` records, so a
-    panel account without one is invisible to those workflows. This keeps the
-    academic list in sync with account creation and role assignment without
-    overwriting an existing manually curated name.
+    panel account without one is invisible to those workflows. Linked records
+    keep stable identity by ``Faculty.user`` and sync display name/department
+    from the user account.
     """
     if not user or get_account_type(user) != 'panel':
         return None
 
     department = (getattr(user, 'department', '') or '').strip() or None
+    base_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
+    base_name = base_name or (getattr(user, 'email', '') or 'Panel Adviser')
     existing = Faculty.objects.filter(user=user).first()
     if existing:
         updated = []
-        if not (existing.name or '').strip():
-            existing.name = (getattr(user, 'email', '') or 'Panel Adviser')
-            updated.append('name')
+        desired_name = base_name
+        if desired_name and (existing.name or '').strip().casefold() != desired_name.casefold():
+            conflict = Faculty.objects.filter(name__iexact=desired_name).exclude(facultyID=existing.facultyID).first()
+            if not conflict:
+                existing.name = desired_name
+                updated.append('name')
         if not (existing.department or '').strip() and department:
             existing.department = department
             updated.append('department')
+        if department and (existing.department or '').strip().casefold() != department.casefold():
+            # Keep faculty record aligned with the linked account's department.
+            existing.department = department
+            if 'department' not in updated:
+                updated.append('department')
         if updated:
             existing.save(update_fields=updated)
         return existing
 
-    base_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
-    base_name = base_name or (getattr(user, 'email', '') or 'Panel Adviser')
     name = base_name
     suffix = 2
     while Faculty.objects.filter(name__iexact=name).exists():

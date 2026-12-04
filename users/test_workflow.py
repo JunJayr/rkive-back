@@ -570,10 +570,21 @@ class ApprovalSignatureTests(WorkflowTestBase):
             {'signature': self.signature((255, 0, 0), 'ben.png')}, format='multipart',
         ).status_code, 200)
 
+        # The signed form is gated until every assigned panelist approves.
+        self.client.force_authenticate(user=self.student)
+        blocked = self.client.get(f'/api/applications/{self.app.applicationID}/form/')
+        self.assertEqual(blocked.status_code, 409, _body(blocked))
+
+        self.client.force_authenticate(user=self.p3.user)
+        self.assertEqual(self.client.post(
+            f'/api/applications/{self.app.applicationID}/approve/',
+            {'signature': self.signature((0, 255, 0), 'cara.png')}, format='multipart',
+        ).status_code, 200)
+
         self.client.force_authenticate(user=self.student)
         response = self.client.get(f'/api/applications/{self.app.applicationID}/form/')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response['X-Signature-Count'], '2')
+        self.assertEqual(response['X-Signature-Count'], '3')
         media = self.docx_media(b''.join(response.streaming_content))
         self.assertIn(blue, media)
         self.assertIn(_signature_bytes((255, 0, 0)), media)
@@ -660,6 +671,50 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         }, format='json')
         self.assertEqual(allowed.status_code, 201, _body(allowed))
 
+    def test_submitting_nomination_sends_panel_invitations(self):
+        title = 'Panel Invitation Research'
+        nomination = self.create_nomination(title, submit=True)
+
+        draft = ApplicationDefense.objects.get(
+            user=self.student, defense_type='concept', research_title=title,
+        )
+        self.assertEqual(draft.status, 'draft')
+        assignments = draft.panel_assignments.filter(
+            is_active=True, attempt=draft.current_attempt,
+        )
+        self.assertEqual(
+            set(assignments.values_list('panelist_id', flat=True)),
+            {self.p2.facultyID, self.p3.facultyID, self.p4.facultyID, self.p5.facultyID},
+        )
+        self.assertFalse(assignments.filter(position='adviser').exists())
+
+        self.client.force_authenticate(user=self.p2.user)
+        invitations = _body(self.client.get('/api/panel/invitations/'))
+        self.assertEqual(len(invitations), 1)
+        self.assertEqual(invitations[0]['application']['research_title'], title)
+        self.assertTrue(Notification.objects.filter(
+            recipient=self.p2.user, category='panel_assignment',
+        ).exists())
+        self.assertFalse(Notification.objects.filter(
+            recipient=self.p1.user, category='panel_assignment',
+        ).exists())
+
+        # Opening the concept form after approval reuses the seeded draft
+        # instead of creating a duplicate application row.
+        record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
+        record.status = 'approved'
+        record.approved_at = timezone.now()
+        record.save(update_fields=['status', 'approved_at'])
+        self.client.force_authenticate(user=self.student)
+        opened = self.client.post('/api/applications/', {
+            'stage': 'concept', 'research_title': title,
+            'department': self.head.department,
+        }, format='json')
+        self.assertEqual(opened.status_code, 201, _body(opened))
+        self.assertEqual(ApplicationDefense.objects.filter(
+            user=self.student, defense_type='concept', research_title=title,
+        ).count(), 1)
+
     @patch('users.views.PanelDocxView._convert_to_pdf', return_value=False)
     def test_nomination_submit_and_docx_generation_are_idempotent(self, _convert):
         title = 'Idempotent Nomination'
@@ -683,6 +738,15 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
             PanelApplication.objects.get(panelID=nomination_id).research_title, title
         )
 
+        blocked = self.client.post('/api/panel-docx/', {
+            'nomination_id': nomination_id,
+        }, format='json')
+        self.assertEqual(blocked.status_code, 409, _body(blocked))
+
+        record = PanelApplication.objects.get(panelID=nomination_id)
+        record.status = 'approved'
+        record.approved_at = timezone.now()
+        record.save(update_fields=['status', 'approved_at'])
         for _ in range(2):
             response = self.client.post('/api/panel-docx/', {
                 'nomination_id': nomination_id,
@@ -767,8 +831,9 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
             **payload, 'stage': 'proposal',
         }, format='json')
         self.assertEqual(proposal.status_code, 201, _body(proposal))
+        proposal_data = _body(proposal)
         self.assertEqual(
-            _body(proposal)['faculty_roster'], data['faculty_roster']
+            proposal_data['faculty_roster'], data['faculty_roster']
         )
 
         changed = [
@@ -781,8 +846,20 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         nomination.faculty_roster = changed
         nomination.save(update_fields=['faculty_roster'])
 
-        app = ApplicationDefense.objects.get(applicationID=data['application_id'])
+        app = ApplicationDefense.objects.get(applicationID=proposal_data['application_id'])
         self.assertEqual(app.faculty_roster, data['faculty_roster'])
+
+        # The official form is gated until every assigned panelist signs.
+        self.client.force_authenticate(user=self.student)
+        locked = self.client.get(f'/api/applications/{app.applicationID}/form/')
+        self.assertEqual(locked.status_code, 409, _body(locked))
+
+        self.accept_all(app)
+        self.assertEqual(self.submit(app).status_code, 200)
+        for faculty in (self.p2, self.p3, self.p4, self.p5):
+            self.approve_with_signature(app, faculty)
+
+        self.client.force_authenticate(user=self.student)
         form = self.client.get(f'/api/applications/{app.applicationID}/form/')
         self.assertEqual(form.status_code, 200)
         text = _docx_text(b''.join(form.streaming_content))
@@ -967,15 +1044,10 @@ class LegacyDocumentViewTests(WorkflowTestBase):
     @patch('users.views.pythoncom', None)
     @patch('users.views.Dispatch', None)
     def test_panel_docx_serves_docx_when_word_automation_is_unavailable(self):
+        nomination = self.make_nomination('Panel Form Without Word COM')
         self.client.force_authenticate(user=self.student)
         response = self.client.post('/api/panel-docx/', {
-            'research_title': 'Panel Form Without Word COM',
-            'lead_researcher': 'Juan Dela Cruz',
-            'adviser': self.p1.facultyID,
-            'panel_chair': self.p2.facultyID,
-            'panel1': self.p3.facultyID,
-            'panel2': self.p4.facultyID,
-            'panel3': self.p5.facultyID,
+            'nomination_id': nomination.panelID,
         }, format='json')
 
         self.assertEqual(response.status_code, 200)
@@ -984,6 +1056,6 @@ class LegacyDocumentViewTests(WorkflowTestBase):
                 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
             )
         )
-        record = PanelApplication.objects.filter(user=self.student).latest('created_at')
+        record = PanelApplication.objects.get(panelID=nomination.panelID)
         self.assertTrue(record.docx_file.name.endswith('.docx'))
         self.assertEqual(record.pdf_file.name, '')

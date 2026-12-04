@@ -152,12 +152,18 @@ def can_view_application(user, app):
     faculty = get_faculty_profile(user)
     if faculty and active_assignment_for_panelist(app, faculty):
         return True
+    if app.panel_assignments.filter(
+        panelist__user=user, is_active=True, attempt=app.current_attempt,
+    ).exists():
+        return True
     # Assigned adviser/chair on legacy records.
     ids = {
         app.adviser_id, app.panel_chair_id, app.panel1_id,
         app.panel2_id, app.panel3_id,
     }
-    return bool(faculty and faculty.facultyID in ids)
+    if faculty and faculty.facultyID in ids:
+        return True
+    return app.panel_assignments.filter(panelist__user=user, is_active=True).exists()
 
 
 def can_edit_application(user, app):
@@ -402,6 +408,11 @@ def save_nomination(user, data, nomination=None, submit=False):
                   summary='Submitted Panel Nomination.',
                   metadata={'nomination_id': nomination.panelID, 'attempt': nomination.current_attempt},
                   request=None)
+        # Panel invitations are stored as defense assignments, so seed the
+        # first defense draft now. Panelists can accept/decline immediately;
+        # the stage gate still prevents the student from submitting the
+        # defense until the nomination itself is approved.
+        seed_nomination_invitations(nomination, user)
     return nomination, created
 
 
@@ -437,6 +448,18 @@ def set_nomination_decision(nomination, status, actor, comments='', formal=False
         if status == 'approved':
             nomination.approved_at = timezone.now()
     nomination.save(update_fields=['status', 'decision_reason', 'approved_at'])
+    if formal:
+        if status == 'approved':
+            # Nominations created before invitation seeding existed, or
+            # approved directly by a committee, still get their invitations.
+            seed_nomination_invitations(nomination, actor)
+        else:
+            for draft in ApplicationDefense.objects.filter(
+                nomination=nomination, status='draft',
+            ):
+                draft.panel_assignments.filter(
+                    attempt=draft.current_attempt, is_active=True,
+                ).update(is_active=False)
     recipients = {nomination.user_id}
     recipients.update(nomination.group_members.values_list('userID', flat=True))
     for user in UserAccount.objects.filter(userID__in=recipients, is_active=True):
@@ -449,6 +472,28 @@ def set_nomination_decision(nomination, status, actor, comments='', formal=False
 
 def serialize_nomination(nomination, user=None, include_history=True):
     reviews = panel_reviews(nomination)
+    seeded_app = ApplicationDefense.objects.filter(
+        nomination=nomination, defense_type='concept',
+    ).order_by('-applicationID').first()
+    if seeded_app is None:
+        seeded_app = ApplicationDefense.objects.filter(
+            user=nomination.user, defense_type='concept',
+            research_title__iexact=(nomination.research_title or '').strip(),
+        ).order_by('-applicationID').first()
+    panel_invitations = []
+    if seeded_app:
+        for a in active_assignments(seeded_app):
+            panel_invitations.append({
+                'assignment_id': a.assignmentID,
+                'faculty_id': a.panelist_id,
+                'name': a.panelist.name if a.panelist else '',
+                'position': a.position,
+                'position_label': a.get_position_display(),
+                'response': a.response,
+                'response_reason': a.response_reason or '',
+                'responded_at': a.responded_at.isoformat() if a.responded_at else None,
+            })
+
     data = {
         'nomination_id': nomination.panelID,
         'id': nomination.panelID,
@@ -472,6 +517,7 @@ def serialize_nomination(nomination, user=None, include_history=True):
         'pdf_file': nomination.pdf_file.name if nomination.pdf_file else '',
         'submit_blockers': nomination_blockers(nomination),
         'reason': nomination_status_reason(nomination),
+        'panel_invitations': panel_invitations,
         'stage_gate': {
             'stage': 'panel_nomination',
             'satisfied': nomination.status == 'approved',
@@ -529,9 +575,12 @@ def seed_assignments_from_roster(app, roster, actor=None):
     for entry in roster:
         role = entry.get('role')
         faculty_id = entry.get('faculty_id')
-        if role == 'adviser' or not faculty_id or faculty_id in seen:
+        if not faculty_id or faculty_id in seen:
             continue
-        position = role if role in ('panel_chair', 'panel1', 'panel2', 'panel3') else 'extra'
+        if role in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
+            position = role
+        else:
+            position = 'extra'
         if position == 'extra':
             slot += 1
         assignment = PanelAssignment.objects.create(
@@ -548,6 +597,64 @@ def seed_assignments_from_roster(app, roster, actor=None):
                    'panel_assignment', '/panel',
                    {'assignment_id': assignment.assignmentID, 'application_id': app.applicationID})
     return created
+
+
+def seed_nomination_invitations(nomination, actor=None):
+    """Create the first defense draft and invite every nominated faculty member.
+
+    Panel invitations are tied to a defense application, so a submitted
+    nomination seeds the first (concept) draft. The draft remains locked by the
+    stage gate until the nomination itself is approved, but panelists can
+    already accept or decline their invitations.
+    """
+    if not nomination:
+        return []
+    roster = nomination.faculty_roster or nomination_roster(nomination)
+    if not roster:
+        return []
+
+    title = (nomination.research_title or '').strip()
+    drafts = ApplicationDefense.objects.filter(
+        user=nomination.user, defense_type='concept', status='draft',
+    ).order_by('-applicationID')
+    app = drafts.filter(research_title__iexact=title).first() if title else drafts.first()
+
+    if app is None:
+        app = ApplicationDefense(
+            user=nomination.user, defense_type='concept', status='draft',
+            department=nomination.department or '',
+            research_title=title,
+        )
+
+    context = dict(nomination.form_data or {})
+    context.update({
+        'department': nomination.department or '',
+        'research_title': title,
+        'lead_researcher': nomination.lead_researcher or '',
+        'lead_contactno': (nomination.form_data or {}).get('lead_contactno', ''),
+        'proponents': nomination.proponents or [],
+    })
+    apply_application_data(app, context, roster, nomination)
+    app.save()
+
+    # The draft is seeded once per submitted roster. If a revision changed the
+    # nominated people, retire stale invitations before adding the new ones so
+    # panelists who are no longer part of the study cannot keep an active slot.
+    desired_ids = {
+        entry.get('faculty_id') for entry in roster
+        if entry.get('faculty_id')
+    }
+    if app.status == 'draft':
+        for assignment in app.panel_assignments.filter(
+            attempt=app.current_attempt, is_active=True,
+        ):
+            if assignment.panelist_id not in desired_ids:
+                assignment.is_active = False
+                assignment.save(update_fields=['is_active', 'updated_at'])
+
+    app.group_members.add(nomination.user)
+    app.group_members.add(*nomination.group_members.all())
+    return seed_assignments_from_roster(app, roster, actor)
 
 
 def active_assignments(app, include_adviser=True):
@@ -869,8 +976,20 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     if assignment.response != 'pending':
         raise WorkflowError('You have already responded to this assignment.', 'invalid')
     faculty = get_faculty_profile(user)
-    if not faculty or assignment.panelist_id != faculty.facultyID:
+    panelist = getattr(assignment, 'panelist', None)
+    panelist_user_id = getattr(panelist, 'user_id', None)
+    is_assigned_user = panelist_user_id == getattr(user, 'userID', None)
+    if not is_assigned_user and not faculty and panelist and not panelist_user_id:
+        user_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
+        if user_name and (panelist.name or '').strip().casefold() == user_name.casefold():
+            is_assigned_user = True
+    if not is_assigned_user and faculty and panelist and not panelist_user_id:
+        if (panelist.name or '').strip().casefold() == (faculty.name or '').strip().casefold():
+            is_assigned_user = True
+    if not is_assigned_user and (not faculty or assignment.panelist_id != faculty.facultyID):
         raise WorkflowError('Only the assigned panelist may respond to this invitation.', 'forbidden')
+    if not faculty and panelist:
+        faculty = panelist
     app = assignment.application
     if app.status in ('submitted', 'pending', 'approved'):
         raise WorkflowError('The assignment is closed for this review attempt.', 'locked')
@@ -933,6 +1052,17 @@ def attach_signature(app, user, file_obj):
     """Attach the signed image to *this* panelist's approval for *this* app."""
     faculty = get_faculty_profile(user)
     assignment = active_assignment_for_panelist(app, faculty)
+    if not assignment:
+        assignment = active_assignments(app).filter(panelist__user=user).first()
+    if not assignment:
+        user_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
+        names = [n for n in {(faculty.name or '').strip() if faculty else '', user_name} if n]
+        for name in names:
+            assignment = active_assignments(app).filter(panelist__user__isnull=True, panelist__name__iexact=name).first()
+            if assignment:
+                break
+    if not faculty and assignment and assignment.panelist:
+        faculty = assignment.panelist
     if not assignment or assignment.response != 'accepted':
         raise WorkflowError('Only an assigned panelist who accepted may attach a signature.', 'forbidden')
     if app.status not in ('submitted', 'pending'):
@@ -974,6 +1104,17 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
         raise WorkflowError('This application is not awaiting panel decisions.', 'locked')
     faculty = get_faculty_profile(user)
     assignment = active_assignment_for_panelist(app, faculty)
+    if not assignment:
+        assignment = active_assignments(app).filter(panelist__user=user).first()
+    if not assignment:
+        user_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
+        names = [n for n in {(faculty.name or '').strip() if faculty else '', user_name} if n]
+        for name in names:
+            assignment = active_assignments(app).filter(panelist__user__isnull=True, panelist__name__iexact=name).first()
+            if assignment:
+                break
+    if not faculty and assignment and assignment.panelist:
+        faculty = assignment.panelist
     if not assignment or assignment.response != 'accepted':
         raise WorkflowError('Only an assigned panelist who accepted may decide on this application.', 'forbidden')
 
@@ -1614,8 +1755,59 @@ def _approval_for(app, faculty):
     ).order_by('-decided_at', '-approvalID').first()
 
 
+def signed_form_gate(app):
+    """Return ``(ready, message)`` for the official signed defense form.
+
+    The document is the signed record of the defense, so it must not leave the
+    system until every assigned panelist has accepted the invitation and
+    approved this attempt with their own e-signature.
+    """
+    panel = list(active_assignments(app, include_adviser=False))
+    distinct = {a.panelist_id for a in panel if a.panelist_id}
+    waiting = []
+    if len(distinct) < 3:
+        waiting.append(
+            f'{3 - len(distinct)} more distinct panelist(s) assigned and accepted'
+        )
+    for assignment in panel:
+        name = assignment.panelist.name if assignment.panelist else 'Unknown panelist'
+        if assignment.response != 'accepted':
+            waiting.append(f'{name} ({assignment.response} invitation)')
+            continue
+        approval = _approval_for(app, assignment.panelist)
+        if not approval or not approval.signature:
+            waiting.append(f'{name} (approval signature)')
+
+    # Rejections and drafts must never expose the form, even when every
+    # panelist has already signed. A ``pending`` status can simply mean the
+    # adviser/chair review is still outstanding, which does not block the
+    # panel-signed form.
+    if app.status not in ('pending', 'approved'):
+        waiting.append('final approval')
+
+    waiting = list(dict.fromkeys(waiting))
+    if not waiting:
+        return True, ''
+    return False, (
+        'The official form becomes downloadable only after every panelist '
+        'approves and signs. Waiting on: ' + ', '.join(waiting) + '.'
+    )
+
+
+def signed_download_gate(app):
+    """Download gate for the official signed defense form.
+
+    This is the explicit download check used by API views before serving the
+    generated signed document.
+    """
+    return signed_form_gate(app)
+
+
 def render_signed_form(app):
     """Render the official Application for Defense DOCX with panelist signatures."""
+    ready, reason = signed_form_gate(app)
+    if not ready:
+        raise WorkflowError(reason, 'locked')
     from docxtpl import DocxTemplate, InlineImage
     from docx.shared import Inches
     from docx import Document
@@ -1776,6 +1968,7 @@ def serialize_application(app, user=None, include_history=True):
     assignments = list(active_assignments(app))
     gate = stage_gate(app)
     blockers = submission_blockers(app)
+    signed_ready, signed_reason = signed_form_gate(app)
     reason = (
         (app.decision_reason or '').strip()
         or ('' if gate['satisfied'] else gate['message'])
@@ -1824,12 +2017,18 @@ def serialize_application(app, user=None, include_history=True):
         'reason': reason,
         'other_reviewers': other_reviewers_complete(app),
         'form_url': f'/api/applications/{app.applicationID}/form/',
+        'signed_form_ready': signed_ready,
+        'signed_form_reason': signed_reason,
     }
     faculty = get_faculty_profile(user) if user else None
     for item, assignment in zip(data['panel'], assignments):
+        is_mine = bool(
+            (faculty and assignment.panelist_id == faculty.facultyID)
+            or (getattr(user, 'userID', None) and getattr(assignment.panelist, 'user_id', None) == user.userID)
+        )
+        item['is_mine'] = is_mine
         item['can_respond'] = bool(
-            faculty and assignment.panelist_id == faculty.facultyID
-            and assignment.response == 'pending' and assignment.is_active
+            is_mine and assignment.response == 'pending' and assignment.is_active
         )
     if include_history:
         data['panel_history'] = [
