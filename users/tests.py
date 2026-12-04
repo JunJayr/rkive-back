@@ -38,10 +38,18 @@ class RepositoryTestsBase(APITestCase):
             email='adviser@example.com', password='pass12345',
             first_name='John', last_name='Smith', is_faculty=True,
         )
-        cls.faculty = Faculty.objects.create(
-            facultyID=1, name='Dr. John Smith', department='Information Technology',
-            user=cls.adviser_account,
-        )
+        # Panel accounts auto-provision a Faculty profile via the post_save
+        # signal; reuse it instead of creating a duplicate row.
+        cls.faculty = Faculty.objects.filter(user=cls.adviser_account).first()
+        if cls.faculty is None:
+            cls.faculty = Faculty.objects.create(
+                facultyID=1, name='Dr. John Smith',
+                department='Information Technology', user=cls.adviser_account,
+            )
+        else:
+            cls.faculty.name = 'Dr. John Smith'
+            cls.faculty.department = 'Information Technology'
+            cls.faculty.save(update_fields=['name', 'department'])
         cls.outsider_faculty = Faculty.objects.create(
             facultyID=2, name='Dr. Nobody', department='Other',
         )
@@ -309,7 +317,8 @@ class ReviewDecisionTests(RepositoryTestsBase):
             email='outsider@example.com', password='pass12345',
             first_name='Out', last_name='Side', is_faculty=True,
         )
-        Faculty.objects.filter(name='Dr. Nobody').update(user=outsider)
+        if not Faculty.objects.filter(user=outsider).exists():
+            Faculty.objects.filter(name='Dr. Nobody').update(user=outsider)
 
         self.client.force_authenticate(user=outsider)
         response = self.client.post(

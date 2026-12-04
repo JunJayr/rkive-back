@@ -470,8 +470,10 @@ def set_nomination_decision(nomination, status, actor, comments='', formal=False
     return nomination
 
 
-def serialize_nomination(nomination, user=None, include_history=True):
-    reviews = panel_reviews(nomination)
+def seeded_nomination_application(nomination):
+    """First concept-defense draft seeded from a nomination, if any."""
+    if not nomination:
+        return None
     seeded_app = ApplicationDefense.objects.filter(
         nomination=nomination, defense_type='concept',
     ).order_by('-applicationID').first()
@@ -480,6 +482,44 @@ def serialize_nomination(nomination, user=None, include_history=True):
             user=nomination.user, defense_type='concept',
             research_title__iexact=(nomination.research_title or '').strip(),
         ).order_by('-applicationID').first()
+    return seeded_app
+
+
+@transaction.atomic
+def sync_nomination_approval_from_invitations(nomination):
+    """Approve a submitted nomination once every invited member has accepted.
+
+    Panel invitations are sent as soon as the nomination is submitted. Once the
+    adviser and every nominated panel member accept, the nomination has the
+    panel's endorsement and must not stay stuck in ``submitted``; otherwise the
+    student can never open the next workflow stage.
+    """
+    if not nomination or nomination.status not in ('submitted', 'pending'):
+        return nomination
+    app = seeded_nomination_application(nomination)
+    if app is None:
+        return nomination
+    assignments = list(active_assignments(app))
+    if not assignments or any(a.response != 'accepted' for a in assignments):
+        return nomination
+    set_nomination_decision(nomination, 'approved', nomination.user, formal=True)
+    log_audit(
+        nomination.user, 'nomination.approved', target=nomination,
+        summary='Panel Nomination approved after every invited member accepted.',
+        metadata={
+            'nomination_id': nomination.panelID,
+            'attempt': nomination.current_attempt,
+            'assignments': [a.assignmentID for a in assignments],
+        },
+        request=None,
+    )
+    return nomination
+
+
+def serialize_nomination(nomination, user=None, include_history=True):
+    nomination = sync_nomination_approval_from_invitations(nomination)
+    reviews = panel_reviews(nomination)
+    seeded_app = seeded_nomination_application(nomination)
     panel_invitations = []
     if seeded_app:
         for a in active_assignments(seeded_app):
@@ -1001,6 +1041,7 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     assignment.responded_at = timezone.now()
     assignment.save(update_fields=['response', 'response_reason', 'responded_at', 'updated_at'])
     refresh_panel_lock(app)
+    sync_nomination_approval_from_invitations(getattr(app, 'nomination', None))
     log_audit(
         user, 'application.panel_response', target=app,
         summary=f'{faculty.name} {assignment.response} the panel assignment.',

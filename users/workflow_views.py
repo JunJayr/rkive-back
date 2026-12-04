@@ -37,7 +37,8 @@ from .workflow_services import (
     revise_nomination, save_nomination, seed_assignments_from_roster,
     serialize_application, serialize_assignment, serialize_nomination,
     serialize_schedule, set_nomination_decision, stage_of, stage_gate,
-    submission_blockers, unlock_panel_for_correction, user_department,
+    submission_blockers, sync_nomination_approval_from_invitations,
+    unlock_panel_for_correction, user_department,
 )
 
 
@@ -156,6 +157,7 @@ class ApplicationListCreateView(APIView):
             department=(data.get('department') or '').strip(),
             research_title=title,
         )
+        sync_nomination_approval_from_invitations(latest_nomination(request.user, title))
         gate = stage_gate(app)
         if not gate['satisfied']:
             return _error(gate['message'], 403, code='stage_gate', gate=gate)
@@ -851,6 +853,7 @@ class WorkflowStatusView(APIView):
         stages = []
         apps = list(ApplicationDefense.objects.filter(user=request.user))
         nomination = latest_nomination(request.user, None)
+        nomination = sync_nomination_approval_from_invitations(nomination)
         probe = ApplicationDefense(user=request.user, research_title='')
         done = approved_stages(request.user, probe)
         for item in get_workflow_config()['defense_stages']:

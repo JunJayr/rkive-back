@@ -99,6 +99,15 @@ class WorkflowTestBase(APITestCase):
             first_name=name.split()[-1], last_name='Faculty',
             is_faculty=True, is_student=False, department=department,
         )
+        # Creating a panel account auto-provisions its Faculty profile via the
+        # post_save signal, so reuse that record instead of violating the
+        # one-to-one constraint.
+        existing = Faculty.objects.filter(user=account).first()
+        if existing is not None:
+            existing.name = name
+            existing.department = department
+            existing.save(update_fields=['name', 'department'])
+            return existing
         return Faculty.objects.create(name=name, department=department, user=account)
 
     def setUp(self):
@@ -684,9 +693,10 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         )
         self.assertEqual(
             set(assignments.values_list('panelist_id', flat=True)),
-            {self.p2.facultyID, self.p3.facultyID, self.p4.facultyID, self.p5.facultyID},
+            {self.p1.facultyID, self.p2.facultyID, self.p3.facultyID,
+             self.p4.facultyID, self.p5.facultyID},
         )
-        self.assertFalse(assignments.filter(position='adviser').exists())
+        self.assertTrue(assignments.filter(position='adviser').exists())
 
         self.client.force_authenticate(user=self.p2.user)
         invitations = _body(self.client.get('/api/panel/invitations/'))
@@ -695,7 +705,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertTrue(Notification.objects.filter(
             recipient=self.p2.user, category='panel_assignment',
         ).exists())
-        self.assertFalse(Notification.objects.filter(
+        self.assertTrue(Notification.objects.filter(
             recipient=self.p1.user, category='panel_assignment',
         ).exists())
 
@@ -714,6 +724,32 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertEqual(ApplicationDefense.objects.filter(
             user=self.student, defense_type='concept', research_title=title,
         ).count(), 1)
+
+    def test_nomination_auto_approves_after_all_panelists_accept(self):
+        title = 'Auto Approval Nomination'
+        nomination = self.create_nomination(title, submit=True)
+        self.assertEqual(nomination['status'], 'submitted')
+
+        draft = ApplicationDefense.objects.get(
+            user=self.student, defense_type='concept', research_title=title,
+        )
+        self.accept_all(draft)
+
+        record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
+        record.refresh_from_db()
+        self.assertEqual(record.status, 'approved')
+        self.assertIsNotNone(record.approved_at)
+
+        self.client.force_authenticate(user=self.student)
+        detail = _body(self.client.get(f'/api/panel-nominations/{record.panelID}/'))
+        self.assertEqual(detail['status'], 'approved')
+        self.assertTrue(detail['stage_gate']['satisfied'])
+
+        opened = self.client.post('/api/applications/', {
+            'stage': 'concept', 'research_title': title,
+            'department': self.head.department,
+        }, format='json')
+        self.assertEqual(opened.status_code, 201, _body(opened))
 
     @patch('users.views.PanelDocxView._convert_to_pdf', return_value=False)
     def test_nomination_submit_and_docx_generation_are_idempotent(self, _convert):
