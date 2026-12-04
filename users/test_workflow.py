@@ -384,7 +384,7 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         detail = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
         self.assertEqual(len(detail['panel']), 3)
         self.assertTrue(all(item['response'] == 'pending' for item in detail['panel']))
-        self.assertTrue(any('Pending acceptance' in reason for reason in detail['submit_blockers']))
+        self.assertTrue(any('Pending confirmation' in reason for reason in detail['submit_blockers']))
 
         blocked = self.submit(app)
         self.assertEqual(blocked.status_code, 409, _body(blocked))
@@ -750,6 +750,49 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
             'department': self.head.department,
         }, format='json')
         self.assertEqual(opened.status_code, 201, _body(opened))
+
+    def test_each_defense_stage_requires_its_own_panel_confirmations(self):
+        title = 'Per Stage Confirmation Research'
+        self.create_nomination(title, submit=True)
+
+        concept = ApplicationDefense.objects.get(
+            user=self.student, defense_type='concept', research_title=title,
+        )
+        self.accept_all(concept)
+        self.assertEqual(self.submit(concept).status_code, 200)
+        for faculty in (self.p1, self.p2, self.p3, self.p4, self.p5):
+            self.approve_with_signature(concept, faculty)
+        concept.refresh_from_db()
+        self.assertEqual(concept.status, 'approved')
+
+        # Opening the proposal stage must seed a fresh round of invitations.
+        self.client.force_authenticate(user=self.student)
+        proposal = self.client.post('/api/applications/', {
+            'stage': 'proposal', 'research_title': title,
+            'department': self.head.department,
+        }, format='json')
+        self.assertEqual(proposal.status_code, 201, _body(proposal))
+        proposal_app = ApplicationDefense.objects.get(
+            applicationID=_body(proposal)['application_id'],
+        )
+        self.assertEqual(
+            proposal_app.panel_assignments.filter(
+                is_active=True, attempt=proposal_app.current_attempt,
+            ).count(), 5,
+        )
+
+        detail = _body(self.client.get(f'/api/applications/{proposal_app.applicationID}/'))
+        self.assertFalse(detail['panel_confirmations']['all_accepted'])
+        self.assertTrue(detail['panel_confirmations']['pending'])
+        self.assertTrue(any(
+            'Pending confirmation' in reason for reason in detail['submit_blockers']
+        ))
+
+        blocked = self.submit(proposal_app)
+        self.assertEqual(blocked.status_code, 409, _body(blocked))
+
+        self.accept_all(proposal_app)
+        self.assertEqual(self.submit(proposal_app).status_code, 200)
 
     @patch('users.views.PanelDocxView._convert_to_pdf', return_value=False)
     def test_nomination_submit_and_docx_generation_are_idempotent(self, _convert):

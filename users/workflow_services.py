@@ -827,6 +827,47 @@ def panel_readiness(app):
     }
 
 
+def panel_confirmations(app):
+    """Per-stage confirmation state for every active member (adviser included).
+
+    ``panel_readiness`` intentionally counts only the non-adviser panel for the
+    minimum-three rule. Each defense stage, however, also invites the adviser,
+    so this helper exposes the full roster state used by the submission gate and
+    by the student's confirmation card.
+    """
+    assignments = list(active_assignments(app))
+    panelist_ids = [a.panelist_id for a in assignments if a.panelist_id]
+    decisions = {
+        approval.panelist_id: approval.status
+        for approval in PanelApproval.objects.filter(
+            application=app, attempt=app.current_attempt,
+            panelist_id__in=panelist_ids,
+        )
+    }
+
+    def name(assignment):
+        return assignment.panelist.name if assignment.panelist else 'Unknown panelist'
+
+    accepted = [a for a in assignments if a.response == 'accepted']
+    pending = [a for a in assignments if a.response == 'pending']
+    declined = [a for a in assignments if a.response == 'declined']
+    approved = [a for a in assignments if decisions.get(a.panelist_id) == 'approved']
+    rejected = [
+        a for a in assignments
+        if decisions.get(a.panelist_id) in ('rejected', 'revision_required')
+    ]
+    return {
+        'count': len(assignments),
+        'accepted': [name(a) for a in accepted],
+        'pending': [name(a) for a in pending],
+        'declined': [name(a) for a in declined],
+        'approved': [name(a) for a in approved],
+        'rejected': [name(a) for a in rejected],
+        'all_accepted': bool(assignments) and not pending and not declined,
+        'all_approved': bool(assignments) and len(approved) == len(assignments),
+    }
+
+
 def submission_blockers(app):
     """Specific reasons displayed beside a disabled Submit Application button."""
     reasons = []
@@ -853,10 +894,11 @@ def submission_blockers(app):
             f'At least three distinct panelists must be assigned and accept '
             f'(currently {readiness["distinct_count"]}).'
         )
-    if readiness['pending']:
-        reasons.append('Pending acceptance: ' + ', '.join(readiness['pending']) + '.')
-    if readiness['declined']:
-        reasons.append('Declined: ' + ', '.join(readiness['declined']) + '. The Department Head must replace them.')
+    confirmations = panel_confirmations(app)
+    if confirmations['pending']:
+        reasons.append('Pending confirmation: ' + ', '.join(confirmations['pending']) + '.')
+    if confirmations['declined']:
+        reasons.append('Declined: ' + ', '.join(confirmations['declined']) + '. The Department Head must replace them.')
     return reasons
 
 
@@ -2053,6 +2095,7 @@ def serialize_application(app, user=None, include_history=True):
         'created_at': app.created_at.isoformat() if app.created_at else None,
         'panel': [serialize_assignment(a) for a in assignments],
         'panel_readiness': panel_readiness(app),
+        'panel_confirmations': panel_confirmations(app),
         'stage_gate': gate,
         'submit_blockers': blockers,
         'reason': reason,

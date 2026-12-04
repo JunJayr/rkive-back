@@ -23,7 +23,7 @@ from .services import (
 )
 from .workflow_services import (
     APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError,
-    active_assignment_for_panelist, apply_application_data,
+    active_assignment_for_panelist, active_assignments, apply_application_data,
     assign_panelist, attach_signature, can_assign_panels, can_edit_application,
     can_manage_department, can_manage_settings, can_submit_for_group,
     can_view_application, confirm_schedule, find_schedule_conflicts,
@@ -235,11 +235,16 @@ class ApplicationSubmitView(APIView):
                 payload = serialize_application(app, request.user)
                 payload['already_submitted'] = True
                 return Response(payload)
+            # Older drafts may predate roster seeding. Create this stage's
+            # invitations before checking readiness so every concept, proposal
+            # and final defense requires its own panel confirmations.
+            nomination = nomination_for_application(app, approved_only=True)
+            if nomination and not active_assignments(app):
+                seed_assignments_from_roster(app, nomination_roster(nomination), request.user)
             reasons = submission_blockers(app)
             if reasons:
                 return _error('Application is not ready to submit.', 409, code='panel_not_ready', reasons=reasons)
             from django.utils import timezone
-            nomination = nomination_for_application(app, approved_only=True)
             if nomination:
                 app.nomination = nomination
                 # Keep the roster snapshot captured when this application was
