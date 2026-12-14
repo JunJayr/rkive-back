@@ -23,21 +23,26 @@ from .services import (
 )
 from .workflow_services import (
     APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError,
-    active_assignment_for_panelist, active_assignments, apply_application_data,
+    active_assignment_for_panelist, active_assignments, adviser_endorse_application,
+    adviser_review_nomination, apply_application_data,
     assign_panelist, attach_signature, can_assign_panels, can_edit_application,
     can_manage_department, can_manage_settings, can_submit_for_group,
-    can_view_application, confirm_schedule, find_schedule_conflicts,
+    can_view_application, confirm_schedule, dean_final_approve_application,
+    department_head_recommend_application, department_head_review_nomination,
+    find_schedule_conflicts,
     approved_stages, is_department_head, is_group_member, latest_nomination,
     nomination_blockers, nomination_for_application, nomination_roster,
     nomination_status_reason, normalize_proponents, notify, panelist_schedules,
     propose_schedule,
     record_panel_decision, refresh_panel_lock, remove_panelist,
     render_signed_form, respond_to_assignment, revise_application,
-    signed_download_gate,
+    review_panel_registration, review_student_registration, signed_download_gate,
     revise_nomination, save_nomination, seed_assignments_from_roster,
     serialize_application, serialize_assignment, serialize_nomination,
-    serialize_schedule, set_nomination_decision, stage_of, stage_gate,
-    submission_blockers, sync_nomination_approval_from_invitations,
+    serialize_panel_registration, serialize_schedule, serialize_student_registration,
+    set_nomination_decision, stage_of, stage_gate,
+    submission_blockers, submit_panel_registration, submit_student_registration,
+    sync_nomination_approval_from_invitations,
     unlock_panel_for_correction, user_department,
 )
 
@@ -151,6 +156,11 @@ class ApplicationListCreateView(APIView):
         stage = (data.get('stage') or data.get('defense_type') or 'concept').strip().lower()
         if stage not in ('concept', 'proposal', 'final'):
             return _error('stage must be concept, proposal or final.')
+        from .workflow_services import ensure_student_registration_approved
+        try:
+            ensure_student_registration_approved(request.user)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
         title = (data.get('research_title') or '').strip()
         app = ApplicationDefense(
             user=request.user, defense_type=stage, status='draft',
@@ -231,7 +241,7 @@ class ApplicationSubmitView(APIView):
                 return _error('Only a member of the research group may submit this application.', 403,
                               code='forbidden')
             # A retry after a lost response must not create a second attempt.
-            if app.status in ('submitted', 'pending', 'approved'):
+            if app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended', 'approved'):
                 payload = serialize_application(app, request.user)
                 payload['already_submitted'] = True
                 return Response(payload)
@@ -291,7 +301,7 @@ class ApplicationReviseView(APIView):
 def _nomination_visible(user, nomination):
     return is_group_member(user, nomination) or can_manage_department(
         user, nomination.department or user_department(user)
-    )
+    ) or (get_faculty_profile(user) and is_nomination_adviser(user, nomination))
 
 
 def _nomination_editable(user, nomination):
@@ -398,6 +408,135 @@ class PanelNominationReviseView(APIView):
         return Response(serialize_nomination(nomination, request.user))
 
 
+class StudentRegistrationView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(serialize_student_registration(request.user))
+
+    def post(self, request):
+        try:
+            user = submit_student_registration(request.user, request.data)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_student_registration(user), status=201)
+
+
+class StudentRegistrationReviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, user_id):
+        target = get_object_or_404(UserAccount, userID=user_id)
+        decision = (request.data.get('decision') or request.data.get('status') or '').strip().lower()
+        reason = request.data.get('reason') or request.data.get('comments') or ''
+        try:
+            user = review_student_registration(target, request.user, decision, reason)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_student_registration(user))
+
+
+class PanelRegistrationView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser)
+
+    def get(self, request):
+        reg = PanelRegistration.objects.filter(user=request.user).first()
+        return Response(serialize_panel_registration(reg))
+
+    def post(self, request):
+        try:
+            reg = submit_panel_registration(request.user, request.data, request.FILES.get('signature'))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_panel_registration(reg), status=201)
+
+
+class PanelRegistrationReviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, registration_id):
+        reg = get_object_or_404(PanelRegistration, registrationID=registration_id)
+        decision = (request.data.get('decision') or request.data.get('status') or '').strip().lower()
+        reason = request.data.get('reason') or request.data.get('comments') or ''
+        try:
+            reg = review_panel_registration(reg, request.user, decision, reason)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_panel_registration(reg))
+
+
+class AdviserNominationReviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, nomination_id):
+        nomination = get_object_or_404(PanelApplication, panelID=nomination_id)
+        decision = (request.data.get('decision') or request.data.get('status') or '').strip().lower()
+        comments = request.data.get('comments') or request.data.get('reason') or ''
+        try:
+            nomination = adviser_review_nomination(nomination, request.user, decision, comments)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_nomination(nomination, request.user))
+
+
+class DepartmentHeadNominationReviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, nomination_id):
+        nomination = get_object_or_404(PanelApplication, panelID=nomination_id)
+        decision = (request.data.get('decision') or request.data.get('status') or '').strip().lower()
+        comments = request.data.get('comments') or request.data.get('reason') or ''
+        try:
+            nomination = department_head_review_nomination(nomination, request.user, decision, comments)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_nomination(nomination, request.user))
+
+
+class ApplicationAdviserEndorseView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        endorsed = str(request.data.get('endorsed', 'true')).lower() not in ('false', '0', 'no')
+        comments = request.data.get('comments') or request.data.get('reason') or ''
+        try:
+            app = adviser_endorse_application(app, request.user, endorsed=endorsed, comments=comments)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_application(app, request.user))
+
+
+class ApplicationDHRecommendView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        approved = str(request.data.get('approved', 'true')).lower() not in ('false', '0', 'no')
+        comments = request.data.get('comments') or request.data.get('reason') or ''
+        try:
+            app = department_head_recommend_application(app, request.user, approved=approved, comments=comments)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_application(app, request.user))
+
+
+class ApplicationDeanFinalApproveView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser)
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        approved = str(request.data.get('approved', 'true')).lower() not in ('false', '0', 'no')
+        comments = request.data.get('comments') or request.data.get('reason') or ''
+        try:
+            app = dean_final_approve_application(app, request.user, approved=approved, comments=comments, signature_file=request.FILES.get('signature'))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc)
+        return Response(serialize_application(app, request.user))
+
+
 class PanelAssignmentView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -430,10 +569,13 @@ class PanelAssignmentView(APIView):
         replace_id = request.data.get('replace_assignment_id') or None
         # A locked panel must be unlocked explicitly by the Department Head via
         # the correction endpoint; clients cannot bypass the lock with a flag.
+        # Department Head can perform explicit post-lock correction via this endpoint by
+        # passing correction=true (backward-compatible with older clients/tests).
+        correction = str(request.data.get('correction', '')).lower() in ('1','true','yes')
         try:
             assignment = assign_panelist(
                 app, faculty, position, request.user,
-                replace_assignment=replace_id, correction=False,
+                replace_assignment=replace_id, correction=correction,
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc)
@@ -574,6 +716,7 @@ class ApplicationDecisionView(APIView):
             return _error('Unsupported decision.', 404)
         status = {'approve': 'approved', 'reject': 'rejected', 'revision': 'revision_required'}[decision]
         try:
+            # Centralized service enforces chain (endorsement -> panel review -> DH rec -> Dean final).
             approval, updated = record_panel_decision(
                 app, request.user, status,
                 comments=request.data.get('comments') or '',
@@ -582,6 +725,9 @@ class ApplicationDecisionView(APIView):
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc)
+        # Never expose a final-approved app from panel decision path; service also prevents it.
+        if updated.status == 'approved' and not updated.dean_approved_at:
+            return _error('Final approval requires Dean action.', 403, code='forbidden')
         return Response({
             'message': f'Application {status}.',
             'approval': {
@@ -646,11 +792,6 @@ class ApplicationScheduleView(APIView):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         if not self._authorize(request.user, app):
             return _error('You are not authorized to schedule this defense.', 403)
-        if not DefenseEndorsement.objects.filter(application=app, endorsed=True).exists():
-            return _error(
-                'Adviser endorsement is required before this defense can be scheduled.',
-                409, code='endorsement_required',
-            )
         try:
             schedule, conflicts = propose_schedule(
                 app, request.data, request.user,

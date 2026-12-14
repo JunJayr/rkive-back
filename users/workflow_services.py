@@ -181,7 +181,7 @@ def can_submit_for_group(user, app):
 
 
 def can_assign_panels(user, app):
-    if app.status in ('submitted', 'pending', 'approved'):
+    if app.status in ('submitted', 'pending', 'approved', 'adviser_endorsed', 'panel_review', 'recommended'):
         return False
     return can_manage_department(user, app.department)
 
@@ -453,11 +453,13 @@ def submit_student_registration(user, data):
         proponents.insert(0, {'name': lead_name, 'email': getattr(user, 'email', '') or '', 'user': user.userID})
     if len(proponents) < 1:
         raise WorkflowError('At least one proponent is required.', 'invalid')
-    # adviser selection
-    adviser_id = data.get('adviser_id') or data.get('faculty_id')
+    # adviser selection (explicit assigned adviser; only this adviser may review)
+    adviser_id = data.get('adviser_id') or data.get('faculty_id') or data.get('registration_adviser_id')
     adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first() if adviser_id else None
     if not adviser or not adviser.user_id:
         raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
+    if get_account_type(adviser.user) not in ('panel', 'adviser') and not getattr(adviser.user, 'is_faculty', False):
+        raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
     # replace proponents
     StudentProponent.objects.filter(student=user).delete()
     for idx, p in enumerate(proponents):
@@ -476,9 +478,11 @@ def submit_student_registration(user, data):
     user.registration_reason = ''
     user.registration_reviewed_by = None
     user.registration_approved_at = None
+    user.registration_adviser = adviser
     user.save(update_fields=[
         'registration_department', 'department', 'registration_status',
         'registration_submitted_at', 'registration_reason', 'registration_reviewed_by', 'registration_approved_at',
+        'registration_adviser',
     ])
     # store adviser as pending mentorship/request marker using notification metadata; avoid blocking existing mentorship flow
     notify(adviser.user, 'Student registration submitted',
@@ -498,14 +502,18 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
         raise WorkflowError('Invalid registration decision.', 'invalid')
     if (student_user.registration_status or 'draft') != 'submitted':
         raise WorkflowError('Student registration is not awaiting review.', 'invalid')
-    # adviser authorization: selected adviser must be the reviewer (from latest submission notification not stored; allow any panel/adviser in same dept who is adviser role?)
-    # secure default: only linked adviser/faculty account with same department can review when no explicit assignment exists.
-    if not get_faculty_profile(adviser_user):
+    faculty = get_faculty_profile(adviser_user)
+    if not faculty:
         raise WorkflowError('Only an Adviser/Panel account can review student registration.', 'forbidden')
     adviser_dept = user_department(adviser_user)
     student_dept = _normalize(student_user.registration_department or student_user.department)
     if adviser_dept and student_dept and adviser_dept != student_dept and not can_manage_department(adviser_user, student_dept):
         raise WorkflowError('You cannot review registrations outside your department scope.', 'forbidden')
+    assigned = getattr(student_user, 'registration_adviser', None)
+    if assigned is None:
+        raise WorkflowError('This registration has no assigned Adviser. The student must resubmit and select an Adviser.', 'invalid')
+    if assigned.facultyID != faculty.facultyID:
+        raise WorkflowError('Only the assigned Adviser may review this student registration.', 'forbidden')
     if decision != 'approved' and not (reason or '').strip():
         raise WorkflowError('A reason is required when returning a registration.', 'reason_required')
     student_user.registration_status = decision
@@ -520,7 +528,7 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
            'registration', '/auth/register', {'status': decision})
     log_audit(adviser_user, f'registration.{decision}', target=student_user,
               summary=f'Student registration {decision}.',
-              metadata={'reason': student_user.registration_reason, 'department': student_user.registration_department})
+              metadata={'reason': student_user.registration_reason, 'department': student_user.registration_department, 'adviser_id': faculty.facultyID})
     return student_user
 
 
@@ -533,12 +541,15 @@ def serialize_student_registration(user):
         'is_lead': p.is_lead,
         'order': p.order,
     } for p in StudentProponent.objects.filter(student=user)]
+    adv = getattr(user, 'registration_adviser', None)
     return {
         'status': getattr(user, 'registration_status', 'draft') or 'draft',
         'department': getattr(user, 'registration_department', '') or getattr(user, 'department', '') or '',
         'submitted_at': user.registration_submitted_at.isoformat() if getattr(user, 'registration_submitted_at', None) else None,
         'approved_at': user.registration_approved_at.isoformat() if getattr(user, 'registration_approved_at', None) else None,
         'reason': getattr(user, 'registration_reason', '') or '',
+        'adviser_id': adv.facultyID if adv else None,
+        'adviser_name': adv.name if adv else '',
         'proponents': props,
     }
 
@@ -1375,7 +1386,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     if faculty.facultyID in {a.panelist_id for a in considered}:
         raise WorkflowError('Panelists must be distinct.', 'duplicate')
 
-    changed_after_endorsement = bool(app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended'))
+    changed_after_endorsement = bool(app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('adviser_endorsed', 'panel_review', 'recommended'))
     assignment = PanelAssignment.objects.create(
         application=app, panelist=faculty, position=position, slot=slot,
         attempt=app.current_attempt, assigned_by=actor,
@@ -1421,8 +1432,8 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
 
 @transaction.atomic
 def remove_panelist(app, assignment_id, actor, correction=False):
-    if app.status in ('submitted', 'pending', 'approved'):
-        raise WorkflowError('Panel assignments are fixed after submission for this review attempt.', 'locked')
+    if app.status == 'approved':
+        raise WorkflowError('Panel assignments are fixed after final approval.', 'locked')
     if app.panel_locked and not correction:
         raise WorkflowError('The panel is locked; use the Department Head correction action.', 'locked')
     assignment = PanelAssignment.objects.filter(
@@ -1433,13 +1444,16 @@ def remove_panelist(app, assignment_id, actor, correction=False):
         raise WorkflowError('Assignment not found.', 'invalid')
     if assignment.position == 'adviser':
         raise WorkflowError('Adviser assignments cannot be removed here.', 'invalid')
+    changed_after_endorsement = bool(app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('adviser_endorsed', 'panel_review', 'recommended'))
     assignment.is_active = False
     assignment.save(update_fields=['is_active', 'updated_at'])
     app.panel_locked = False
     app.save(update_fields=['panel_locked'])
+    if changed_after_endorsement and not correction:
+        _invalidate_endorsement_for_reselection(app, actor=actor, reason='Panel composition changed after endorsement; renewed Adviser endorsement and panel review are required.')
     log_audit(actor, 'application.panel_removed', target=app,
               summary=f'Removed {assignment.panelist} from the panel.',
-              metadata={'assignment_id': assignment_id, 'correction': bool(correction)},
+              metadata={'assignment_id': assignment_id, 'correction': bool(correction), 'endorsement_invalidated': bool(changed_after_endorsement and not correction)},
               )
     return assignment
 
@@ -1460,14 +1474,59 @@ def unlock_panel_for_correction(app, actor):
     return app
 
 
+def _clone_active_assignments_to_attempt(app, new_attempt):
+    """Clone active assignments into a new attempt so old attempt history is preserved."""
+    current = list(PanelAssignment.objects.filter(application=app, attempt=app.current_attempt, is_active=True).order_by('assignmentID'))
+    # deactivate old-attempt rows (history preserved)
+    PanelAssignment.objects.filter(application=app, attempt=app.current_attempt, is_active=True).update(is_active=False, replaced_at=timezone.now())
+    clones = []
+    for a in current:
+        clones.append(PanelAssignment(
+            application=app, panelist_id=a.panelist_id, position=a.position, slot=a.slot,
+            attempt=new_attempt, assigned_by_id=a.assigned_by_id,
+            response=a.response, response_reason=a.response_reason, responded_at=a.responded_at,
+            is_correction=a.is_correction, is_active=True,
+        ))
+    if clones:
+        PanelAssignment.objects.bulk_create(clones)
+    return clones
+
+
 def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
-    """Invalidate prior endorsement/reviews for current attempt when panel changes."""
+    """Invalidate prior endorsement/reviews for current attempt when panel changes.
+
+    Preserves all previous decisions/signatures by moving to a new attempt and
+    cloning assignments; old attempt retains PanelApproval/DefenseApprovalRecord history.
+    """
     latest = DefenseEndorsement.objects.filter(application=app).order_by('-created_at', '-endorsementID').first()
     if latest and latest.endorsed:
         latest.endorsed = False
         latest.comments = ((latest.comments or '') + f"\n[Invalidated] {reason}").strip()
         latest.decided_at = timezone.now()
         latest.save(update_fields=['endorsed', 'comments', 'decided_at'])
+
+    # Draft/setup case: no submitted workflow yet; clear stale endorsement only.
+    if app.status == 'draft' and not app.submitted_at:
+        app.adviser_endorsed_at = None
+        app.adviser_endorsed_by = None
+        app.panel_review_completed_at = None
+        app.dh_recommended_at = None
+        app.dh_recommended_by = None
+        app.dean_approved_at = None
+        app.dean_approved_by = None
+        app.approved_at = None
+        app.decision_reason = ''
+        app.panel_locked = False
+        app.save(update_fields=[
+            'adviser_endorsed_at','adviser_endorsed_by','panel_review_completed_at',
+            'dh_recommended_at','dh_recommended_by','dean_approved_at','dean_approved_by',
+            'approved_at','decision_reason','panel_locked',
+        ])
+        log_audit(actor, 'application.endorsement_invalidated', target=app,
+                  summary='Draft endorsement invalidated due to panel change.',
+                  metadata={'attempt': app.current_attempt, 'reason': reason, 'draft': True})
+        return
+
     DefenseApprovalRecord.objects.create(
         application=app,
         actor=actor if getattr(actor, 'is_authenticated', False) else None,
@@ -1476,8 +1535,11 @@ def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
         attempt=app.current_attempt,
         comments=reason or 'Panel changed; renewed adviser endorsement required.',
     )
-    # Preserve historical PanelApproval/assignment records. Reset workflow state so
-    # adviser must re-endorse and panel must review again for this attempt.
+    # Move to a new attempt so previous PanelApproval signatures/decisions remain as history.
+    old_attempt = app.current_attempt
+    app.current_attempt = old_attempt + 1
+    _clone_active_assignments_to_attempt_keeping_source_attempt(app, old_attempt, app.current_attempt)
+
     app.adviser_endorsed_at = None
     app.adviser_endorsed_by = None
     app.panel_review_completed_at = None
@@ -1485,19 +1547,40 @@ def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
     app.dh_recommended_by = None
     app.dean_approved_at = None
     app.dean_approved_by = None
-    app.status = 'draft'
+    # Return to Adviser for renewed endorsement. Keep as submitted (not draft) if it was already submitted.
+    app.status = 'submitted'
     app.panel_locked = False
-    app.submitted_at = None
     app.approved_at = None
     app.decision_reason = reason or 'Panel changed. Renewed Adviser endorsement and panel review are required.'
+    app.submitted_at = app.submitted_at or timezone.now()
     app.save(update_fields=[
-        'adviser_endorsed_at', 'adviser_endorsed_by', 'panel_review_completed_at',
+        'current_attempt', 'adviser_endorsed_at', 'adviser_endorsed_by', 'panel_review_completed_at',
         'dh_recommended_at', 'dh_recommended_by', 'dean_approved_at', 'dean_approved_by',
         'status', 'panel_locked', 'submitted_at', 'approved_at', 'decision_reason',
     ])
     log_audit(actor, 'application.endorsement_invalidated', target=app,
-              summary='Endorsement invalidated due to panel change/decline.',
-              metadata={'attempt': app.current_attempt, 'reason': reason})
+              summary='Endorsement invalidated due to panel change/decline; new review attempt created.',
+              metadata={'previous_attempt': old_attempt, 'attempt': app.current_attempt, 'reason': reason})
+    if app.adviser and getattr(app.adviser, 'user', None):
+        notify(app.adviser.user, 'Renewed endorsement required',
+               f'Panel changed for {app.research_title or "a defense application"}. Please review and endorse again.',
+               'workflow', '/panel', {'application_id': app.applicationID, 'attempt': app.current_attempt})
+
+
+def _clone_active_assignments_to_attempt_keeping_source_attempt(app, source_attempt, new_attempt):
+    """Clone active assignments from source attempt into new attempt; mark source rows inactive."""
+    current = list(PanelAssignment.objects.filter(application=app, attempt=source_attempt, is_active=True).order_by('assignmentID'))
+    PanelAssignment.objects.filter(application=app, attempt=source_attempt, is_active=True).update(is_active=False)
+    clones = []
+    for a in current:
+        clones.append(PanelAssignment(
+            application=app, panelist_id=a.panelist_id, position=a.position, slot=a.slot,
+            attempt=new_attempt, assigned_by_id=a.assigned_by_id,
+            response=a.response, response_reason=a.response_reason, responded_at=a.responded_at,
+            is_correction=a.is_correction, is_active=True,
+        ))
+    if clones:
+        PanelAssignment.objects.bulk_create(clones)
 
 
 @transaction.atomic
@@ -1536,10 +1619,30 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     assignment.responded_at = timezone.now()
     assignment.save(update_fields=['response', 'response_reason', 'responded_at', 'updated_at'])
 
+    if accept:
+        # Block acceptance when this panelist is already in a confirmed overlapping schedule.
+        for sched in DefenseSchedule.objects.filter(application=app, attempt=app.current_attempt, is_active=True, status='confirmed'):
+            if assignment.panelist_id not in schedule_faculty_ids(sched):
+                continue
+            rows = DefenseSchedule.objects.filter(is_active=True, status='confirmed').exclude(application=app).select_related('application')
+            for row in rows:
+                if not row.defense_date or not row.start_time or not row.end_time:
+                    continue
+                if row.defense_date != sched.defense_date:
+                    continue
+                if not (sched.start_time < row.end_time and sched.end_time > row.start_time):
+                    continue
+                if assignment.panelist_id in schedule_faculty_ids(row):
+                    assignment.response = 'pending'
+                    assignment.response_reason = ''
+                    assignment.responded_at = None
+                    assignment.save(update_fields=['response', 'response_reason', 'responded_at', 'updated_at'])
+                    raise WorkflowError('Cannot accept invitation due to a confirmed schedule conflict.', 'conflict')
+
     if not accept:
         # Decline requires reselection; preserve history and invalidate prior endorsement/approvals flow.
-        if app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended', 'revision_required', 'rejected'):
-            _invalidate_endorsement_for_reselection(app, actor=user, reason=f'Panelist declined: {assignment.response_reason}')
+        if app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended'):
+            _invalidate_endorsement_for_reselection(app, actor=user, reason=f'Panelist declined: {faculty.name}. {assignment.response_reason}')
         else:
             app.panel_locked = False
             app.status = 'draft'
@@ -1617,8 +1720,8 @@ def attach_signature(app, user, file_obj):
         faculty = assignment.panelist
     if not assignment or assignment.response != 'accepted':
         raise WorkflowError('Only an assigned panelist who accepted may attach a signature.', 'forbidden')
-    if app.status not in ('submitted', 'pending'):
-        raise WorkflowError('Signatures may only be attached to a submitted application.', 'locked')
+    if app.status not in ('submitted', 'pending', 'panel_review'):
+        raise WorkflowError('Signatures may only be attached during panel review.', 'locked')
     content = save_signature(file_obj, faculty, app)
     approval, _ = PanelApproval.objects.get_or_create(
         application=app, panelist=faculty, attempt=app.current_attempt,
@@ -1743,10 +1846,6 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
         if file_obj is not None:
             content = save_signature(file_obj, faculty, app)
             approval.signature.save(content.name, content, save=False)
-        elif faculty and faculty.user_id:
-            reg = PanelRegistration.objects.filter(user=faculty.user, status='approved').exclude(signature='').first()
-            if reg and reg.signature:
-                approval.signature.name = reg.signature.name
         if not approval.signature:
             raise WorkflowError('A signature is required before you can approve.', 'signature_required')
     elif not (reason or comments or '').strip():
@@ -2044,10 +2143,9 @@ def panelist_schedules(user):
 
 @transaction.atomic
 def propose_schedule(app, data, actor, schedule_id=None):
-    if app.status not in ('approved', 'adviser_endorsed', 'panel_review', 'recommended', 'submitted', 'pending'):
-        # scheduling is allowed once endorsement exists; keep compatible with approved apps
-        if not is_endorsed_for_attempt(app):
-            raise WorkflowError('Adviser endorsement is required before scheduling.', 'invalid')
+    # Adviser endorsement is required before scheduling (all paths).
+    if not is_endorsed_for_attempt(app):
+        raise WorkflowError('Adviser endorsement is required before scheduling.', 'endorsement_required')
     if schedule_id:
         schedule = DefenseSchedule.objects.filter(
             scheduleID=schedule_id, application=app, is_active=True,

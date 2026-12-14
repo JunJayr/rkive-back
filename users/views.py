@@ -1274,12 +1274,33 @@ class FacultyApplicationReviewView(APIView):
 
         from .services import committee_review_completeness
         completeness = committee_review_completeness(obj)
-        review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
         is_chair = is_committee_chair_for(request.user, obj)
+        formal = bool(committee_decision or is_chair or is_superadmin(request.user))
+
+        # Panel nomination decisions must follow the centralized workflow order:
+        # Adviser review first, then Department Head final approval.
         if app_type == 'panel_nomination':
-            from .workflow_services import set_nomination_decision
-            formal = bool(committee_decision or is_chair or is_superadmin(request.user))
-            set_nomination_decision(obj, review_status, request.user, comments, formal=formal)
+            from .workflow_services import (
+                WorkflowError, adviser_review_nomination, department_head_review_nomination,
+            )
+            try:
+                if not formal:
+                    # Non-formal review note only; do not mutate final workflow state.
+                    review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
+                else:
+                    if review_status == 'approved':
+                        # Final nomination approval is DH-only and requires adviser/invitation flow.
+                        obj = department_head_review_nomination(obj, request.user, 'approved', comments)
+                    elif can_manage_department(request.user, obj.department) and obj.status in ('adviser_approved', 'panel_invited'):
+                        obj = department_head_review_nomination(obj, request.user, review_status, comments)
+                    else:
+                        # Adviser (or authorized legacy reviewer) handles pre-DH decisions.
+                        obj = adviser_review_nomination(obj, request.user, review_status, comments)
+                    review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
+            except WorkflowError as exc:
+                return JsonResponse({'error': exc.message, 'code': exc.code}, status=409 if exc.code in ('locked','conflict') else 403 if exc.code=='forbidden' else 400)
+        else:
+            review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
         log_audit(
             request.user,
             'application.committee_decision' if (committee_decision or is_chair) else 'application.review',

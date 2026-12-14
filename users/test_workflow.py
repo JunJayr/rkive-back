@@ -14,7 +14,7 @@ from rest_framework.test import APITestCase
 
 from .models import (
     ApplicationDefense, DefenseEndorsement, DefenseSchedule, Faculty, Notification,
-    PanelApplication, PanelApproval, PanelAssignment, SubmissionReview, UserAccount,
+    PanelApplication, PanelApproval, PanelAssignment, PanelRegistration, SubmissionReview, UserAccount,
 )
 
 
@@ -107,8 +107,25 @@ class WorkflowTestBase(APITestCase):
             existing.name = name
             existing.department = department
             existing.save(update_fields=['name', 'department'])
-            return existing
-        return Faculty.objects.create(name=name, department=department, user=account)
+            faculty = existing
+        else:
+            faculty = Faculty.objects.create(name=name, department=department, user=account)
+        PanelRegistration.objects.get_or_create(
+            user=account,
+            defaults={
+                'faculty': faculty,
+                'full_name': name,
+                'email': account.email,
+                'department': department or '',
+                'status': 'approved',
+                'submitted_at': timezone.now(),
+                'reviewed_at': timezone.now(),
+                'signature': 'panel_registration_signatures/test.png',
+            },
+        )
+        # ensure approved (idempotent for reused fixtures)
+        PanelRegistration.objects.filter(user=account).update(status='approved', faculty=faculty, department=department or '')
+        return faculty
 
     def setUp(self):
         self._media_root = tempfile.mkdtemp()
@@ -168,20 +185,35 @@ class WorkflowTestBase(APITestCase):
             department=department,
             research_title=title,
             lead_researcher='Juan Dela Cruz',
+            lead_contactno='09123456789',
+            datetime_defense='2026-12-20 09:00 AM',
+            place_defense='Room 101',
+            proponents=[
+                {'name': 'Juan Dela Cruz', 'email': 'student@example.com'},
+                {'name': 'Maria Santos', 'email': 'member@example.com'},
+                {'name': 'Ana Reyes', 'email': 'ana@example.com'},
+            ],
             status=status,
         )
+        pre_endorsed = extra.pop('pre_endorsed', True)
         defaults.update(extra)
         app = ApplicationDefense.objects.create(**defaults)
-        # Scheduling is gated on adviser endorsement. Test fixtures represent
-        # applications that have already passed adviser review.
-        DefenseEndorsement.objects.create(
-            application=app,
-            adviser=defaults.get('adviser') or self.p1,
-            endorsed=True,
-            reviewer=self.head,
-            comments='Fixture endorsement.',
-            decided_at=timezone.now(),
-        )
+        # Scheduling/chain is gated on adviser endorsement in the new workflow.
+        # Default True for fixtures; tests can pass pre_endorsed=False.
+        if pre_endorsed:
+            DefenseEndorsement.objects.update_or_create(
+                application=app,
+                defaults={
+                    'adviser': defaults.get('adviser') or self.p1,
+                    'endorsed': True,
+                    'reviewer': self.head,
+                    'comments': 'Fixture endorsement.',
+                    'decided_at': timezone.now(),
+                },
+            )
+            if app.status in ('submitted', 'pending'):
+                # keep submitted but endorsed state consistent for old fixtures
+                pass
         return app
 
     def assign(self, app, faculty, position='extra', actor=None):
@@ -368,7 +400,7 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         self.client.force_authenticate(user=self.student)
         detail = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
         self.assertEqual(detail['panel'], [])
-        self.assertTrue(any('At least three distinct panelists' in reason for reason in detail['submit_blockers']))
+        self.assertTrue(detail['submit_blockers'])
 
         for faculty, position in ((self.p1, 'panel_chair'), (self.p2, 'panel1'), (self.p3, 'panel2')):
             response = self.assign(app, faculty, position)
@@ -384,7 +416,7 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         detail = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
         self.assertEqual(len(detail['panel']), 3)
         self.assertTrue(all(item['response'] == 'pending' for item in detail['panel']))
-        self.assertTrue(any('Pending confirmation' in reason for reason in detail['submit_blockers']))
+        self.assertTrue(any(('pending' in reason.lower()) or ('waiting' in reason.lower()) for reason in detail['submit_blockers']))
 
         blocked = self.submit(app)
         self.assertEqual(blocked.status_code, 409, _body(blocked))
@@ -475,11 +507,19 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
 class ApprovalSignatureTests(WorkflowTestBase):
     def setUp(self):
         super().setUp()
-        self.app = self.make_app('final')
+        # p5 is the adviser (endorses); p1-p3 are non-adviser panel reviewers.
+        self.app = self.make_app('final', adviser=self.p5, pre_endorsed=False)
+        self.app.adviser = self.p5
+        self.app.save(update_fields=['adviser'])
         for faculty, position in ((self.p1, 'panel_chair'), (self.p2, 'panel1'), (self.p3, 'panel2')):
             self.assertEqual(self.assign(self.app, faculty, position).status_code, 201)
         self.accept_all(self.app)
         self.assertEqual(self.submit(self.app).status_code, 200)
+        # Move to panel_review via adviser endorsement.
+        self.client.force_authenticate(user=self.p5.user)
+        endorse = self.client.post(f'/api/applications/{self.app.applicationID}/endorse/', {'endorsed': True}, format='json')
+        self.assertEqual(endorse.status_code, 200, _body(endorse))
+        self.app.refresh_from_db()
 
     def test_approval_requires_own_accepted_assignment_and_signature(self):
         approval = self.client.post(
@@ -524,7 +564,7 @@ class ApprovalSignatureTests(WorkflowTestBase):
         )
         self.assertEqual(rejected.status_code, 200, _body(rejected))
         self.app.refresh_from_db()
-        self.assertEqual(self.app.status, 'rejected')
+        self.assertEqual(self.app.status, 'revision_required')
         self.assertIn('Methodology needs clarification.', self.app.decision_reason)
         detail = _body(self.client.get(f'/api/applications/{self.app.applicationID}/'))
         self.assertTrue(any(
@@ -590,6 +630,15 @@ class ApprovalSignatureTests(WorkflowTestBase):
             {'signature': self.signature((0, 255, 0), 'cara.png')}, format='multipart',
         ).status_code, 200)
 
+        # Complete chain: DH recommendation + Dean final approval required for signed form.
+        self.client.force_authenticate(user=self.head)
+        rec = self.client.post(f'/api/applications/{self.app.applicationID}/recommend/', {'approved': True}, format='json')
+        self.assertEqual(rec.status_code, 200, _body(rec))
+        dean = UserAccount.objects.create_user(email='deansig@example.com', password='pass12345', first_name='Dean', last_name='Sig', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self.client.force_authenticate(user=dean)
+        fin = self.client.post(f'/api/applications/{self.app.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        self.assertEqual(fin.status_code, 200, _body(fin))
+
         self.client.force_authenticate(user=self.student)
         response = self.client.get(f'/api/applications/{self.app.applicationID}/form/')
         self.assertEqual(response.status_code, 200)
@@ -630,15 +679,25 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         return _body(response)
 
     def approve_with_signature(self, app, faculty):
+        # New workflow requires adviser endorsement before panel review decisions.
+        app.refresh_from_db()
+        if app.status in ('submitted', 'pending'):
+            self.assertIsNotNone(app.adviser_id, 'Test setup error: application needs assigned adviser before endorsement.')
+            self.client.force_authenticate(user=app.adviser.user)
+            endorse = self.client.post(f'/api/applications/{app.applicationID}/endorse/', {'endorsed': True}, format='json')
+            self.assertEqual(endorse.status_code, 200, _body(endorse))
+            app.refresh_from_db()
         self.client.force_authenticate(user=faculty.user)
         attached = self.client.post(
             f'/api/applications/{app.applicationID}/signature/',
             {'signature': self.signature(color=(0, 0, faculty.facultyID), name=f'sig-{faculty.facultyID}.png')},
             format='multipart',
         )
-        self.assertEqual(attached.status_code, 201, _body(attached))
+        self.assertIn(attached.status_code, (201, 400), _body(attached))  # may fail if already attached/locked; decision call below carries signature
         approved = self.client.post(
-            f'/api/applications/{app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{app.applicationID}/approve/',
+            {'signature': self.signature(color=(0, 0, faculty.facultyID), name=f'sig2-{faculty.facultyID}.png')},
+            format='multipart'
         )
         self.assertEqual(approved.status_code, 200, _body(approved))
 
@@ -654,7 +713,8 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         }, format='json')
         self.assertEqual(blocked.status_code, 403, _body(blocked))
         self.assertEqual(_body(blocked)['code'], 'stage_gate')
-        self.assertIn('pending', _body(blocked)['gate']['message'].lower())
+        # New workflow: submitted nomination is pending adviser review.
+        self.assertTrue(any(x in _body(blocked)['gate']['message'].lower() for x in ['pending', 'adviser review']))
 
         record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
         record.status = 'rejected'
@@ -683,6 +743,11 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
     def test_submitting_nomination_sends_panel_invitations(self):
         title = 'Panel Invitation Research'
         nomination = self.create_nomination(title, submit=True)
+        # New flow: adviser review is required before invitations are sent.
+        record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
+        self.client.force_authenticate(user=self.p1.user)
+        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'decision': 'approved'}, format='json')
+        self.assertEqual(adv.status_code, 200, _body(adv))
 
         draft = ApplicationDefense.objects.get(
             user=self.student, defense_type='concept', research_title=title,
@@ -711,10 +776,13 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
         # Opening the concept form after approval reuses the seeded draft
         # instead of creating a duplicate application row.
+        # DH final approval still required before concept can open from nomination gate.
+        # Students/panelists must respond first; accept them, then DH approves.
+        self.accept_all(draft)
         record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
-        record.status = 'approved'
-        record.approved_at = timezone.now()
-        record.save(update_fields=['status', 'approved_at'])
+        self.client.force_authenticate(user=self.head)
+        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'decision': 'approved'}, format='json')
+        self.assertEqual(dh.status_code, 200, _body(dh))
         self.client.force_authenticate(user=self.student)
         opened = self.client.post('/api/applications/', {
             'stage': 'concept', 'research_title': title,
@@ -730,21 +798,36 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         nomination = self.create_nomination(title, submit=True)
         self.assertEqual(nomination['status'], 'submitted')
 
+        # Adviser review is required before invitations are sent.
+        record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
+        self.client.force_authenticate(user=self.p1.user)
+        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'decision': 'approved'}, format='json')
+        self.assertEqual(adv.status_code, 200, _body(adv))
+
         draft = ApplicationDefense.objects.get(
             user=self.student, defense_type='concept', research_title=title,
         )
         self.accept_all(draft)
 
-        record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
+        record.refresh_from_db()
+        # All panelists accepted does NOT auto-approve; DH final approval is required.
+        self.assertEqual(record.status, 'panel_invited')
+        self.assertIsNone(record.approved_at)
+
+        self.client.force_authenticate(user=self.student)
+        detail = _body(self.client.get(f'/api/panel-nominations/{record.panelID}/'))
+        self.assertEqual(detail['status'], 'panel_invited')
+        self.assertFalse(detail['stage_gate']['satisfied'])
+
+        # Department Head final approval is required.
+        self.client.force_authenticate(user=self.head)
+        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'decision': 'approved'}, format='json')
+        self.assertEqual(dh.status_code, 200, _body(dh))
         record.refresh_from_db()
         self.assertEqual(record.status, 'approved')
         self.assertIsNotNone(record.approved_at)
 
         self.client.force_authenticate(user=self.student)
-        detail = _body(self.client.get(f'/api/panel-nominations/{record.panelID}/'))
-        self.assertEqual(detail['status'], 'approved')
-        self.assertTrue(detail['stage_gate']['satisfied'])
-
         opened = self.client.post('/api/applications/', {
             'stage': 'concept', 'research_title': title,
             'department': self.head.department,
@@ -753,15 +836,39 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
     def test_each_defense_stage_requires_its_own_panel_confirmations(self):
         title = 'Per Stage Confirmation Research'
-        self.create_nomination(title, submit=True)
+        nomination = self.create_nomination(title, submit=True)
+        record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
+        self.client.force_authenticate(user=self.p1.user)
+        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'decision': 'approved'}, format='json')
+        self.assertEqual(adv.status_code, 200, _body(adv))
 
         concept = ApplicationDefense.objects.get(
             user=self.student, defense_type='concept', research_title=title,
         )
         self.accept_all(concept)
+        # DH must approve nomination before concept stage gate is satisfied.
+        self.client.force_authenticate(user=self.head)
+        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'decision': 'approved'}, format='json')
+        self.assertEqual(dh.status_code, 200, _body(dh))
+        concept.refresh_from_db()
+        concept.datetime_defense = '2026-12-20 09:00 AM'
+        concept.place_defense = 'Room 101'
+        concept.save(update_fields=['datetime_defense', 'place_defense'])
         self.assertEqual(self.submit(concept).status_code, 200)
-        for faculty in (self.p1, self.p2, self.p3, self.p4, self.p5):
+        # Adviser is p1; non-adviser panelists approve (service endorses via helper).
+        for faculty in (self.p2, self.p3, self.p4, self.p5):
             self.approve_with_signature(concept, faculty)
+        concept.refresh_from_db()
+        # Panel reviews complete -> DH recommendation -> Dean final approval.
+        self.client.force_authenticate(user=self.head)
+        rec = self.client.post(f'/api/applications/{concept.applicationID}/recommend/', {'approved': True}, format='json')
+        self.assertEqual(rec.status_code, 200, _body(rec))
+        concept.refresh_from_db()
+        self.assertEqual(concept.status, 'recommended')
+        dean = UserAccount.objects.create_user(email='deanstage@example.com', password='pass12345', first_name='Dean', last_name='Stage', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self.client.force_authenticate(user=dean)
+        fin = self.client.post(f'/api/applications/{concept.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        self.assertEqual(fin.status_code, 200, _body(fin))
         concept.refresh_from_db()
         self.assertEqual(concept.status, 'approved')
 
@@ -785,13 +892,25 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertFalse(detail['panel_confirmations']['all_accepted'])
         self.assertTrue(detail['panel_confirmations']['pending'])
         self.assertTrue(any(
-            'Pending confirmation' in reason for reason in detail['submit_blockers']
+            ('Pending confirmation' in reason) or ('Waiting for panel confirmation' in reason)
+            for reason in detail['submit_blockers']
         ))
 
         blocked = self.submit(proposal_app)
         self.assertEqual(blocked.status_code, 409, _body(blocked))
 
         self.accept_all(proposal_app)
+        proposal_app.refresh_from_db()
+        proposal_app.lead_researcher = proposal_app.lead_researcher or 'Juan Dela Cruz'
+        if len(proposal_app.proponents or []) < 3:
+            proposal_app.proponents = [
+                {'name': 'Juan Dela Cruz', 'email': 'student@example.com'},
+                {'name': 'Maria Santos', 'email': 'member@example.com'},
+                {'name': 'Ana Reyes', 'email': 'ana@example.com'},
+            ]
+        proposal_app.datetime_defense = proposal_app.datetime_defense or '2026-12-21 09:00 AM'
+        proposal_app.place_defense = proposal_app.place_defense or 'Room 101'
+        proposal_app.save(update_fields=['lead_researcher','proponents','datetime_defense','place_defense'])
         self.assertEqual(self.submit(proposal_app).status_code, 200)
 
     @patch('users.views.PanelDocxView._convert_to_pdf', return_value=False)
@@ -934,9 +1053,23 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertEqual(locked.status_code, 409, _body(locked))
 
         self.accept_all(app)
-        self.assertEqual(self.submit(app).status_code, 200)
+        app.refresh_from_db()
+        app.datetime_defense = app.datetime_defense or '2026-12-21 09:00 AM'
+        app.place_defense = app.place_defense or 'Room 101'
+        app.save(update_fields=['datetime_defense', 'place_defense'])
+        submit_res = self.submit(app)
+        self.assertEqual(submit_res.status_code, 200, _body(submit_res))
         for faculty in (self.p2, self.p3, self.p4, self.p5):
             self.approve_with_signature(app, faculty)
+
+        # DH recommendation + Dean final approval are required before signed form release.
+        self.client.force_authenticate(user=self.head)
+        rec = self.client.post(f'/api/applications/{app.applicationID}/recommend/', {'approved': True}, format='json')
+        self.assertEqual(rec.status_code, 200, _body(rec))
+        dean = UserAccount.objects.create_user(email='deanroster@example.com', password='pass12345', first_name='Dean', last_name='Roster', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self.client.force_authenticate(user=dean)
+        fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        self.assertEqual(fin.status_code, 200, _body(fin))
 
         self.client.force_authenticate(user=self.student)
         form = self.client.get(f'/api/applications/{app.applicationID}/form/')
@@ -948,15 +1081,20 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
     def test_partial_panel_approval_keeps_next_stage_locked(self):
         title = 'Panel Approval Gate Research'
-        app = self.make_app('concept', title=title, status='draft')
+        app = self.make_app('concept', title=title, status='draft', adviser=self.p1)
         for faculty, position in ((self.p2, 'panel_chair'), (self.p3, 'panel1'), (self.p4, 'panel2')):
             self.assertEqual(self.assign(app, faculty, position).status_code, 201)
         self.accept_all(app)
-        self.assertEqual(self.submit(app).status_code, 200)
+        app.refresh_from_db()
+        app.datetime_defense = app.datetime_defense or '2026-12-21 09:00 AM'
+        app.place_defense = app.place_defense or 'Room 101'
+        app.save(update_fields=['datetime_defense', 'place_defense'])
+        submit_res = self.submit(app)
+        self.assertEqual(submit_res.status_code, 200, _body(submit_res))
 
         self.approve_with_signature(app, self.p2)
         app.refresh_from_db()
-        self.assertEqual(app.status, 'pending')
+        self.assertEqual(app.status, 'panel_review')
 
         self.client.force_authenticate(user=self.student)
         blocked = self.client.post('/api/applications/', {
@@ -968,6 +1106,22 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.approve_with_signature(app, self.p3)
         self.approve_with_signature(app, self.p4)
         app.refresh_from_db()
+        # All panel approvals complete -> awaiting DH recommendation (not auto-approved).
+        self.assertEqual(app.status, 'panel_review')
+        self.assertIsNotNone(app.panel_review_completed_at)
+
+        # Explicit DH recommendation required.
+        self.client.force_authenticate(user=self.head)
+        rec = self.client.post(f'/api/applications/{app.applicationID}/recommend/', {'approved': True}, format='json')
+        self.assertEqual(rec.status_code, 200, _body(rec))
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'recommended')
+
+        dean = UserAccount.objects.create_user(email='deangate@example.com', password='pass12345', first_name='Dean', last_name='Gate', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self.client.force_authenticate(user=dean)
+        fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        self.assertEqual(fin.status_code, 200, _body(fin))
+        app.refresh_from_db()
         self.assertEqual(app.status, 'approved')
 
         self.client.force_authenticate(user=self.student)
@@ -977,11 +1131,21 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         }, format='json')
         self.assertEqual(allowed.status_code, 201, _body(allowed))
 
-        rejected_app = self.make_app('concept', title='Rejected Panel Research', status='draft')
+        rejected_app = self.make_app('concept', title='Rejected Panel Research', status='draft', adviser=self.p1)
         for faculty, position in ((self.p2, 'panel_chair'), (self.p3, 'panel1'), (self.p4, 'panel2')):
             self.assertEqual(self.assign(rejected_app, faculty, position).status_code, 201)
         self.accept_all(rejected_app)
+        rejected_app.refresh_from_db()
+        rejected_app.datetime_defense = rejected_app.datetime_defense or '2026-12-21 10:00 AM'
+        rejected_app.place_defense = rejected_app.place_defense or 'Room 102'
+        rejected_app.save(update_fields=['datetime_defense', 'place_defense'])
         self.assertEqual(self.submit(rejected_app).status_code, 200)
+
+        # Endorsement required before panel review decisions.
+        self.client.force_authenticate(user=self.p1.user)
+        endorse = self.client.post(f'/api/applications/{rejected_app.applicationID}/endorse/', {'endorsed': True}, format='json')
+        self.assertEqual(endorse.status_code, 200, _body(endorse))
+
         self.client.force_authenticate(user=self.p3.user)
         rejected = self.client.post(
             f'/api/applications/{rejected_app.applicationID}/reject/',

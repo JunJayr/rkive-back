@@ -68,6 +68,11 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
         related_name='reviewed_student_registrations',
     )
     registration_reason = models.TextField(blank=True, default='')
+    registration_adviser = models.ForeignKey(
+        'Faculty', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='registration_advisees',
+        help_text="Assigned adviser selected during student academic registration.",
+    )
 
     objects = UserAccountManager()
 

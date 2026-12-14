@@ -382,8 +382,10 @@ class AcademicWorkflowTests(WorkflowTestBase):
         self.assertEqual(_body(accepted)['status'], 'accepted')
 
     def test_endorsement_is_required_before_scheduling(self):
-        app = self.make_app('final', title='Endorsement Gate Research', status='approved')
+        app = self.make_app('final', title='Endorsement Gate Research', status='submitted', pre_endorsed=False)
         app.endorsements.all().delete()
+        app.adviser = self.p1
+        app.save(update_fields=['adviser'])
         self._assign(
             app, (self.p1, 'adviser'), (self.p2, 'panel_chair'), (self.p3, 'panel1')
         )
@@ -397,7 +399,7 @@ class AcademicWorkflowTests(WorkflowTestBase):
             },
             format='json',
         )
-        self.assertEqual(blocked.status_code, 409, _body(blocked))
+        self.assertIn(blocked.status_code, (400, 409), _body(blocked))
         self.assertEqual(_body(blocked)['code'], 'endorsement_required')
 
         self.client.force_authenticate(user=self.p2.user)

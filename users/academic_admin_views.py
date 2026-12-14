@@ -165,30 +165,27 @@ class DefenseEndorsementView(APIView):
         app = ApplicationDefense.objects.filter(applicationID=application_id).first()
         if not app:
             return _error('Application not found.', 404)
-        adviser = _assigned_adviser(request.user, app)
-        if not adviser and not is_superadmin(request.user):
-            return _error('Only the assigned adviser may endorse this defense.', 403)
-        endorsed = bool(request.data.get('endorsed', True))
-        endorsement, _ = DefenseEndorsement.objects.update_or_create(
-            application=app,
-            adviser=adviser or app.adviser,
-            defaults={
-                'endorsed': endorsed,
-                'comments': (request.data.get('comments') or '').strip(),
-                'reviewer': request.user,
-                'decided_at': timezone.now(),
-            },
-        )
-        log_audit(request.user, 'defense.endorsement', target=endorsement,
-                  summary=f'Adviser endorsement {"granted" if endorsed else "withheld"}.',
-                  metadata={'application_id': app.applicationID, 'endorsed': endorsed},
-                  request=request)
+        # Legacy-compatible endpoint, but MUST go through centralized workflow service.
+        from .workflow_services import adviser_endorse_application, WorkflowError, serialize_application
+        endorsed_raw = request.data.get('endorsed', True)
+        if isinstance(endorsed_raw, str):
+            endorsed = endorsed_raw.lower() not in ('false', '0', 'no')
+        else:
+            endorsed = bool(endorsed_raw)
+        comments = (request.data.get('comments') or request.data.get('reason') or '').strip()
+        try:
+            updated = adviser_endorse_application(app, request.user, endorsed=endorsed, comments=comments)
+        except WorkflowError as exc:
+            code = {'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404}.get(exc.code, 400)
+            return _error(exc.message, code, code=exc.code)
+        endorsement = updated.endorsements.select_related('adviser', 'reviewer').first()
         return Response({
-            'id': endorsement.endorsementID,
-            'endorsed': endorsement.endorsed,
-            'comments': endorsement.comments,
-            'adviser': endorsement.adviser.name if endorsement.adviser else None,
-            'decided_at': endorsement.decided_at.isoformat() if endorsement.decided_at else None,
+            'id': endorsement.endorsementID if endorsement else None,
+            'endorsed': bool(endorsement and endorsement.endorsed),
+            'comments': endorsement.comments if endorsement else comments,
+            'adviser': endorsement.adviser.name if endorsement and endorsement.adviser else None,
+            'decided_at': endorsement.decided_at.isoformat() if endorsement and endorsement.decided_at else None,
+            'application': serialize_application(updated, request.user),
         })
 
 
