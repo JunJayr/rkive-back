@@ -13,13 +13,13 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import (
-    ApplicationDefense, DefenseEndorsement, DefenseSchedule, Department, Faculty,
+    ApplicationDefense, DefenseApprovalRecord, DefenseEndorsement, DefenseSchedule, Department, Faculty,
     Notification, OfficialTemplate, PanelApplication, PanelApproval,
-    PanelAssignment, SystemSetting, UserAccount,
+    PanelAssignment, PanelRegistration, SystemSetting, UserAccount,
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
-    is_research_admin, is_superadmin, log_audit,
+    is_dean, is_research_admin, is_superadmin, log_audit,
 )
 from .workflow_services import (
     APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError,
@@ -145,7 +145,7 @@ class ApplicationListCreateView(APIView):
                 return _error('Department scope is restricted to Department Heads.', 403)
             qs = qs.filter(department__iexact=user_department(user))
         elif scope == 'all':
-            if not can_administer_academics(user) and not is_department_head(user):
+            if not can_administer_academics(user) and not is_department_head(user) and not is_dean(user):
                 return _error('Not authorized to list all applications.', 403)
             if is_department_head(user) and not is_superadmin(user):
                 qs = qs.filter(department__iexact=user_department(user))
@@ -412,6 +412,15 @@ class StudentRegistrationView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        if (request.GET.get('scope') or '').strip() == 'assigned':
+            # Adviser queue: registrations submitted to this adviser only.
+            faculty = get_faculty_profile(request.user)
+            if not faculty:
+                return Response([])
+            qs = UserAccount.objects.filter(
+                registration_status='submitted', registration_adviser=faculty,
+            ).order_by('-registration_submitted_at', '-userID')
+            return Response([serialize_student_registration(u) for u in qs[:200]])
         return Response(serialize_student_registration(request.user))
 
     def post(self, request):
@@ -441,6 +450,14 @@ class PanelRegistrationView(APIView):
     parser_classes = (MultiPartParser, FormParser)
 
     def get(self, request):
+        if (request.GET.get('scope') or '').strip() == 'department':
+            # Department Head queue, scoped to the head's department.
+            if not (is_department_head(request.user) or is_superadmin(request.user)):
+                return _error('Department scope is restricted to Department Heads.', 403)
+            qs = PanelRegistration.objects.select_related('user').order_by('-updated_at', '-registrationID')
+            if not is_superadmin(request.user):
+                qs = qs.filter(department__iexact=user_department(request.user))
+            return Response([serialize_panel_registration(r) for r in qs[:200]])
         reg = PanelRegistration.objects.filter(user=request.user).first()
         return Response(serialize_panel_registration(reg))
 
@@ -450,6 +467,27 @@ class PanelRegistrationView(APIView):
         except WorkflowError as exc:
             return _workflow_error_response(exc)
         return Response(serialize_panel_registration(reg), status=201)
+
+
+class PanelRegistrationSignatureView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, registration_id):
+        reg = get_object_or_404(PanelRegistration, registrationID=registration_id)
+        if not reg.signature:
+            raise Http404('No signature on file.')
+        if not (
+            reg.user_id == request.user.userID
+            or is_superadmin(request.user)
+            or can_manage_department(request.user, reg.department)
+        ):
+            return _error('You do not have access to this signature.', 403)
+        from django.http import FileResponse as _FileResponse
+        return _FileResponse(
+            reg.signature.open('rb'),
+            content_type='application/octet-stream',
+            filename=os.path.basename(reg.signature.name),
+        )
 
 
 class PanelRegistrationReviewView(APIView):
@@ -737,6 +775,50 @@ class ApplicationDecisionView(APIView):
             },
             'application': serialize_application(updated, request.user),
         })
+
+
+def _serve_signature_file(file_field):
+    return FileResponse(
+        file_field.open('rb'),
+        content_type='application/octet-stream',
+        filename=os.path.basename(file_field.name),
+    )
+
+
+class FinalApprovalSignatureView(APIView):
+    """Dean final-approval signature for an application.
+
+    Protected: only users who may view the application (research group,
+    assigned panel/adviser, Department Head of the department, Dean, or
+    academic administrators) can retrieve it. Never served as a public
+    media URL.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this signature.', 403)
+        if not app.final_approval_signature:
+            raise Http404('No final approval signature on file.')
+        return _serve_signature_file(app.final_approval_signature)
+
+
+class ApprovalRecordSignatureView(APIView):
+    """Signature attached to a DefenseApprovalRecord (adviser endorsement,
+    Department Head recommendation, or Dean final approval/return)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, application_id, record_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this signature.', 403)
+        record = get_object_or_404(
+            DefenseApprovalRecord, recordID=record_id, application=app,
+        )
+        if not record.signature:
+            raise Http404('No signature attached to this approval record.')
+        return _serve_signature_file(record.signature)
 
 
 class ApplicationFormView(APIView):

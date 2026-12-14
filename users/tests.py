@@ -18,7 +18,25 @@ def _make_pdf(name='test.pdf'):
     return SimpleUploadedFile(name, b'%PDF-1.4 test manuscript', content_type='application/pdf')
 
 
-class RepositoryTestsBase(APITestCase):
+class MediaIsolatedTestCase:
+    """Run file-saving tests against a temporary MEDIA_ROOT so uploads
+    never land in (or linger in) the real working-tree media/ directory."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._test_media_root = tempfile.mkdtemp(prefix='rkive-test-media-')
+        cls._media_override = override_settings(MEDIA_ROOT=cls._test_media_root)
+        cls._media_override.enable()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._media_override.disable()
+        shutil.rmtree(cls._test_media_root, ignore_errors=True)
+        super().tearDownClass()
+
+
+class RepositoryTestsBase(MediaIsolatedTestCase, APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.admin = UserAccount.objects.create_superuser(

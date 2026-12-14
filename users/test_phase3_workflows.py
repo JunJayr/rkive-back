@@ -1,4 +1,7 @@
-from django.test import TestCase
+import shutil
+import tempfile
+
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -25,7 +28,25 @@ def sig(name='sig.png'):
     return SimpleUploadedFile(name, PNG, content_type='image/png')
 
 
-class Phase3WorkflowServiceTests(TestCase):
+class MediaIsolatedTestCase:
+    """Run file-saving tests against a temporary MEDIA_ROOT so signature
+    uploads never land in (or linger in) the real working-tree media/."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._test_media_root = tempfile.mkdtemp(prefix='rkive-test-media-')
+        cls._media_override = override_settings(MEDIA_ROOT=cls._test_media_root)
+        cls._media_override.enable()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._media_override.disable()
+        shutil.rmtree(cls._test_media_root, ignore_errors=True)
+        super().tearDownClass()
+
+
+class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
     def setUp(self):
         self.dept = 'Information Technology'
         self.student = UserAccount.objects.create_user(email='s@example.com', password='pass12345', first_name='Stu', last_name='Dent', department=self.dept, is_active=True)

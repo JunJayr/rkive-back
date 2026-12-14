@@ -145,6 +145,10 @@ def can_view_application(user, app):
         return False
     if is_superadmin(user) or is_research_admin(user):
         return True
+    if is_dean(user):
+        # The Dean gives final approval and must be able to review the
+        # complete record (panel signatures, endorsements, recommendations).
+        return True
     if is_group_member(user, app):
         return True
     if can_manage_department(user, app.department):
@@ -543,6 +547,10 @@ def serialize_student_registration(user):
     } for p in StudentProponent.objects.filter(student=user)]
     adv = getattr(user, 'registration_adviser', None)
     return {
+        'user_id': user.userID,
+        'email': getattr(user, 'email', '') or '',
+        'first_name': getattr(user, 'first_name', '') or '',
+        'last_name': getattr(user, 'last_name', '') or '',
         'status': getattr(user, 'registration_status', 'draft') or 'draft',
         'department': getattr(user, 'registration_department', '') or getattr(user, 'department', '') or '',
         'submitted_at': user.registration_submitted_at.isoformat() if getattr(user, 'registration_submitted_at', None) else None,
@@ -673,7 +681,7 @@ def serialize_panel_registration(reg):
         'reviewed_at': reg.reviewed_at.isoformat() if reg.reviewed_at else None,
         'decision_reason': reg.decision_reason or '',
         'has_signature': bool(reg.signature),
-        'signature_url': f'/api/panel/registration/signature/{reg.registrationID}/' if reg.signature else None,
+        'signature_url': f'/api/registration/panel/{reg.registrationID}/signature/' if reg.signature else None,
     }
 
 
@@ -914,7 +922,9 @@ def serialize_nomination(nomination, user=None, include_history=True):
         'submitted_at': nomination.submitted_at.isoformat() if nomination.submitted_at else None,
         'approved_at': nomination.approved_at.isoformat() if nomination.approved_at else None,
         'adviser_approved_at': nomination.adviser_approved_at.isoformat() if getattr(nomination,'adviser_approved_at',None) else None,
+        'adviser_approved_by': getattr(nomination.adviser_approved_by, 'email', None) if getattr(nomination, 'adviser_approved_by_id', None) else None,
         'department_head_approved_at': nomination.department_head_approved_at.isoformat() if getattr(nomination,'department_head_approved_at',None) else None,
+        'department_head_approved_by': getattr(nomination.department_head_approved_by, 'email', None) if getattr(nomination, 'department_head_approved_by_id', None) else None,
         'attempt': nomination.current_attempt,
         'created_at': nomination.created_at.isoformat() if nomination.created_at else None,
         'docx_file': nomination.docx_file.name if nomination.docx_file else '',
@@ -2101,14 +2111,28 @@ def schedule_faculty_ids_for_application(app):
 
 
 def serialize_schedule(schedule, conflicts=None):
+    app = schedule.application
+    panelist_names = [
+        a.panelist.name for a in app.panel_assignments.filter(
+            attempt=schedule.attempt, is_active=True,
+        ).exclude(position='adviser').select_related('panelist') if a.panelist
+    ]
+    if not panelist_names:
+        for field in ('panel_chair', 'panel1', 'panel2', 'panel3'):
+            faculty = getattr(app, field, None)
+            if faculty:
+                panelist_names.append(faculty.name)
     return {
         'schedule_id': schedule.scheduleID,
         'application_id': schedule.application_id,
-        'stage': schedule.stage or stage_of(schedule.application),
-        'stage_label': STAGE_LABELS.get(schedule.stage or stage_of(schedule.application), schedule.stage),
-        'research_title': schedule.application.research_title or '',
-        'lead_researcher': schedule.application.lead_researcher or '',
-        'group': schedule.application.lead_researcher or schedule.application.research_title or f'Group {schedule.application_id}',
+        'stage': schedule.stage or stage_of(app),
+        'stage_label': STAGE_LABELS.get(schedule.stage or stage_of(app), schedule.stage),
+        'research_title': app.research_title or '',
+        'lead_researcher': app.lead_researcher or '',
+        'group': app.lead_researcher or app.research_title or f'Group {app.application_id}',
+        'department': app.department or '',
+        'panelists': panelist_names,
+        'adviser': app.adviser.name if app.adviser else '',
         'date': schedule.defense_date.isoformat(),
         'start_time': schedule.start_time.strftime('%H:%M'),
         'end_time': schedule.end_time.strftime('%H:%M'),
@@ -2799,6 +2823,17 @@ def serialize_application(app, user=None, include_history=True):
         'decision_reason': app.decision_reason or '',
         'submitted_at': app.submitted_at.isoformat() if app.submitted_at else None,
         'approved_at': app.approved_at.isoformat() if app.approved_at else None,
+        # Explicit approval chain (adviser endorsement -> panel review ->
+        # Department Head recommendation -> Dean final approval). All fields
+        # already exist on the model; this only exposes them to clients.
+        'adviser_endorsed_at': app.adviser_endorsed_at.isoformat() if app.adviser_endorsed_at else None,
+        'adviser_endorsed_by': getattr(app.adviser_endorsed_by, 'email', None) if app.adviser_endorsed_by_id else None,
+        'panel_review_completed_at': app.panel_review_completed_at.isoformat() if app.panel_review_completed_at else None,
+        'dh_recommended_at': app.dh_recommended_at.isoformat() if app.dh_recommended_at else None,
+        'dh_recommended_by': getattr(app.dh_recommended_by, 'email', None) if app.dh_recommended_by_id else None,
+        'dean_approved_at': app.dean_approved_at.isoformat() if app.dean_approved_at else None,
+        'dean_approved_by': getattr(app.dean_approved_by, 'email', None) if app.dean_approved_by_id else None,
+        'has_final_signature': bool(app.final_approval_signature),
         'attempt': app.current_attempt,
         'panel_locked': app.panel_locked,
         'created_at': app.created_at.isoformat() if app.created_at else None,
@@ -2843,6 +2878,20 @@ def serialize_application(app, user=None, include_history=True):
                 'reviewed_at': r.reviewed_at.isoformat() if r.reviewed_at else None,
             }
             for r in panel_reviews(app)
+        ]
+        data['approval_records'] = [
+            {
+                'record_id': rec.recordID,
+                'actor': getattr(rec.actor, 'email', None) if rec.actor_id else None,
+                'actor_name': full_name(rec.actor) if rec.actor_id else '',
+                'role': rec.role or '',
+                'action': rec.action,
+                'attempt': rec.attempt,
+                'comments': rec.comments or '',
+                'has_signature': bool(rec.signature),
+                'created_at': rec.created_at.isoformat() if rec.created_at else None,
+            }
+            for rec in app.approval_records.all()
         ]
     schedule = app.schedules.filter(is_active=True).order_by('-scheduleID').first()
     if schedule:

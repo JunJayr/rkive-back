@@ -1514,9 +1514,12 @@ class ListUsersView(APIView):
     """
     permission_classes = [IsAuthenticated]
 
-    VALID_TYPES = ('student', 'panel', 'department_head', 'admin', 'superadmin')
+    VALID_TYPES = ('student', 'panel', 'department_head', 'dean', 'admin', 'superadmin')
     DEPARTMENT_TYPES = ('student', 'panel')
-    PRIVILEGED_TYPES = ('superadmin', 'admin', 'department_head')
+    # Privileged roles can only be granted by a Superadmin. In particular,
+    # 'dean' (final defense approver) can never be self-assigned by a
+    # Department Head or an ordinary Admin through account management.
+    PRIVILEGED_TYPES = ('superadmin', 'admin', 'department_head', 'dean')
     ROLE_FIELDS = {
         'account_type', 'department', 'is_staff', 'is_superuser', 'is_dean',
         'is_headdept', 'is_department_head', 'is_faculty', 'is_student',
@@ -1558,7 +1561,8 @@ class ListUsersView(APIView):
         return bool(
             getattr(target, 'is_staff', False)
             or getattr(target, 'is_superuser', False)
-            or get_account_type(target) == 'department_head'
+            or getattr(target, 'is_dean', False)
+            or get_account_type(target) in ('department_head', 'dean')
         )
 
     def _serialize(self, user):
@@ -1594,7 +1598,10 @@ class ListUsersView(APIView):
         user.is_headdept = is_head
         user.is_faculty = account_type == 'panel'
         user.is_student = account_type == 'student'
-        user.is_dean = False
+        # Dean is a canonical final-approver role: keep the legacy flag in
+        # sync so both account_type='dean' and is_dean=True checks pass.
+        # (Callers must already have restricted this to Superadmins.)
+        user.is_dean = account_type == 'dean'
 
     def get(self, request, *args, **kwargs):
         actor = request.user
@@ -1656,8 +1663,10 @@ class ListUsersView(APIView):
             return JsonResponse({'error': 'Invalid account type.'}, status=400)
         if account_type == 'superadmin':
             return JsonResponse({'error': 'Superadmin accounts cannot be created here.'}, status=403)
+        if account_type == 'dean' and not root:
+            return JsonResponse({'error': 'Only a Superadmin may create Dean accounts.'}, status=403)
         if not root and account_type in self.PRIVILEGED_TYPES:
-            return JsonResponse({'error': 'Department Heads cannot create Admin, Superadmin or Department Head accounts.'}, status=403)
+            return JsonResponse({'error': 'Department Heads cannot create Admin, Superadmin, Department Head or Dean accounts.'}, status=403)
         if not root and account_type not in self.DEPARTMENT_TYPES:
             return JsonResponse({'error': 'Invalid department account type.'}, status=403)
 
@@ -1747,8 +1756,10 @@ class ListUsersView(APIView):
                 return JsonResponse({'error': 'Invalid account type.'}, status=400)
             if account_type == 'superadmin':
                 return JsonResponse({'error': 'Superadmin access cannot be granted from account management.'}, status=403)
+            if account_type == 'dean' and not root:
+                return JsonResponse({'error': 'Only a Superadmin may assign Dean access.'}, status=403)
             if not root and account_type in self.PRIVILEGED_TYPES:
-                return JsonResponse({'error': 'You cannot grant Admin, Superadmin or Department Head access.'}, status=403)
+                return JsonResponse({'error': 'You cannot grant Admin, Superadmin, Department Head or Dean access.'}, status=403)
             if head and account_type not in self.DEPARTMENT_TYPES:
                 return JsonResponse({'error': 'Department Heads may only manage student and faculty accounts.'}, status=403)
             self._apply_account_type(user, account_type)
@@ -1765,7 +1776,9 @@ class ListUsersView(APIView):
                 user.is_headdept = is_head
                 user.is_faculty = bool(data.get('is_faculty', user.is_faculty))
                 user.is_student = bool(data.get('is_student', user.is_student))
-                user.is_dean = False
+                # Superadmin-only legacy path: preserve/set the Dean flag
+                # explicitly instead of silently wiping an existing Dean.
+                user.is_dean = bool(data.get('is_dean', user.is_dean))
                 if user.is_superuser:
                     user.is_staff = True
 

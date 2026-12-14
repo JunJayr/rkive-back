@@ -46,7 +46,28 @@ def _docx_text(content):
     return '\n'.join(parts)
 
 
-class WorkflowTestBase(APITestCase):
+class MediaIsolatedTestCase:
+    """Run file-saving tests against a temporary MEDIA_ROOT.
+
+    Signature/manuscript uploads must never be written into the real
+    working-tree media/ directory (and are removed again afterwards).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._test_media_root = tempfile.mkdtemp(prefix='rkive-test-media-')
+        cls._media_override = override_settings(MEDIA_ROOT=cls._test_media_root)
+        cls._media_override.enable()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._media_override.disable()
+        shutil.rmtree(cls._test_media_root, ignore_errors=True)
+        super().tearDownClass()
+
+
+class WorkflowTestBase(MediaIsolatedTestCase, APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.root = UserAccount.objects.create_superuser(
