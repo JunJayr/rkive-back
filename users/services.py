@@ -8,13 +8,15 @@ from .models import ApplicationDefense, AuditLog, Faculty, Manuscript, PanelAppl
 
 REVIEW_DECISIONS = {'approved', 'rejected', 'revision_required'}
 PRIVILEGED_ROLES = ('is_staff', 'is_superuser')
-# The five supported account roles. "Faculty" is an academic descriptor and a
-# legacy alias, never a selectable account role.
-ACCOUNT_TYPES = ('student', 'panel', 'department_head', 'admin', 'superadmin')
+# Supported account roles. "Faculty" is an academic descriptor and a
+# legacy alias, never a selectable account role. "Dean" is a final approver
+# role (legacy is_dean flag remains supported for existing records).
+ACCOUNT_TYPES = ('student', 'panel', 'department_head', 'dean', 'admin', 'superadmin')
 ACCOUNT_TYPE_LABELS = {
     'student': 'Student',
     'panel': 'Panel / Adviser',
     'department_head': 'Department Head',
+    'dean': 'Dean',
     'admin': 'Admin',
     'superadmin': 'Superadmin',
 }
@@ -73,8 +75,18 @@ def normalize_account_type(value):
     return value if value in ACCOUNT_TYPES else ''
 
 
+def is_dean(user):
+    """Final academic approver for defense applications.
+
+    Supports canonical dean accounts and legacy is_dean-flagged accounts.
+    """
+    if not _is_active_user(user):
+        return False
+    return get_account_type(user) == 'dean' or bool(getattr(user, 'is_dean', False))
+
+
 def get_account_type(user):
-    """Canonical role with system > department > panel > student precedence.
+    """Canonical role with system > department > dean > panel > student precedence.
 
     A non-stored/default legacy account keeps working from its boolean flags.
     Explicit canonical values other than ``student`` always win so an audited
@@ -91,6 +103,8 @@ def get_account_type(user):
         return 'admin'
     if bool(getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False)):
         return 'department_head'
+    if bool(getattr(user, 'is_dean', False)):
+        return 'dean'
     if bool(getattr(user, 'is_faculty', False)):
         return 'panel'
     return 'student'

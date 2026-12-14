@@ -15,12 +15,12 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models import (
-    ApplicationDefense, DefenseSchedule, Department, Faculty, Notification,
-    OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment,
-    SubmissionReview, SystemSetting, UserAccount,
+    ApplicationDefense, DefenseApprovalRecord, DefenseEndorsement, DefenseSchedule, Department, Faculty, Notification,
+    OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment, PanelRegistration,
+    StudentProponent, SubmissionReview, SystemSetting, UserAccount,
 )
 from .services import (
-    get_account_type, get_faculty_profile, is_research_admin, is_superadmin,
+    get_account_type, get_faculty_profile, is_dean, is_research_admin, is_superadmin,
     log_audit, record_application_review,
 )
 from .workflow import DEFAULT_DEFENSE_STAGES
@@ -339,12 +339,41 @@ def apply_nomination_data(nomination, data, actor=None):
     return nomination
 
 
+def _nomination_adviser_user(nomination):
+    roster = nomination.faculty_roster or nomination_roster(nomination)
+    for entry in roster:
+        if entry.get('role') == 'adviser' and entry.get('faculty_id'):
+            faculty = Faculty.objects.filter(facultyID=entry['faculty_id']).select_related('user').first()
+            if faculty and faculty.user_id:
+                return faculty.user
+    if getattr(nomination, 'adviser_id', None) and getattr(nomination.adviser, 'user_id', None):
+        return nomination.adviser.user
+    return None
+
+
+def is_nomination_adviser(user, nomination):
+    adviser = _nomination_adviser_user(nomination)
+    if adviser and getattr(user, 'userID', None) == adviser.userID:
+        return True
+    faculty = get_faculty_profile(user)
+    roster = nomination.faculty_roster or nomination_roster(nomination)
+    return bool(faculty and any(e.get('role') == 'adviser' and e.get('faculty_id') == faculty.facultyID for e in roster))
+
+
+def can_review_nomination_as_adviser(user, nomination):
+    return is_nomination_adviser(user, nomination) and not is_research_admin(user)
+
+
 def nomination_blockers(nomination):
     """Reasons shown beside a disabled nomination Submit button."""
     reasons = []
     status = nomination.status
     if status in ('submitted', 'pending'):
-        reasons.append('This Panel Nomination has already been submitted and is under review.')
+        reasons.append('This Panel Nomination has been submitted and is awaiting Adviser review.')
+    elif status == 'adviser_approved':
+        reasons.append('This Panel Nomination was approved by the Adviser and is awaiting panel invitation responses / Department Head action.')
+    elif status == 'panel_invited':
+        reasons.append('Panel invitations have been sent. Department Head approval is still required.')
     elif status == 'approved':
         reasons.append('This Panel Nomination is already approved.')
     elif status in ('rejected', 'revision_required'):
@@ -381,12 +410,265 @@ def nomination_status_reason(nomination):
     if status in ('rejected', 'revision_required'):
         return 'Panel Nomination requires revision: ' + (nomination.decision_reason or 'See review comments.')
     if status in ('submitted', 'pending'):
-        return 'Panel Nomination is still pending approval.'
+        return 'Panel Nomination is awaiting Adviser review.'
+    if status == 'adviser_approved':
+        return 'Panel Nomination was approved by the Adviser. Panel invitations must be sent and completed before Department Head approval.'
+    if status == 'panel_invited':
+        return 'Panel invitations were sent. Waiting for panel responses and Department Head approval.'
     return 'Panel Nomination has not been approved yet.'
+
+
+def _student_registration_approved(user):
+    # Backward-compatible: existing students without an explicit submitted workflow
+    # are not blocked unless registration was explicitly rejected/returned.
+    status = (getattr(user, 'registration_status', '') or 'draft')
+    return status in ('approved', 'draft') and status != 'draft' or status == 'approved'
+
+
+def ensure_student_registration_approved(user):
+    status = (getattr(user, 'registration_status', '') or 'draft')
+    if status == 'approved':
+        return
+    # Legacy/seeded student accounts may have no registration workflow record.
+    # Do not block them unless they explicitly entered the registration workflow.
+    if status == 'draft' and not getattr(user, 'registration_submitted_at', None):
+        return
+    raise WorkflowError(
+        'Student academic registration must be approved by the Adviser before this action.',
+        'registration_required',
+    )
+
+
+@transaction.atomic
+def submit_student_registration(user, data):
+    if get_account_type(user) != 'student':
+        raise WorkflowError('Only student accounts can submit student registration.', 'forbidden')
+    dept = (data.get('department') or data.get('registration_department') or user.department or '').strip()
+    if not dept:
+        raise WorkflowError('Department is required for student registration.', 'invalid')
+    proponents = normalize_proponents(data.get('proponents') or [])
+    # ensure lead is present
+    lead_name = full_name(user)
+    if lead_name and not any(_normalize(p.get('name')) == _normalize(lead_name) for p in proponents):
+        proponents.insert(0, {'name': lead_name, 'email': getattr(user, 'email', '') or '', 'user': user.userID})
+    if len(proponents) < 1:
+        raise WorkflowError('At least one proponent is required.', 'invalid')
+    # adviser selection
+    adviser_id = data.get('adviser_id') or data.get('faculty_id')
+    adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first() if adviser_id else None
+    if not adviser or not adviser.user_id:
+        raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
+    # replace proponents
+    StudentProponent.objects.filter(student=user).delete()
+    for idx, p in enumerate(proponents):
+        StudentProponent.objects.create(
+            student=user,
+            name=p.get('name',''),
+            email=p.get('email','') or '',
+            student_number=(p.get('student_number') or '') if isinstance(p, dict) else '',
+            is_lead=(idx == 0),
+            order=idx,
+        )
+    user.registration_department = dept
+    user.department = user.department or dept
+    user.registration_status = 'submitted'
+    user.registration_submitted_at = timezone.now()
+    user.registration_reason = ''
+    user.registration_reviewed_by = None
+    user.registration_approved_at = None
+    user.save(update_fields=[
+        'registration_department', 'department', 'registration_status',
+        'registration_submitted_at', 'registration_reason', 'registration_reviewed_by', 'registration_approved_at',
+    ])
+    # store adviser as pending mentorship/request marker using notification metadata; avoid blocking existing mentorship flow
+    notify(adviser.user, 'Student registration submitted',
+           f'{full_name(user) or user.email} submitted academic registration and selected you as Adviser.',
+           'registration', '/panel', {'student_id': user.userID, 'department': dept})
+    log_audit(user, 'registration.submitted', target=user,
+              summary='Submitted student academic registration.',
+              metadata={'department': dept, 'adviser_id': adviser.facultyID, 'proponent_count': len(proponents)})
+    return user
+
+
+@transaction.atomic
+def review_student_registration(student_user, adviser_user, decision, reason=''):
+    if get_account_type(student_user) != 'student':
+        raise WorkflowError('Target account is not a student.', 'invalid')
+    if decision not in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('Invalid registration decision.', 'invalid')
+    if (student_user.registration_status or 'draft') != 'submitted':
+        raise WorkflowError('Student registration is not awaiting review.', 'invalid')
+    # adviser authorization: selected adviser must be the reviewer (from latest submission notification not stored; allow any panel/adviser in same dept who is adviser role?)
+    # secure default: only linked adviser/faculty account with same department can review when no explicit assignment exists.
+    if not get_faculty_profile(adviser_user):
+        raise WorkflowError('Only an Adviser/Panel account can review student registration.', 'forbidden')
+    adviser_dept = user_department(adviser_user)
+    student_dept = _normalize(student_user.registration_department or student_user.department)
+    if adviser_dept and student_dept and adviser_dept != student_dept and not can_manage_department(adviser_user, student_dept):
+        raise WorkflowError('You cannot review registrations outside your department scope.', 'forbidden')
+    if decision != 'approved' and not (reason or '').strip():
+        raise WorkflowError('A reason is required when returning a registration.', 'reason_required')
+    student_user.registration_status = decision
+    student_user.registration_reason = '' if decision == 'approved' else reason.strip()
+    student_user.registration_reviewed_by = adviser_user
+    student_user.registration_approved_at = timezone.now() if decision == 'approved' else None
+    if decision == 'approved' and not student_user.department:
+        student_user.department = student_user.registration_department
+    student_user.save(update_fields=['registration_status','registration_reason','registration_reviewed_by','registration_approved_at','department'])
+    notify(student_user, 'Academic registration decision',
+           f'Your academic registration was {decision.replace("_", " ")}.' + (f' Reason: {student_user.registration_reason}' if student_user.registration_reason else ''),
+           'registration', '/auth/register', {'status': decision})
+    log_audit(adviser_user, f'registration.{decision}', target=student_user,
+              summary=f'Student registration {decision}.',
+              metadata={'reason': student_user.registration_reason, 'department': student_user.registration_department})
+    return student_user
+
+
+def serialize_student_registration(user):
+    props = [{
+        'proponent_id': p.proponentID,
+        'name': p.name,
+        'email': p.email,
+        'student_number': p.student_number,
+        'is_lead': p.is_lead,
+        'order': p.order,
+    } for p in StudentProponent.objects.filter(student=user)]
+    return {
+        'status': getattr(user, 'registration_status', 'draft') or 'draft',
+        'department': getattr(user, 'registration_department', '') or getattr(user, 'department', '') or '',
+        'submitted_at': user.registration_submitted_at.isoformat() if getattr(user, 'registration_submitted_at', None) else None,
+        'approved_at': user.registration_approved_at.isoformat() if getattr(user, 'registration_approved_at', None) else None,
+        'reason': getattr(user, 'registration_reason', '') or '',
+        'proponents': props,
+    }
+
+
+@transaction.atomic
+def submit_panel_registration(user, data, signature_file=None):
+    if get_account_type(user) != 'panel':
+        raise WorkflowError('Only Panel / Adviser accounts can submit panel registration.', 'forbidden')
+    full_name_value = (data.get('full_name') or full_name(user) or '').strip()
+    email = (data.get('email') or getattr(user, 'email', '') or '').strip().lower()
+    department = (data.get('department') or getattr(user, 'department', '') or '').strip()
+    if not full_name_value:
+        raise WorkflowError('Full name is required.', 'invalid')
+    if not email or '@' not in email:
+        raise WorkflowError('A valid email is required.', 'invalid')
+    if not department:
+        raise WorkflowError('Department is required.', 'invalid')
+    reg, _ = PanelRegistration.objects.get_or_create(user=user, defaults={'full_name': full_name_value, 'email': email, 'department': department})
+    reg.full_name = full_name_value
+    reg.email = email
+    reg.department = department
+    if signature_file is not None:
+        if hasattr(signature_file, 'size') and signature_file.size and signature_file.size > 5 * 1024 * 1024:
+            raise WorkflowError('Signature image is too large (max 5 MB).', 'invalid')
+        reg.signature = signature_file
+    if not reg.signature:
+        raise WorkflowError('An e-signature image is required for panel registration.', 'signature_required')
+    reg.status = 'submitted'
+    reg.submitted_at = timezone.now()
+    reg.reviewed_at = None
+    reg.reviewed_by = None
+    reg.decision_reason = ''
+    # keep account department in sync for scoping; activation remains separate
+    user.department = user.department or department
+    reg.save()
+    user.save(update_fields=['department'])
+    notify_department_heads(department, 'Panel registration submitted',
+                            f'{reg.full_name} submitted panel registration for {department}.',
+                            '/department-head', {'panel_registration_id': reg.registrationID, 'user_id': user.userID})
+    log_audit(user, 'panel_registration.submitted', target=reg,
+              summary='Submitted panel registration.',
+              metadata={'department': department, 'has_signature': bool(reg.signature)})
+    return reg
+
+
+def is_panel_registration_approved(user):
+    if get_account_type(user) != 'panel':
+        return True
+    reg = PanelRegistration.objects.filter(user=user).first()
+    return bool(reg and reg.status == 'approved')
+
+
+def ensure_panel_registration_approved(user):
+    if not is_panel_registration_approved(user):
+        raise WorkflowError('Panel registration must be approved by the Department Head before participating in defenses.', 'panel_registration_required')
+
+
+@transaction.atomic
+def review_panel_registration(registration, actor, decision, reason=''):
+    if decision not in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('Invalid decision.', 'invalid')
+    if not can_manage_department(actor, registration.department):
+        raise WorkflowError('You cannot review panel registrations outside your department scope.', 'forbidden')
+    if registration.status not in ('submitted', 'pending', 'draft'):
+        # allow re-review of submitted records only
+        if registration.status not in ('submitted',):
+            raise WorkflowError('This panel registration is not awaiting review.', 'invalid')
+    if decision != 'approved' and not (reason or '').strip():
+        raise WorkflowError('A reason is required when returning a panel registration.', 'reason_required')
+    registration.status = decision
+    registration.decision_reason = '' if decision == 'approved' else reason.strip()
+    registration.reviewed_by = actor
+    registration.reviewed_at = timezone.now()
+    if decision == 'approved':
+        faculty = get_faculty_profile(registration.user) or ensure_faculty_profile_for_registration(registration)
+        if faculty:
+            registration.faculty = faculty
+    registration.save()
+    notify(registration.user, 'Panel registration decision',
+           f'Your panel registration was {decision.replace("_", " ")}.' + (f' Reason: {registration.decision_reason}' if registration.decision_reason else ''),
+           'panel_registration', '/panel', {'status': decision})
+    log_audit(actor, f'panel_registration.{decision}', target=registration,
+              summary=f'Panel registration {decision}.',
+              metadata={'user_id': registration.user_id, 'reason': registration.decision_reason})
+    return registration
+
+
+def ensure_faculty_profile_for_registration(registration):
+    # ensure Faculty exists and is linked for approved panel accounts
+    user = registration.user
+    if not user:
+        return None
+    from .services import ensure_faculty_profile
+    if get_account_type(user) != 'panel':
+        return None
+    # temporarily ensure department/name available
+    if registration.department and not user.department:
+        user.department = registration.department
+        user.save(update_fields=['department'])
+    faculty = ensure_faculty_profile(user)
+    if faculty and registration.full_name and (faculty.name or '').strip().casefold() != registration.full_name.strip().casefold():
+        conflict = Faculty.objects.filter(name__iexact=registration.full_name.strip()).exclude(facultyID=faculty.facultyID).exists()
+        if not conflict:
+            faculty.name = registration.full_name.strip()
+            faculty.department = registration.department or faculty.department
+            faculty.save(update_fields=['name', 'department'])
+    return faculty
+
+
+def serialize_panel_registration(reg):
+    if not reg:
+        return None
+    return {
+        'registration_id': reg.registrationID,
+        'user_id': reg.user_id,
+        'full_name': reg.full_name,
+        'email': reg.email,
+        'department': reg.department,
+        'status': reg.status,
+        'submitted_at': reg.submitted_at.isoformat() if reg.submitted_at else None,
+        'reviewed_at': reg.reviewed_at.isoformat() if reg.reviewed_at else None,
+        'decision_reason': reg.decision_reason or '',
+        'has_signature': bool(reg.signature),
+        'signature_url': f'/api/panel/registration/signature/{reg.registrationID}/' if reg.signature else None,
+    }
 
 
 @transaction.atomic
 def save_nomination(user, data, nomination=None, submit=False):
+    ensure_student_registration_approved(user)
     created = nomination is None
     nomination = nomination or PanelApplication(user=user, status='draft')
     apply_nomination_data(nomination, data, user)
@@ -397,6 +679,10 @@ def save_nomination(user, data, nomination=None, submit=False):
         nomination.status = 'submitted'
         nomination.submitted_at = timezone.now()
         nomination.decision_reason = ''
+        nomination.adviser_approved_at = None
+        nomination.adviser_approved_by = None
+        nomination.department_head_approved_at = None
+        nomination.department_head_approved_by = None
     nomination.save()
     nomination.group_members.add(user)
     if created:
@@ -405,14 +691,14 @@ def save_nomination(user, data, nomination=None, submit=False):
                   metadata={'nomination_id': nomination.panelID}, request=None)
     if submit:
         log_audit(user, 'nomination.submitted', target=nomination,
-                  summary='Submitted Panel Nomination.',
+                  summary='Submitted Panel Nomination for Adviser review.',
                   metadata={'nomination_id': nomination.panelID, 'attempt': nomination.current_attempt},
                   request=None)
-        # Panel invitations are stored as defense assignments, so seed the
-        # first defense draft now. Panelists can accept/decline immediately;
-        # the stage gate still prevents the student from submitting the
-        # defense until the nomination itself is approved.
-        seed_nomination_invitations(nomination, user)
+        adviser = _nomination_adviser_user(nomination)
+        if adviser:
+            notify(adviser, 'Panel nomination awaiting your review',
+                   f'{nomination.research_title or "A panel nomination"} was submitted and needs Adviser review.',
+                   'nomination', '/panel', {'nomination_id': nomination.panelID})
     return nomination, created
 
 
@@ -425,8 +711,13 @@ def revise_nomination(nomination, actor):
     nomination.submitted_at = None
     nomination.approved_at = None
     nomination.decision_reason = ''
+    nomination.adviser_approved_at = None
+    nomination.adviser_approved_by = None
+    nomination.department_head_approved_at = None
+    nomination.department_head_approved_by = None
     nomination.save(update_fields=[
         'status', 'current_attempt', 'submitted_at', 'approved_at', 'decision_reason',
+        'adviser_approved_at', 'adviser_approved_by', 'department_head_approved_at', 'department_head_approved_by',
     ])
     log_audit(actor, 'nomination.revised', target=nomination,
               summary=f'Started nomination revision {nomination.current_attempt}.',
@@ -435,39 +726,114 @@ def revise_nomination(nomination, actor):
 
 
 @transaction.atomic
-def set_nomination_decision(nomination, status, actor, comments='', formal=False):
-    """Mirror a committee review decision onto the nomination workflow."""
-    if status not in ('approved', 'rejected', 'revision_required'):
+def adviser_review_nomination(nomination, actor, decision, comments=''):
+    if not can_review_nomination_as_adviser(actor, nomination):
+        raise WorkflowError('Only the nominated Adviser can review this nomination.', 'forbidden')
+    if nomination.status not in ('submitted', 'pending'):
+        raise WorkflowError('This nomination is not awaiting Adviser review.', 'invalid')
+    if decision not in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('Invalid nomination decision.', 'invalid')
-    if not formal:
-        nomination.status = 'pending'
-        nomination.decision_reason = comments or ''
+    if decision != 'approved' and not (comments or '').strip():
+        raise WorkflowError('A reason is required when returning a nomination.', 'reason_required')
+    if decision == 'approved':
+        nomination.status = 'adviser_approved'
+        nomination.adviser_approved_at = timezone.now()
+        nomination.adviser_approved_by = actor
+        nomination.decision_reason = ''
+        nomination.save(update_fields=['status','adviser_approved_at','adviser_approved_by','decision_reason'])
+        # Invitations are sent only after Adviser approval.
+        seed_nomination_invitations(nomination, actor)
+        nomination.status = 'panel_invited'
+        nomination.save(update_fields=['status'])
+        notify_department_heads(nomination.department, 'Nomination ready for panel/department review',
+                                f'{nomination.research_title or "A panel nomination"} was approved by the Adviser and panel invitations were sent.',
+                                '/department-head', {'nomination_id': nomination.panelID})
     else:
-        nomination.status = status
-        nomination.decision_reason = '' if status == 'approved' else (comments or 'See review comments.')
-        if status == 'approved':
-            nomination.approved_at = timezone.now()
-    nomination.save(update_fields=['status', 'decision_reason', 'approved_at'])
-    if formal:
-        if status == 'approved':
-            # Nominations created before invitation seeding existed, or
-            # approved directly by a committee, still get their invitations.
-            seed_nomination_invitations(nomination, actor)
-        else:
-            for draft in ApplicationDefense.objects.filter(
-                nomination=nomination, status='draft',
-            ):
-                draft.panel_assignments.filter(
-                    attempt=draft.current_attempt, is_active=True,
-                ).update(is_active=False)
+        nomination.status = decision
+        nomination.decision_reason = (comments or '').strip()
+        nomination.adviser_approved_at = None
+        nomination.adviser_approved_by = None
+        nomination.save(update_fields=['status','decision_reason','adviser_approved_at','adviser_approved_by'])
     recipients = {nomination.user_id}
     recipients.update(nomination.group_members.values_list('userID', flat=True))
     for user in UserAccount.objects.filter(userID__in=recipients, is_active=True):
-        notify(user, 'Panel Nomination decision',
-               f'{nomination.research_title or "Your Panel Nomination"} was {status}.',
-               'application_decision', '/user/panel-nomination',
-               {'nomination_id': nomination.panelID})
+        notify(user, 'Panel Nomination Adviser decision',
+               f'{nomination.research_title or "Your Panel Nomination"} was {decision.replace("_"," ")} by the Adviser.' + (f' Reason: {nomination.decision_reason}' if nomination.decision_reason else ''),
+               'application_decision', '/user/panel-nomination', {'nomination_id': nomination.panelID})
+    log_audit(actor, f'nomination.adviser_{decision}', target=nomination,
+              summary=f'Adviser {decision} panel nomination.',
+              metadata={'nomination_id': nomination.panelID, 'reason': nomination.decision_reason})
     return nomination
+
+
+@transaction.atomic
+def department_head_review_nomination(nomination, actor, decision, comments=''):
+    if not can_manage_department(actor, nomination.department):
+        raise WorkflowError('You cannot review nominations outside your department scope.', 'forbidden')
+    if nomination.status not in ('adviser_approved', 'panel_invited'):
+        raise WorkflowError('Nomination must be Adviser-approved before Department Head decision.', 'invalid')
+    if decision not in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('Invalid nomination decision.', 'invalid')
+    if decision == 'approved':
+        app = seeded_nomination_application(nomination)
+        assignments = list(active_assignments(app)) if app else []
+        if not assignments:
+            raise WorkflowError('Panel invitations have not been sent yet.', 'invalid')
+        pending = [a for a in assignments if a.response == 'pending']
+        declined = [a for a in assignments if a.response == 'declined']
+        if pending or declined:
+            reasons = []
+            if pending:
+                reasons.append('Pending responses: ' + ', '.join((a.panelist.name if a.panelist else 'Unknown') for a in pending))
+            if declined:
+                reasons.append('Declined invitations must be replaced: ' + ', '.join((a.panelist.name if a.panelist else 'Unknown') for a in declined))
+            raise WorkflowError(' '.join(reasons), 'blocked')
+        nomination.status = 'approved'
+        nomination.approved_at = timezone.now()
+        nomination.department_head_approved_at = timezone.now()
+        nomination.department_head_approved_by = actor
+        nomination.decision_reason = ''
+    else:
+        if not (comments or '').strip():
+            raise WorkflowError('A reason is required when returning a nomination.', 'reason_required')
+        nomination.status = decision
+        nomination.decision_reason = (comments or '').strip()
+        nomination.department_head_approved_at = None
+        nomination.department_head_approved_by = None
+        nomination.approved_at = None
+        # lock invitations on return
+        app = seeded_nomination_application(nomination)
+        if app:
+            app.panel_assignments.filter(attempt=app.current_attempt, is_active=True).update(is_active=False)
+    nomination.save(update_fields=['status','approved_at','department_head_approved_at','department_head_approved_by','decision_reason'])
+    recipients = {nomination.user_id}
+    recipients.update(nomination.group_members.values_list('userID', flat=True))
+    for user in UserAccount.objects.filter(userID__in=recipients, is_active=True):
+        notify(user, 'Panel Nomination Department Head decision',
+               f'{nomination.research_title or "Your Panel Nomination"} was {decision.replace("_"," ")} by the Department Head.' + (f' Reason: {nomination.decision_reason}' if nomination.decision_reason else ''),
+               'application_decision', '/user/panel-nomination', {'nomination_id': nomination.panelID})
+    log_audit(actor, f'nomination.department_head_{decision}', target=nomination,
+              summary=f'Department Head {decision} panel nomination.',
+              metadata={'nomination_id': nomination.panelID, 'reason': nomination.decision_reason})
+    return nomination
+
+
+@transaction.atomic
+def set_nomination_decision(nomination, status, actor, comments='', formal=False):
+    """Legacy compatibility wrapper. Does NOT auto-approve final nomination on invitation acceptance."""
+    if status not in ('approved', 'rejected', 'revision_required'):
+        raise WorkflowError('Invalid nomination decision.', 'invalid')
+    if not formal:
+        # keep as pending review marker for legacy review endpoints
+        if nomination.status in ('draft',):
+            nomination.status = 'submitted'
+        nomination.decision_reason = comments or nomination.decision_reason or ''
+        nomination.save(update_fields=['status', 'decision_reason'])
+        return nomination
+    # Formal decisions must go through explicit role actions.
+    if status == 'approved':
+        raise WorkflowError('Final nomination approval requires Department Head action.', 'forbidden')
+    return department_head_review_nomination(nomination, actor, status, comments) if can_manage_department(actor, nomination.department) else adviser_review_nomination(nomination, actor, status, comments)
 
 
 def seeded_nomination_application(nomination):
@@ -485,34 +851,19 @@ def seeded_nomination_application(nomination):
     return seeded_app
 
 
-@transaction.atomic
 def sync_nomination_approval_from_invitations(nomination):
-    """Approve a submitted nomination once every invited member has accepted.
+    """Compatibility shim.
 
-    Panel invitations are sent as soon as the nomination is submitted. Once the
-    adviser and every nominated panel member accept, the nomination has the
-    panel's endorsement and must not stay stuck in ``submitted``; otherwise the
-    student can never open the next workflow stage.
+    IMPORTANT: nominations are NOT auto-approved when all panelists accept.
+    Acceptance only satisfies invitation readiness; Department Head must approve.
     """
-    if not nomination or nomination.status not in ('submitted', 'pending'):
+    if not nomination:
         return nomination
-    app = seeded_nomination_application(nomination)
-    if app is None:
-        return nomination
-    assignments = list(active_assignments(app))
-    if not assignments or any(a.response != 'accepted' for a in assignments):
-        return nomination
-    set_nomination_decision(nomination, 'approved', nomination.user, formal=True)
-    log_audit(
-        nomination.user, 'nomination.approved', target=nomination,
-        summary='Panel Nomination approved after every invited member accepted.',
-        metadata={
-            'nomination_id': nomination.panelID,
-            'attempt': nomination.current_attempt,
-            'assignments': [a.assignmentID for a in assignments],
-        },
-        request=None,
-    )
+    if nomination.status == 'adviser_approved':
+        app = seeded_nomination_application(nomination)
+        if app and active_assignments(app):
+            nomination.status = 'panel_invited'
+            nomination.save(update_fields=['status'])
     return nomination
 
 
@@ -551,6 +902,8 @@ def serialize_nomination(nomination, user=None, include_history=True):
         'decision_reason': nomination.decision_reason or '',
         'submitted_at': nomination.submitted_at.isoformat() if nomination.submitted_at else None,
         'approved_at': nomination.approved_at.isoformat() if nomination.approved_at else None,
+        'adviser_approved_at': nomination.adviser_approved_at.isoformat() if getattr(nomination,'adviser_approved_at',None) else None,
+        'department_head_approved_at': nomination.department_head_approved_at.isoformat() if getattr(nomination,'department_head_approved_at',None) else None,
         'attempt': nomination.current_attempt,
         'created_at': nomination.created_at.isoformat() if nomination.created_at else None,
         'docx_file': nomination.docx_file.name if nomination.docx_file else '',
@@ -868,39 +1221,84 @@ def panel_confirmations(app):
     }
 
 
-def submission_blockers(app):
-    """Specific reasons displayed beside a disabled Submit Application button."""
+def _panel_registration_ok_for_faculty(faculty):
+    if not faculty or not faculty.user_id:
+        # Legacy faculty records without linked accounts remain usable.
+        return True, ''
+    user = faculty.user
+    if get_account_type(user) != 'panel':
+        return True, ''
+    reg = PanelRegistration.objects.filter(user=user).first()
+    if reg and reg.status == 'approved':
+        return True, ''
+    if reg:
+        return False, f'Panel registration for {faculty.name} is {reg.status}; Department Head approval is required before participation.'
+    return False, f'Panel registration for {faculty.name} has not been approved by the Department Head.'
+
+
+def _ensure_panel_registration_for_assignments(assignments):
     reasons = []
-    if app.status in ('submitted', 'pending'):
-        reasons.append('This application has already been submitted and is under review.')
-    elif app.status == 'approved':
-        reasons.append('This application is already approved.')
-    elif app.status in ('rejected', 'revision_required'):
-        reasons.append((
-            'A revision attempt is required before resubmitting. '
-            + (app.decision_reason or '').strip()
-        ).strip())
-
-    gate = stage_gate(app)
-    if not gate['satisfied']:
-        if 'panel_nomination' in gate['missing']:
-            reasons.append(nomination_status_reason(nomination_for_application(app)))
-        else:
-            reasons.append(gate['message'])
-
-    readiness = panel_readiness(app)
-    if readiness['distinct_count'] < 3:
-        reasons.append(
-            f'At least three distinct panelists must be assigned and accept '
-            f'(currently {readiness["distinct_count"]}).'
-        )
-    confirmations = panel_confirmations(app)
-    if confirmations['pending']:
-        reasons.append('Pending confirmation: ' + ', '.join(confirmations['pending']) + '.')
-    if confirmations['declined']:
-        reasons.append('Declined: ' + ', '.join(confirmations['declined']) + '. The Department Head must replace them.')
+    for a in assignments:
+        ok, msg = _panel_registration_ok_for_faculty(a.panelist)
+        if not ok:
+            reasons.append(msg)
     return reasons
 
+
+def endorsement_for_attempt(app, attempt=None):
+    attempt = app.current_attempt if attempt is None else attempt
+    return DefenseEndorsement.objects.filter(application=app).order_by('-created_at', '-endorsementID').first()
+
+
+def is_endorsed_for_attempt(app, attempt=None):
+    attempt = app.current_attempt if attempt is None else attempt
+    rec = DefenseApprovalRecord.objects.filter(application=app, attempt=attempt, action='adviser_endorsed').order_by('-created_at').first()
+    if rec:
+        returned = DefenseApprovalRecord.objects.filter(application=app, attempt=attempt, action__in=['adviser_returned','dh_returned','dean_returned']).order_by('-created_at').first()
+        return not (returned and returned.created_at > rec.created_at)
+    end = endorsement_for_attempt(app)
+    return bool(end and end.endorsed and (end.decided_at or end.created_at) and (not app.submitted_at or end.decided_at >= app.submitted_at or end.created_at >= (app.submitted_at or end.created_at)))
+
+
+def submission_blockers(app):
+    """Submission blockers for Concept/Proposal/Final defense applications."""
+    reasons = []
+    status = app.status
+    if status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended'):
+        reasons.append('This application has already been submitted and is in the approval workflow.')
+    elif status == 'approved':
+        reasons.append('This application is already approved.')
+    elif status in ('rejected', 'revision_required'):
+        reasons.append(
+            'A revision attempt is required before resubmitting. '
+            + (app.decision_reason or '').strip()
+        )
+    gate = stage_gate(app)
+    if not gate['satisfied']:
+        reasons.append(gate['message'])
+    if not (app.research_title or '').strip():
+        reasons.append('Research title is required.')
+    if not (app.lead_researcher or '').strip():
+        reasons.append('Lead researcher is required.')
+    if len(app.proponents or []) < 3:
+        reasons.append('At least three research proponents are required.')
+    if not (app.department or '').strip():
+        reasons.append('Department is required.')
+    if not (app.datetime_defense or '').strip():
+        reasons.append('Proposed defense schedule is required.')
+    if not (app.place_defense or '').strip():
+        reasons.append('Venue or meeting link is required.')
+
+    confirmations = panel_confirmations(app)
+    if confirmations['count'] == 0:
+        reasons.append('A panel has not been assigned for this application yet.')
+    elif not confirmations['all_accepted']:
+        if confirmations['pending']:
+            reasons.append('Waiting for panel confirmation: ' + ', '.join(confirmations['pending']) + '.')
+        if confirmations['declined']:
+            reasons.append('Declined: ' + ', '.join(confirmations['declined']) + '. The Department Head must replace them.')
+    reasons.extend(_ensure_panel_registration_for_assignments(list(active_assignments(app))))
+    return reasons
 
 def refresh_panel_lock(app):
     readiness = panel_readiness(app)
@@ -936,10 +1334,13 @@ def notify_department_heads(department, title, message, link='', metadata=None):
 @transaction.atomic
 def assign_panelist(app, faculty, position, actor, replace_assignment=None, correction=False):
     """Assign/replace a panelist. Caller must already have checked authorization."""
-    if app.status in ('submitted', 'pending', 'approved'):
-        raise WorkflowError('Panel assignments are fixed after submission for this review attempt.', 'locked')
+    if app.status == 'approved':
+        raise WorkflowError('Panel assignments are fixed after final approval.', 'locked')
     if not faculty:
         raise WorkflowError('A valid faculty member is required.', 'invalid')
+    ok, msg = _panel_registration_ok_for_faculty(faculty)
+    if not ok:
+        raise WorkflowError(msg, 'panel_registration_required')
     if position not in {choice for choice, _ in PanelAssignment.POSITION_CHOICES}:
         raise WorkflowError('Invalid panel position.', 'invalid')
     if app.panel_locked and not correction:
@@ -974,6 +1375,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     if faculty.facultyID in {a.panelist_id for a in considered}:
         raise WorkflowError('Panelists must be distinct.', 'duplicate')
 
+    changed_after_endorsement = bool(app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended'))
     assignment = PanelAssignment.objects.create(
         application=app, panelist=faculty, position=position, slot=slot,
         attempt=app.current_attempt, assigned_by=actor,
@@ -986,6 +1388,9 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
 
     app.panel_locked = False
     app.save(update_fields=['panel_locked'])
+    if changed_after_endorsement and not correction:
+        # Panel changed after endorsement: invalidate endorsement and require renewed endorsement + panel review.
+        _invalidate_endorsement_for_reselection(app, actor=actor, reason='Panel composition changed after endorsement; renewed Adviser endorsement and panel review are required.')
     log_audit(
         actor,
         'application.panel_correction' if correction else 'application.panel_assignment',
@@ -995,6 +1400,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             'assignment_id': assignment.assignmentID,
             'replaced_assignment_id': getattr(old, 'assignmentID', None),
             'correction': bool(correction), 'attempt': app.current_attempt,
+            'endorsement_invalidated': bool(changed_after_endorsement and not correction),
         },
     )
     link_user = faculty.user
@@ -1006,6 +1412,10 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             'panel_assignment', '/panel',
             {'assignment_id': assignment.assignmentID, 'application_id': app.applicationID},
         )
+    if changed_after_endorsement and not correction and app.adviser and getattr(app.adviser, 'user', None):
+        notify(app.adviser.user, 'Panel changed - endorsement required again',
+               f'Panel composition changed for {app.research_title or "a defense application"}. Renew Adviser endorsement before panel review continues.',
+               'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
     return assignment
 
 
@@ -1050,6 +1460,46 @@ def unlock_panel_for_correction(app, actor):
     return app
 
 
+def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
+    """Invalidate prior endorsement/reviews for current attempt when panel changes."""
+    latest = DefenseEndorsement.objects.filter(application=app).order_by('-created_at', '-endorsementID').first()
+    if latest and latest.endorsed:
+        latest.endorsed = False
+        latest.comments = ((latest.comments or '') + f"\n[Invalidated] {reason}").strip()
+        latest.decided_at = timezone.now()
+        latest.save(update_fields=['endorsed', 'comments', 'decided_at'])
+    DefenseApprovalRecord.objects.create(
+        application=app,
+        actor=actor if getattr(actor, 'is_authenticated', False) else None,
+        role=get_account_type(actor) or '',
+        action='adviser_returned',
+        attempt=app.current_attempt,
+        comments=reason or 'Panel changed; renewed adviser endorsement required.',
+    )
+    # Preserve historical PanelApproval/assignment records. Reset workflow state so
+    # adviser must re-endorse and panel must review again for this attempt.
+    app.adviser_endorsed_at = None
+    app.adviser_endorsed_by = None
+    app.panel_review_completed_at = None
+    app.dh_recommended_at = None
+    app.dh_recommended_by = None
+    app.dean_approved_at = None
+    app.dean_approved_by = None
+    app.status = 'draft'
+    app.panel_locked = False
+    app.submitted_at = None
+    app.approved_at = None
+    app.decision_reason = reason or 'Panel changed. Renewed Adviser endorsement and panel review are required.'
+    app.save(update_fields=[
+        'adviser_endorsed_at', 'adviser_endorsed_by', 'panel_review_completed_at',
+        'dh_recommended_at', 'dh_recommended_by', 'dean_approved_at', 'dean_approved_by',
+        'status', 'panel_locked', 'submitted_at', 'approved_at', 'decision_reason',
+    ])
+    log_audit(actor, 'application.endorsement_invalidated', target=app,
+              summary='Endorsement invalidated due to panel change/decline.',
+              metadata={'attempt': app.current_attempt, 'reason': reason})
+
+
 @transaction.atomic
 def respond_to_assignment(assignment, user, accept, reason=''):
     """A panelist accepts or declines their own assignment."""
@@ -1073,21 +1523,35 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     if not faculty and panelist:
         faculty = panelist
     app = assignment.application
-    if app.status in ('submitted', 'pending', 'approved'):
+    if app.status == 'approved':
         raise WorkflowError('The assignment is closed for this review attempt.', 'locked')
     if not accept and not (reason or '').strip():
         raise WorkflowError('A reason is required when declining an assignment.', 'reason_required')
+    # Panel must be registered/approved before participating.
+    if faculty and faculty.user_id:
+        ensure_panel_registration_approved(faculty.user)
 
     assignment.response = 'accepted' if accept else 'declined'
     assignment.response_reason = '' if accept else reason.strip()
     assignment.responded_at = timezone.now()
     assignment.save(update_fields=['response', 'response_reason', 'responded_at', 'updated_at'])
+
+    if not accept:
+        # Decline requires reselection; preserve history and invalidate prior endorsement/approvals flow.
+        if app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended', 'revision_required', 'rejected'):
+            _invalidate_endorsement_for_reselection(app, actor=user, reason=f'Panelist declined: {assignment.response_reason}')
+        else:
+            app.panel_locked = False
+            app.status = 'draft'
+            app.decision_reason = f'Panelist declined: {faculty.name}. Replacement is required.'
+            app.save(update_fields=['panel_locked', 'status', 'decision_reason'])
+
     refresh_panel_lock(app)
     sync_nomination_approval_from_invitations(getattr(app, 'nomination', None))
     log_audit(
         user, 'application.panel_response', target=app,
         summary=f'{faculty.name} {assignment.response} the panel assignment.',
-        metadata={'assignment_id': assignment.assignmentID, 'response': assignment.response},
+        metadata={'assignment_id': assignment.assignmentID, 'response': assignment.response, 'reason': assignment.response_reason},
     )
     notify_department_heads(
         app.department, 'Panel invitation response',
@@ -1098,9 +1562,14 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     )
     if is_group_member(app.user, app):
         notify(app.user, 'Panel invitation response',
-               f'{faculty.name} {assignment.response} an invitation for {app.research_title or "your defense"}.',
-               'panel_assignment', f'/user/defense-application/{stage_of(app)}',
+               f'{faculty.name} {assignment.response} an invitation for {app.research_title or "a defense"}.'
+               + (f' Reason: {assignment.response_reason}' if assignment.response_reason else ''),
+               'panel_response', f'/user/defense-application/{stage_of(app)}',
                {'application_id': app.applicationID})
+    if not accept and app.adviser and getattr(app.adviser, 'user', None):
+        notify(app.adviser.user, 'Panel changed - endorsement required again',
+               f'A panel member declined for {app.research_title or "a defense"}. Replace the panelist and renew Adviser endorsement before panel review continues.',
+               'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
     return assignment
 
 
@@ -1178,13 +1647,73 @@ def other_reviewers_complete(app):
     return True, ''
 
 
+def _can_act_as_adviser_for_app(user, app):
+    faculty = get_faculty_profile(user)
+    if faculty and app.adviser_id == faculty.facultyID:
+        return True
+    nom = getattr(app, 'nomination', None)
+    return bool(nom and is_nomination_adviser(user, nom))
+
+
+@transaction.atomic
+def adviser_endorse_application(app, actor, endorsed=True, comments=''):
+    if not _can_act_as_adviser_for_app(actor, app):
+        raise WorkflowError('Only the assigned Adviser can endorse this application.', 'forbidden')
+    if app.status not in ('submitted', 'pending'):
+        raise WorkflowError('Application must be submitted before Adviser endorsement.', 'invalid')
+    if not endorsed and not (comments or '').strip():
+        raise WorkflowError('A reason is required when returning an application.', 'reason_required')
+    confirmations = panel_confirmations(app)
+    reg_reasons = _ensure_panel_registration_for_assignments(list(active_assignments(app)))
+    if not confirmations['all_accepted']:
+        raise WorkflowError('All assigned panelists (including adviser) must accept before endorsement.', 'blocked')
+    if reg_reasons:
+        raise WorkflowError(' '.join(reg_reasons), 'panel_registration_required')
+    endorsement, _ = DefenseEndorsement.objects.get_or_create(application=app, defaults={'adviser': app.adviser})
+    endorsement.adviser = app.adviser
+    endorsement.reviewer = actor
+    endorsement.endorsed = bool(endorsed)
+    endorsement.comments = comments or ''
+    endorsement.decided_at = timezone.now()
+    endorsement.save()
+    DefenseApprovalRecord.objects.create(
+        application=app, actor=actor, role=get_account_type(actor) or 'panel', attempt=app.current_attempt,
+        action='adviser_endorsed' if endorsed else 'adviser_returned',
+        comments=comments or '',
+    )
+    if endorsed:
+        app.status = 'panel_review'
+        app.adviser_endorsed_at = timezone.now()
+        app.adviser_endorsed_by = actor
+        app.decision_reason = ''
+    else:
+        app.status = 'revision_required'
+        app.decision_reason = comments or 'Returned by Adviser.'
+        app.adviser_endorsed_at = None
+        app.adviser_endorsed_by = None
+    app.save(update_fields=['status','adviser_endorsed_at','adviser_endorsed_by','decision_reason'])
+    log_audit(actor, 'application.adviser_endorsed' if endorsed else 'application.adviser_returned', target=app,
+              summary=f'Adviser {"endorsed" if endorsed else "returned"} application.', metadata={'attempt': app.current_attempt})
+    notify(app.user, 'Adviser endorsement decision',
+           f'Your {stage_of(app)} defense application was {"endorsed by the Adviser" if endorsed else "returned by the Adviser"}.' + (f' Reason: {comments}' if comments else ''),
+           'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
+    for a in active_assignments(app, include_adviser=False):
+        if a.panelist and a.panelist.user_id:
+            notify(a.panelist.user, 'Application ready for panel review' if endorsed else 'Application returned by Adviser',
+                   f'{app.research_title or "A defense application"} {"is ready for your review/signature." if endorsed else "was returned by the Adviser."}',
+                   'workflow', '/panel', {'application_id': app.applicationID})
+    return app
+
+
 @transaction.atomic
 def record_panel_decision(app, user, decision, comments='', reason='', file_obj=None):
-    """Approve (with signature) or reject/revise a submitted application."""
+    """Panel member review/approval with required signature for approval."""
     if decision not in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('Invalid decision.', 'invalid')
-    if app.status not in ('submitted', 'pending'):
-        raise WorkflowError('This application is not awaiting panel decisions.', 'locked')
+    if app.status != 'panel_review':
+        raise WorkflowError('This application is not awaiting panel review. Adviser endorsement and workflow order are required.', 'locked')
+    if not is_endorsed_for_attempt(app):
+        raise WorkflowError('Adviser endorsement is required before panel review.', 'blocked')
     faculty = get_faculty_profile(user)
     assignment = active_assignment_for_panelist(app, faculty)
     if not assignment:
@@ -1198,8 +1727,10 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
                 break
     if not faculty and assignment and assignment.panelist:
         faculty = assignment.panelist
-    if not assignment or assignment.response != 'accepted':
-        raise WorkflowError('Only an assigned panelist who accepted may decide on this application.', 'forbidden')
+    if not assignment or assignment.response != 'accepted' or assignment.position == 'adviser':
+        raise WorkflowError('Only an assigned non-adviser panelist who accepted may record this review.', 'forbidden')
+    if faculty and faculty.user_id:
+        ensure_panel_registration_approved(faculty.user)
 
     approval, _ = PanelApproval.objects.get_or_create(
         application=app, panelist=faculty, attempt=app.current_attempt,
@@ -1212,9 +1743,13 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
         if file_obj is not None:
             content = save_signature(file_obj, faculty, app)
             approval.signature.save(content.name, content, save=False)
+        elif faculty and faculty.user_id:
+            reg = PanelRegistration.objects.filter(user=faculty.user, status='approved').exclude(signature='').first()
+            if reg and reg.signature:
+                approval.signature.name = reg.signature.name
         if not approval.signature:
             raise WorkflowError('A signature is required before you can approve.', 'signature_required')
-    elif not (reason or '').strip():
+    elif not (reason or comments or '').strip():
         raise WorkflowError('A reason is required for rejection or revision.', 'reason_required')
 
     approval.status = decision
@@ -1224,8 +1759,6 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
     approval.assignment = assignment
     approval.decided_at = timezone.now()
     approval.save()
-
-    # Preserve the legacy generic review trail used by existing screens.
     record_application_review(app, decision, user, comments or reason or '')
 
     panel = list(active_assignments(app, include_adviser=False))
@@ -1237,48 +1770,105 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
             panelist_id__in=panel_ids,
         )
     }
-    rejected = any(
-        status in ('rejected', 'revision_required')
-        for status in decisions.values()
-    ) or any(
-        r.status in ('rejected', 'revision_required')
-        for r in panel_reviews(app)
-    )
+    rejected = any(status in ('rejected', 'revision_required') for status in decisions.values())
     if rejected:
-        app.status = 'rejected'
-        app.decision_reason = (reason or comments or 'A panel member rejected the application.').strip()
+        app.status = 'revision_required'
+        app.decision_reason = (reason or comments or 'A panel member requested revision/rejected.').strip()
+        app.panel_review_completed_at = None
     elif panel_ids and all(decisions.get(pid) == 'approved' for pid in panel_ids):
-        complete, why = other_reviewers_complete(app)
-        if complete:
-            app.status = 'approved'
-            app.approved_at = timezone.now()
-            app.decision_reason = ''
-        else:
-            app.status = 'pending'
-            app.decision_reason = why
+        app.status = 'panel_review'
+        app.panel_review_completed_at = timezone.now()
+        app.decision_reason = 'All panel members approved. Awaiting Department Head recommendation.'
+        notify_department_heads(app.department, 'Application ready for DH recommendation',
+                                f'{app.research_title or "A defense application"} has all panel approvals and awaits Department Head recommendation.',
+                                f'/department-head/applications/{app.applicationID}', {'application_id': app.applicationID})
     else:
-        app.status = 'pending'
+        app.status = 'panel_review'
         app.decision_reason = ''
-    app.save(update_fields=['status', 'approved_at', 'decision_reason'])
-    log_audit(
-        user, 'application.panel_decision', target=app,
-        summary=f'{faculty.name} {decision} the submitted application.',
-        metadata={
-            'approval_id': approval.approvalID, 'decision': decision,
-            'signature_attached': bool(approval.signature), 'attempt': app.current_attempt,
-            'application_status': app.status,
-        },
-    )
-    message = (
-        f'{faculty.name} {decision} {app.research_title or "your defense application"}.'
-        + (f' Reason: {reason}' if reason else '')
-    )
-    notify(app.user, 'Defense application decision', message, 'application_decision',
-           f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
-    notify_department_heads(app.department, 'Defense application decision', message,
-                            f'/department-head/applications/{app.applicationID}',
-                            {'application_id': app.applicationID})
+    app.save(update_fields=['status','decision_reason','panel_review_completed_at'])
+    log_audit(user, 'application.panel_decision', target=app,
+              summary=f'{faculty.name} {decision} the submitted application.',
+              metadata={'approval_id': approval.approvalID, 'decision': decision, 'signature_attached': bool(approval.signature), 'attempt': app.current_attempt, 'application_status': app.status})
+    notify(app.user, 'Defense panel review update',
+           f'{faculty.name} {decision} {app.research_title or "your defense application"}.' + (f' Reason: {reason or comments}' if (reason or comments) else ''),
+           'application_decision', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
     return approval, app
+
+
+@transaction.atomic
+def department_head_recommend_application(app, actor, approved=True, comments=''):
+    if not can_manage_department(actor, app.department):
+        raise WorkflowError('You cannot recommend applications outside your department scope.', 'forbidden')
+    if app.status != 'panel_review' or not app.panel_review_completed_at:
+        raise WorkflowError('Department Head recommendation requires completed panel approvals.', 'invalid')
+    if not approved and not (comments or '').strip():
+        raise WorkflowError('A reason is required when returning an application.', 'reason_required')
+    DefenseApprovalRecord.objects.create(
+        application=app, actor=actor, role='department_head', attempt=app.current_attempt,
+        action='dh_recommended' if approved else 'dh_returned', comments=comments or '',
+    )
+    if approved:
+        app.status = 'recommended'
+        app.dh_recommended_at = timezone.now()
+        app.dh_recommended_by = actor
+        app.decision_reason = ''
+    else:
+        app.status = 'revision_required'
+        app.decision_reason = comments or 'Returned by Department Head.'
+        app.dh_recommended_at = None
+        app.dh_recommended_by = None
+    app.save(update_fields=['status','dh_recommended_at','dh_recommended_by','decision_reason'])
+    log_audit(actor, 'application.dh_recommended' if approved else 'application.dh_returned', target=app,
+              summary=f'Department Head {"recommended" if approved else "returned"} application.', metadata={'attempt': app.current_attempt})
+    notify(app.user, 'Department Head recommendation',
+           f'Your {stage_of(app)} defense application was {"recommended by the Department Head" if approved else "returned by the Department Head"}.' + (f' Reason: {comments}' if comments else ''),
+           'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
+    for dean in UserAccount.objects.filter(is_active=True):
+        if is_dean(dean):
+            notify(dean, 'Application awaiting final approval',
+                   f'{app.research_title or "A defense application"} is awaiting Dean final approval.',
+                   'workflow', '/admin', {'application_id': app.applicationID})
+    return app
+
+
+@transaction.atomic
+def dean_final_approve_application(app, actor, approved=True, comments='', signature_file=None):
+    if not is_dean(actor) and not is_superadmin(actor):
+        raise WorkflowError('Only the Dean can record final approval.', 'forbidden')
+    if app.status != 'recommended' or not app.dh_recommended_at:
+        raise WorkflowError('Dean final approval requires Department Head recommendation.', 'invalid')
+    if not approved and not (comments or '').strip():
+        raise WorkflowError('A reason is required when returning an application.', 'reason_required')
+    rec = DefenseApprovalRecord.objects.create(
+        application=app, actor=actor, role='dean' if is_dean(actor) else 'superadmin', attempt=app.current_attempt,
+        action='dean_approved' if approved else 'dean_returned', comments=comments or '',
+    )
+    if signature_file is not None:
+        rec.signature = signature_file
+        rec.save(update_fields=['signature'])
+    if approved:
+        app.status = 'approved'
+        app.approved_at = timezone.now()
+        app.dean_approved_at = timezone.now()
+        app.dean_approved_by = actor
+        app.decision_reason = ''
+        if signature_file is not None:
+            app.final_approval_signature = signature_file
+    else:
+        app.status = 'revision_required'
+        app.decision_reason = comments or 'Returned by Dean.'
+        app.dean_approved_at = None
+        app.dean_approved_by = None
+    app.save(update_fields=['status','approved_at','dean_approved_at','dean_approved_by','decision_reason','final_approval_signature'])
+    log_audit(actor, 'application.dean_approved' if approved else 'application.dean_returned', target=app,
+              summary=f'Dean {"gave final approval" if approved else "returned"} application.', metadata={'attempt': app.current_attempt})
+    notify(app.user, 'Dean final decision',
+           f'Your {stage_of(app)} defense application received Dean final {"approval" if approved else "return"}.' + (f' Reason: {comments}' if comments else ''),
+           'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
+    notify_department_heads(app.department, 'Dean final decision',
+                           f'{app.research_title or "A defense application"} received Dean final {"approval" if approved else "return"}.',
+                           f'/department-head/applications/{app.applicationID}', {'application_id': app.applicationID})
+    return app
 
 
 def panel_reviews(app):
@@ -1301,9 +1891,18 @@ def revise_application(app, actor):
     app.approved_at = None
     app.decision_reason = ''
     app.panel_locked = False
+    app.adviser_endorsed_at = None
+    app.adviser_endorsed_by = None
+    app.panel_review_completed_at = None
+    app.dh_recommended_at = None
+    app.dh_recommended_by = None
+    app.dean_approved_at = None
+    app.dean_approved_by = None
     app.save(update_fields=[
         'status', 'current_attempt', 'submitted_at', 'approved_at',
         'decision_reason', 'panel_locked',
+        'adviser_endorsed_at', 'adviser_endorsed_by', 'panel_review_completed_at',
+        'dh_recommended_at', 'dh_recommended_by', 'dean_approved_at', 'dean_approved_by',
     ])
     app.panel_assignments.filter(attempt__lt=app.current_attempt, is_active=True).update(is_active=False)
     log_audit(actor, 'application.revised', target=app,
@@ -1445,8 +2044,10 @@ def panelist_schedules(user):
 
 @transaction.atomic
 def propose_schedule(app, data, actor, schedule_id=None):
-    if app.status != 'approved':
-        raise WorkflowError('Only an approved application can be scheduled.', 'invalid')
+    if app.status not in ('approved', 'adviser_endorsed', 'panel_review', 'recommended', 'submitted', 'pending'):
+        # scheduling is allowed once endorsement exists; keep compatible with approved apps
+        if not is_endorsed_for_attempt(app):
+            raise WorkflowError('Adviser endorsement is required before scheduling.', 'invalid')
     if schedule_id:
         schedule = DefenseSchedule.objects.filter(
             scheduleID=schedule_id, application=app, is_active=True,
@@ -1860,6 +2461,16 @@ def signed_form_gate(app):
         approval = _approval_for(app, assignment.panelist)
         if not approval or not approval.signature:
             waiting.append(f'{name} (approval signature)')
+
+    # Defense approval chain must be complete before exposing signed form.
+    if not is_endorsed_for_attempt(app):
+        waiting.append('Adviser endorsement')
+    if not app.panel_review_completed_at:
+        waiting.append('Completed panel review/approvals')
+    if not app.dh_recommended_at:
+        waiting.append('Department Head recommendation')
+    if not app.dean_approved_at or app.status != 'approved':
+        waiting.append('Dean final approval')
 
     # Rejections and drafts must never expose the form, even when every
     # panelist has already signed. A ``pending`` status can simply mean the

@@ -7,17 +7,18 @@ from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 
 class UserAccount(AbstractBaseUser, PermissionsMixin):
-    """Login account with one of RKIVE's five account roles.
+    """Login account with one of RKIVE's supported account roles.
 
     The legacy boolean flags are retained so existing records and approval
     history remain valid. `account_type` is the canonical role and is derived
-    from those flags by migration 0010.
+    from those flags by migrations (legacy data may predate newer roles).
     """
 
     ROLE_CHOICES = [
         ('student', 'Student'),
         ('panel', 'Panel / Adviser'),
         ('department_head', 'Department Head'),
+        ('dean', 'Dean'),
         ('admin', 'Admin'),
         ('superadmin', 'Superadmin'),
     ]
@@ -40,12 +41,33 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
     is_department_head = models.BooleanField(default=False)
     department = models.CharField(max_length=255, blank=True, default='')
 
-    # Canonical five-role model and explicit Department Head program scope.
+    # Canonical role model and explicit Department Head program scope.
     account_type = models.CharField(
         max_length=20, choices=ROLE_CHOICES, default='student', db_index=True,
     )
     program_scope = models.JSONField(default=list, blank=True)
     role_needs_review = models.BooleanField(default=False)
+
+    # Student academic registration (separate from account activation/is_active).
+    # Activation controls login/email confirmation; this controls academic workflow access.
+    REGISTRATION_STATUS_CHOICES = [
+        ('draft', 'Draft'),
+        ('submitted', 'Submitted'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('revision_required', 'Revision Required'),
+    ]
+    registration_status = models.CharField(
+        max_length=20, choices=REGISTRATION_STATUS_CHOICES, default='draft', db_index=True,
+    )
+    registration_department = models.CharField(max_length=255, blank=True, default='')
+    registration_submitted_at = models.DateTimeField(null=True, blank=True)
+    registration_approved_at = models.DateTimeField(null=True, blank=True)
+    registration_reviewed_by = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reviewed_student_registrations',
+    )
+    registration_reason = models.TextField(blank=True, default='')
 
     objects = UserAccountManager()
 
@@ -88,6 +110,77 @@ class Faculty(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class PanelRegistration(models.Model):
+    """Panel member self-registration/profile used for participation eligibility.
+
+    This is separate from per-defense PanelApproval signatures. The e-signature
+    stored here is the panel member's registered signature and may be reused by
+    workflow services when an approved panelist records a defense decision.
+    """
+
+    STATUS_CHOICES = [
+        ('draft', 'Draft'),
+        ('submitted', 'Submitted'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('revision_required', 'Revision Required'),
+    ]
+
+    registrationID = models.AutoField(primary_key=True)
+    user = models.OneToOneField(
+        UserAccount, on_delete=models.CASCADE, related_name='panel_registration',
+    )
+    faculty = models.ForeignKey(
+        Faculty, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='panel_registrations',
+    )
+    full_name = models.CharField(max_length=255)
+    email = models.EmailField(max_length=255)
+    department = models.CharField(max_length=255, blank=True, default='')
+    signature = models.FileField(upload_to='panel_registration_signatures/', blank=True, null=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='draft', db_index=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reviewed_panel_registrations',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    decision_reason = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at', '-registrationID']
+
+    def __str__(self):
+        return f'{self.full_name} ({self.status})'
+
+
+class StudentProponent(models.Model):
+    """Student registration proponent/member record.
+
+    Kept separate from defense ApplicationDefense.proponents so academic
+    registration can be reviewed before defense workflow records exist.
+    """
+
+    proponentID = models.AutoField(primary_key=True)
+    student = models.ForeignKey(
+        UserAccount, on_delete=models.CASCADE, related_name='registration_proponents',
+    )
+    name = models.CharField(max_length=255)
+    email = models.EmailField(max_length=255, blank=True, default='')
+    student_number = models.CharField(max_length=100, blank=True, default='')
+    is_lead = models.BooleanField(default=False)
+    order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['order', 'proponentID']
+
+    def __str__(self):
+        return f'{self.name} ({self.student_id})'
 
 class Department(models.Model):
     """Departments governed by Superadmin; used to scope Department Heads."""
@@ -220,6 +313,9 @@ class ApplicationDefense(models.Model):
         ('draft', 'Draft'),
         ('submitted', 'Submitted'),
         ('pending', 'Pending Review'),
+        ('adviser_endorsed', 'Adviser Endorsed'),
+        ('panel_review', 'Panel Review'),
+        ('recommended', 'Recommended by Department Head'),
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
         ('revision_required', 'Revision Required'),
@@ -233,6 +329,27 @@ class ApplicationDefense(models.Model):
     proponents = models.JSONField(default=list, blank=True)
     form_data = models.JSONField(default=dict, blank=True)
     decision_reason = models.TextField(blank=True, default='')
+
+    # Explicit defense approval chain (auditable; legacy status preserved).
+    adviser_endorsed_at = models.DateTimeField(null=True, blank=True)
+    adviser_endorsed_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='endorsed_defense_applications',
+    )
+    panel_review_completed_at = models.DateTimeField(null=True, blank=True)
+    dh_recommended_at = models.DateTimeField(null=True, blank=True)
+    dh_recommended_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='recommended_defense_applications',
+    )
+    dean_approved_at = models.DateTimeField(null=True, blank=True)
+    dean_approved_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='final_approved_defense_applications',
+    )
+    final_approval_signature = models.FileField(
+        upload_to='defense_final_signatures/', blank=True, null=True,
+    )
     group_members = models.ManyToManyField(
         UserAccount, blank=True, related_name='research_group_applications',
         help_text="Accounts allowed to edit/submit this research group's application.",
@@ -494,6 +611,8 @@ class PanelApplication(models.Model):
         ('draft', 'Draft'),
         ('submitted', 'Submitted'),
         ('pending', 'Pending Review'),
+        ('adviser_approved', 'Adviser Approved'),
+        ('panel_invited', 'Panel Invitations Sent'),
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
         ('revision_required', 'Revision Required'),
@@ -504,6 +623,16 @@ class PanelApplication(models.Model):
     approved_at = models.DateTimeField(null=True, blank=True)
     current_attempt = models.PositiveIntegerField(default=1)
     decision_reason = models.TextField(blank=True, default='')
+    adviser_approved_at = models.DateTimeField(null=True, blank=True)
+    adviser_approved_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='adviser_approved_nominations',
+    )
+    department_head_approved_at = models.DateTimeField(null=True, blank=True)
+    department_head_approved_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='dh_approved_nominations',
+    )
     # Dynamic proponent rows: [{"name": "...", "email": "...", "user": id|null}]
     proponents = models.JSONField(default=list, blank=True)
     # Ordered snapshot of the approved/proposed faculty roster.
@@ -666,6 +795,44 @@ class DefenseEndorsement(models.Model):
 
     def __str__(self):
         return f'{self.application}: {"endorsed" if self.endorsed else "withheld"}'
+
+class DefenseApprovalRecord(models.Model):
+    """Auditable role-based defense approval/recommendation/return record.
+
+    Complements existing PanelApproval (panel member decisions/signatures) and
+    DefenseEndorsement (adviser endorsement). Used for adviser endorsement,
+    Department Head recommendation, and Dean final approval history.
+    """
+
+    ACTION_CHOICES = [
+        ('adviser_endorsed', 'Adviser Endorsed'),
+        ('adviser_returned', 'Adviser Returned'),
+        ('dh_recommended', 'Department Head Recommended'),
+        ('dh_returned', 'Department Head Returned'),
+        ('dean_approved', 'Dean Final Approved'),
+        ('dean_returned', 'Dean Returned'),
+    ]
+
+    recordID = models.AutoField(primary_key=True)
+    application = models.ForeignKey(
+        ApplicationDefense, on_delete=models.CASCADE, related_name='approval_records'
+    )
+    actor = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='defense_approval_actions',
+    )
+    role = models.CharField(max_length=30, blank=True, default='')
+    action = models.CharField(max_length=40, choices=ACTION_CHOICES)
+    attempt = models.PositiveIntegerField(default=1)
+    comments = models.TextField(blank=True, default='')
+    signature = models.FileField(upload_to='defense_approval_signatures/', blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-recordID']
+
+    def __str__(self):
+        return f'{self.application_id} {self.action} ({self.role})'
 
 
 class GradingRubric(models.Model):
