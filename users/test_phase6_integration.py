@@ -375,7 +375,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         self.assertIn('Dean final decision', titles)
 
     # -- Dean provisioning ----------------------------------------------------
-    def test_superadmin_can_create_and_update_dean_admin_cannot(self):
+    def test_admin_can_create_and_update_dean_dh_cannot(self):
         c = APIClient()
         payload = {
             'first_name': 'New', 'last_name': 'Dean',
@@ -383,19 +383,15 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
             'repassword': 'pass12345', 'account_type': 'dean',
             'department': self.dept, 'is_active': True,
         }
-        # Ordinary Admin cannot create Dean accounts.
-        c.force_authenticate(user=self.admin)
-        res = c.post('/api/list-users/', payload, format='json')
-        self.assertEqual(res.status_code, 403, body(res))
-
         # Department Head cannot create Dean accounts.
         c.force_authenticate(user=self.dh)
         res = c.post('/api/list-users/', payload, format='json')
         self.assertEqual(res.status_code, 403, body(res))
         self.assertFalse(UserAccount.objects.filter(email='new-dean@example.com').exists())
 
-        # Superadmin can.
-        c.force_authenticate(user=self.root)
+        # Consolidated Admin manages accounts, including Dean provisioning
+        # (system administration only; no academic approval authority).
+        c.force_authenticate(user=self.admin)
         res = c.post('/api/list-users/', payload, format='json')
         self.assertEqual(res.status_code, 201, body(res))
         dean_data = body(res)
@@ -406,7 +402,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         self.assertTrue(dean.is_dean)
         self.assertFalse(dean.is_staff)
 
-        # Superadmin can update the Dean (name + keep canonical type).
+        # Admin can update the Dean (name + keep canonical type).
         res = c.put(f'/api/list-users/{dean.userID}/', {
             'first_name': 'Renamed', 'account_type': 'dean',
         }, format='json')
@@ -416,13 +412,10 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         self.assertEqual(dean.account_type, 'dean')
         self.assertTrue(dean.is_dean)
 
-        # Ordinary Admin / DH cannot edit a Dean account or grant Dean role.
-        c.force_authenticate(user=self.admin)
+        # Department Head still cannot edit a Dean account or grant Dean role.
+        c.force_authenticate(user=self.dh)
         res = c.put(f'/api/list-users/{dean.userID}/', {'first_name': 'Hacked'}, format='json')
         self.assertEqual(res.status_code, 403, body(res))
-        res = c.put(f'/api/list-users/{self.outsider.userID}/', {'account_type': 'dean'}, format='json')
-        self.assertEqual(res.status_code, 403, body(res))
-        c.force_authenticate(user=self.dh)
         res = c.put(f'/api/list-users/{self.outsider.userID}/', {'account_type': 'dean'}, format='json')
         self.assertEqual(res.status_code, 403, body(res))
 
@@ -448,10 +441,10 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
             self.dh: ('department_head', False),
             self.dean: ('dean', True),
             self.admin: ('admin', False),
-            # create_superuser legacy-sets every flag incl. is_dean; canonical
-            # account_type 'superadmin' takes precedence in get_account_type
-            # and in the frontend's role derivation (superadmin checked first).
-            self.root: ('superadmin', True),
+            # Legacy superuser accounts were consolidated into Admin:
+            # account_type resolves to 'admin' (is_dean flag remains set by
+            # create_superuser but canonical role wins for routing).
+            self.root: ('admin', True),
         }
         for user, (account_type, is_dean) in expectations.items():
             self.auth(user)

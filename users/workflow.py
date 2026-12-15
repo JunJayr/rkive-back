@@ -18,8 +18,8 @@ DEFAULT_DECISION_ROLES = {
     "adviser": "Guides the research over time; may review assigned work where authorized.",
     "panelist": "Evaluates assigned research applications, defenses, and manuscripts.",
     "committee_chair": "Coordinates formal committee decisions; confirms reviews/outcomes (assignment-based).",
-    "research_admin": "Administers operations/schedules/documents; does not make routine academic decisions.",
-    "superadmin": "System owner; audited exceptional intervention only, not routine academic approvals.",
+    "admin": "System administration only (accounts, departments, documents, configuration); never makes academic approvals. Exceptional interventions are separately audited and never substitute for approvals.",
+    "dean": "Final defense approval after Department Head recommendation.",
 }
 
 

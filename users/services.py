@@ -8,17 +8,20 @@ from .models import ApplicationDefense, AuditLog, Faculty, Manuscript, PanelAppl
 
 REVIEW_DECISIONS = {'approved', 'rejected', 'revision_required'}
 PRIVILEGED_ROLES = ('is_staff', 'is_superuser')
-# Supported account roles. "Faculty" is an academic descriptor and a
-# legacy alias, never a selectable account role. "Dean" is a final approver
-# role (legacy is_dean flag remains supported for existing records).
-ACCOUNT_TYPES = ('student', 'panel', 'department_head', 'dean', 'admin', 'superadmin')
+# Supported account roles (exactly five). "Faculty" is an academic descriptor
+# and a legacy alias, never a selectable account role. "Dean" is a final
+# approver role (legacy is_dean flag remains supported for existing records).
+# The former separate Superadmin role was consolidated into Admin: legacy
+# 'superadmin' values normalize to 'admin' and the literal role can no
+# longer be granted. Admin has system-management authority only and never
+# academic approval authority.
+ACCOUNT_TYPES = ('student', 'panel', 'department_head', 'dean', 'admin')
 ACCOUNT_TYPE_LABELS = {
     'student': 'Student',
     'panel': 'Panel / Adviser',
     'department_head': 'Department Head',
     'dean': 'Dean',
     'admin': 'Admin',
-    'superadmin': 'Superadmin',
 }
 LEGACY_ACCOUNT_ALIASES = {
     'faculty': 'panel',
@@ -27,6 +30,9 @@ LEGACY_ACCOUNT_ALIASES = {
     'user': 'student',
     'headdept': 'department_head',
     'head_department': 'department_head',
+    'superadmin': 'admin',
+    'super_admin': 'admin',
+    'root': 'admin',
 }
 
 
@@ -38,24 +44,42 @@ def _is_active_user(user):
     )
 
 
+def is_admin(user):
+    """Consolidated Admin role: system management only, no academic approvals.
+
+    Covers canonical admin accounts plus legacy staff/superuser flags so
+    pre-consolidation system administrators keep working as Admin.
+    """
+    if not _is_active_user(user):
+        return False
+    if normalize_account_type(getattr(user, 'account_type', '')) == 'admin':
+        return True
+    return bool(getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
+
+
 def is_superadmin(user):
-    """System owner: full control, exceptional/audited interventions only."""
-    return _is_active_user(user) and bool(getattr(user, 'is_superuser', False))
+    """Removed role: Superadmin no longer exists operationally.
+
+    Retained as a fail-closed stub so any missed reference grants nothing.
+    Use is_admin() for system administration; academic approval paths must
+    never consult this helper.
+    """
+    return False
 
 
 def is_research_admin(user):
-    """Academic operations coordinator (not system owner)."""
-    return _is_active_user(user) and bool(getattr(user, 'is_staff', False)) and not bool(getattr(user, 'is_superuser', False))
+    """Legacy name for the consolidated Admin system-management role."""
+    return is_admin(user)
 
 
 def can_administer_academics(user):
-    """Academic operations: schedules, metadata, monitoring, manuscript publication admin."""
-    return is_superadmin(user) or is_research_admin(user)
+    """Academic operations monitoring/metadata by Admin (never approvals)."""
+    return is_admin(user)
 
 
 def can_manage_system(user):
-    """System/security/privileged-account control."""
-    return is_superadmin(user)
+    """System/security/privileged-account control by Admin."""
+    return is_admin(user)
 
 
 def is_privileged_user(user):
@@ -78,11 +102,14 @@ def normalize_account_type(value):
 def is_dean(user):
     """Final academic approver for defense applications.
 
-    Supports canonical dean accounts and legacy is_dean-flagged accounts.
+    Canonical resolution only: get_account_type() already honours the
+    legacy is_dean flag for pre-canonical accounts, while ensuring a
+    consolidated Admin (including legacy superuser accounts that carry
+    stale is_dean flags) can never pass as Dean.
     """
     if not _is_active_user(user):
         return False
-    return get_account_type(user) == 'dean' or bool(getattr(user, 'is_dean', False))
+    return get_account_type(user) == 'dean'
 
 
 def get_account_type(user):
@@ -98,7 +125,8 @@ def get_account_type(user):
     if stored and stored != 'student':
         return stored
     if bool(getattr(user, 'is_superuser', False)):
-        return 'superadmin'
+        # Legacy superusers were consolidated into the Admin role.
+        return 'admin'
     if bool(getattr(user, 'is_staff', False)):
         return 'admin'
     if bool(getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False)):
@@ -111,15 +139,15 @@ def get_account_type(user):
 
 
 def can_manage_accounts(user):
-    return is_superadmin(user) or is_research_admin(user) or bool(
+    return is_admin(user) or bool(
         _is_active_user(user)
         and (getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
     )
 
 
 def can_import_accounts(user):
-    """Bulk imports are only available to the system owner."""
-    return is_superadmin(user)
+    """Bulk account imports are an Admin system-management function."""
+    return is_admin(user)
 
 
 def log_audit(actor, action, target=None, summary='', metadata=None, request=None):
@@ -239,13 +267,15 @@ def is_committee_chair_for(user, obj):
 
 
 def can_review_application(user, obj, allow_exceptional=False):
-    """Assigned faculty may review; Superadmin may perform audited exceptional intervention."""
+    """Only assigned faculty may record academic reviews.
+
+    Admin (including legacy superuser accounts) has no academic decision
+    authority; exceptional interventions go through the separate audited
+    admin-intervention operation and never substitute for an approval.
+    """
     if not _is_active_user(user):
         return False
-    if is_superadmin(user):
-        return True if allow_exceptional else True
-    # Research Admin coordinates operations but does not make routine academic decisions.
-    if is_research_admin(user):
+    if is_admin(user):
         return False
     faculty = get_faculty_profile(user)
     if not faculty:
@@ -647,14 +677,15 @@ def can_view_manuscript(user, manuscript):
 
 
 def can_approve_manuscript(user, manuscript, allow_exceptional=False):
-    """Assigned faculty may make academic decisions; Superadmin may do audited exceptional intervention."""
+    """Manuscript publication decisions: assigned faculty, or Admin acting
+    in its research-repository administration capacity (publication of an
+    already Dean-approved, cleared manuscript). This never applies to
+    defense-workflow approvals, which Admin cannot perform."""
     if not _is_active_user(user):
         return False
 
-    if is_superadmin(user):
+    if is_admin(user):
         return True
-    if is_research_admin(user):
-        return False
 
     faculty_profile = get_faculty_profile(user)
     if not faculty_profile or not manuscript.application_id:

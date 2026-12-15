@@ -21,11 +21,11 @@ from .models import (
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
-    is_superadmin, log_audit,
+    is_admin, log_audit,
 )
 from .workflow_services import (
-    WorkflowError, active_assignment_for_panelist, can_manage_department,
-    can_view_application, is_group_member, user_department,
+    WorkflowError, _panel_registration_ok_for_faculty, active_assignment_for_panelist,
+    can_manage_department, can_view_application, is_group_member, user_department,
 )
 
 
@@ -44,11 +44,20 @@ def _panel_profile(user):
 
 
 def _assigned_panelist(user, app):
-    """Return the Faculty profile when the user has an active panel assignment."""
+    """Faculty profile only when actively assigned, accepted, and approved
+    through panel registration. Admin/superuser accounts never qualify."""
+    if get_account_type(user) == 'admin':
+        return None
     faculty = _panel_profile(user)
     if not faculty:
         return None
-    return faculty if active_assignment_for_panelist(app, faculty) else None
+    assignment = active_assignment_for_panelist(app, faculty)
+    if not assignment or assignment.response != 'accepted':
+        return None
+    ok, _msg = _panel_registration_ok_for_faculty(faculty)
+    if not ok:
+        return None
+    return faculty
 
 
 def _assigned_adviser(user, app):
@@ -125,6 +134,8 @@ class MentorshipRequestRespondView(APIView):
         item = MentorshipRequest.objects.select_related('panelist', 'panelist__user').filter(requestID=request_id).first()
         if not item:
             return _error('Mentorship request not found.', 404)
+        if item.status != 'pending':
+            return _error('This mentorship request has already been answered.', 409)
         profile = _panel_profile(request.user)
         if not profile or profile.facultyID != item.panelist_id:
             return _error('Only the invited Panel / Adviser may respond.', 403)
@@ -219,7 +230,7 @@ class RubricListCreateView(APIView):
 
     def post(self, request):
         if not can_administer_academics(request.user):
-            return _error('Admin or Superadmin access required.', 403)
+            return _error('Admin access required.', 403)
         name = (request.data.get('name') or '').strip()
         if not name:
             return _error('name is required.')
@@ -355,7 +366,7 @@ class RevisionItemListCreateView(APIView):
         app = ApplicationDefense.objects.filter(applicationID=application_id).first()
         if not app:
             return _error('Application not found.', 404)
-        if not _assigned_panelist(request.user, app) and not is_superadmin(request.user):
+        if not _assigned_panelist(request.user, app):
             return _error('Only an assigned panelist may record revision requirements.', 403)
         requirement = (request.data.get('requirement') or '').strip()
         if not requirement:
@@ -386,7 +397,7 @@ class RevisionItemActionView(APIView):
             return _error('Revision item not found.', 404)
         app = item.application
         if action == 'addressed':
-            if not is_group_member(request.user, app) and not is_superadmin(request.user):
+            if not is_group_member(request.user, app):
                 return _error('Only the research group may mark a revision addressed.', 403)
             # Student action is independent: it never clears panel verification.
             item.student_addressed = True
@@ -397,7 +408,7 @@ class RevisionItemActionView(APIView):
                       summary='Student marked a revision as addressed.', request=request)
             return Response(_serialize_revision(item))
         if action == 'verify':
-            if not _assigned_panelist(request.user, app) and not is_superadmin(request.user):
+            if not _assigned_panelist(request.user, app):
                 return _error('Only an assigned panelist may verify revisions.', 403)
             if not item.student_addressed:
                 return _error('The student must mark this revision addressed before verification.', 409)
@@ -437,10 +448,12 @@ class DepartmentalClearanceView(APIView):
         if not app:
             return _error('Application not found.', 404)
         head = get_account_type(request.user) == 'department_head'
-        if not (head or is_superadmin(request.user)):
+        if not head:
             return _error('Only a Department Head may grant departmental clearance.', 403)
-        if head and not can_manage_department(request.user, app.department):
+        if not can_manage_department(request.user, app.department):
             return _error('This application is outside your department/program scope.', 403)
+        if app.status != 'approved':
+            return _error('Departmental clearance requires a Dean-approved application.', 409)
         final_grade = (request.data.get('final_grade') or '').strip()
         if not final_grade:
             return _error('final_grade is required.')

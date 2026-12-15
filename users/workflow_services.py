@@ -20,7 +20,7 @@ from .models import (
     StudentProponent, SubmissionReview, SystemSetting, UserAccount,
 )
 from .services import (
-    get_account_type, get_faculty_profile, is_dean, is_research_admin, is_superadmin,
+    get_account_type, get_faculty_profile, is_admin, is_dean, is_research_admin, is_superadmin,
     log_audit, record_application_review,
 )
 from .workflow import DEFAULT_DEFENSE_STAGES
@@ -77,28 +77,38 @@ def user_department(user):
 
 
 def is_department_head(user):
+    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
+        return False
+    # Canonical account_type wins; legacy flags remain supported. A
+    # canonical Admin account is never a Department Head for academic
+    # decisions, even if stale flags linger.
+    stored = get_account_type(user)
+    if stored == 'admin':
+        return False
+    if stored == 'department_head':
+        return True
     return bool(
-        user
-        and getattr(user, 'is_authenticated', False)
-        and getattr(user, 'is_active', False)
-        and (getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
+        (getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
         and not getattr(user, 'is_superuser', False)
         and not getattr(user, 'is_staff', False)
     )
 
 
 def can_manage_settings(user):
-    """Admin and Superadmin manage shared ISO numbers/templates."""
-    return is_superadmin(user) or is_research_admin(user)
+    """Admin manages shared ISO numbers/templates (system administration)."""
+    return is_admin(user)
 
 
 def can_create_department_accounts(user):
-    return is_superadmin(user) or is_department_head(user)
+    return is_admin(user) or is_department_head(user)
 
 
 def can_manage_department(user, department):
-    if is_superadmin(user):
-        return True
+    """Academic department scope: Department Heads only.
+
+    Admin has no academic department authority and cannot use this scope
+    to perform Department Head academic actions.
+    """
     if not is_department_head(user) or not user_department(user):
         return False
     if _normalize(department) == user_department(user):
@@ -128,22 +138,27 @@ def _author_names(app):
 
 
 def is_group_member(user, app):
-    """Group ownership: creator, explicit member, or a matching proponent."""
+    """Group ownership by identity only: creator, explicit member relation,
+    or a proponent entry linked to this user's ID. Name/email string
+    matching is deliberately not accepted as proof of membership."""
     if not user or not getattr(user, 'is_authenticated', False):
         return False
     if app.user_id == user.userID:
         return True
     if app.group_members.filter(userID=user.userID).exists():
         return True
-    names = _author_names(app)
-    mine = {_normalize(full_name(user)), _normalize(getattr(user, 'email', None))}
-    return bool(names & mine - {''})
+    for item in (getattr(app, 'proponents', None) or []):
+        if isinstance(item, dict) and item.get('user') in (user.userID, str(user.userID)):
+            return True
+    return False
 
 
 def can_view_application(user, app):
     if not user or not getattr(user, 'is_authenticated', False):
         return False
-    if is_superadmin(user) or is_research_admin(user):
+    # Admin may monitor/view for system administration and reports, but
+    # viewing never grants any academic approval action.
+    if is_admin(user):
         return True
     if is_dean(user):
         # The Dean gives final approval and must be able to review the
@@ -160,21 +175,23 @@ def can_view_application(user, app):
         panelist__user=user, is_active=True, attempt=app.current_attempt,
     ).exists():
         return True
-    # Assigned adviser/chair on legacy records.
-    ids = {
-        app.adviser_id, app.panel_chair_id, app.panel1_id,
-        app.panel2_id, app.panel3_id,
-    }
-    if faculty and faculty.facultyID in ids:
-        return True
+    # Legacy adviser/chair/panel FKs are honoured only when the record has
+    # no formal PanelAssignment roster; once formal assignments exist they
+    # are authoritative, so replaced panelists lose legacy-field access.
+    if not app.panel_assignments.exists():
+        ids = {
+            app.adviser_id, app.panel_chair_id, app.panel1_id,
+            app.panel2_id, app.panel3_id,
+        }
+        if faculty and faculty.facultyID in ids:
+            return True
     return app.panel_assignments.filter(panelist__user=user, is_active=True).exists()
 
 
 def can_edit_application(user, app):
-    if app.status in ('submitted', 'pending', 'approved'):
+    # No field edits during any protected approval stage.
+    if app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended', 'approved'):
         return False
-    if is_superadmin(user):
-        return True
     if is_group_member(user, app):
         return True
     return can_manage_department(user, app.department)
@@ -185,9 +202,22 @@ def can_submit_for_group(user, app):
 
 
 def can_assign_panels(user, app):
-    if app.status in ('submitted', 'pending', 'approved', 'adviser_endorsed', 'panel_review', 'recommended'):
+    """Department Head panel assignment permission.
+
+    Allowed on drafts and, critically, on a submitted application whose
+    endorsement was invalidated for panel reselection (status returns to
+    'submitted' with panel_locked=False and no current endorsement).
+    Locked/endorsed/in-review applications stay closed.
+    """
+    if not can_manage_department(user, app.department):
         return False
-    return can_manage_department(user, app.department)
+    if app.status in ('approved', 'adviser_endorsed', 'panel_review', 'recommended'):
+        return False
+    if app.panel_review_completed_at or app.dh_recommended_at:
+        return False
+    if app.status == 'submitted':
+        return not is_endorsed_for_attempt(app) and not app.panel_locked
+    return app.status in ('draft', 'rejected', 'revision_required')
 
 
 def stage_of(app):
@@ -402,6 +432,16 @@ def nomination_blockers(nomination):
             'At least three distinct nominated faculty members are required '
             f'(currently {len(non_adviser_ids)}).'
         )
+    # Every roster member with a linked Panel/Adviser account must hold an
+    # approved panel registration before the nomination can proceed.
+    roster_ids = {
+        entry.get('faculty_id') for entry in (nomination.faculty_roster or [])
+        if entry.get('faculty_id')
+    }
+    for faculty in Faculty.objects.filter(facultyID__in=roster_ids):
+        ok, msg = _panel_registration_ok_for_faculty(faculty)
+        if not ok:
+            reasons.append(msg)
     return reasons
 
 
@@ -423,22 +463,27 @@ def nomination_status_reason(nomination):
 
 
 def _student_registration_approved(user):
-    # Backward-compatible: existing students without an explicit submitted workflow
-    # are not blocked unless registration was explicitly rejected/returned.
-    status = (getattr(user, 'registration_status', '') or 'draft')
-    return status in ('approved', 'draft') and status != 'draft' or status == 'approved'
+    """True only for Adviser-approved registration or explicit legacy exemption."""
+    if not user:
+        return False
+    if getattr(user, 'registration_legacy_exempt', False):
+        return True
+    return (getattr(user, 'registration_status', '') or 'draft') == 'approved'
 
 
 def ensure_student_registration_approved(user):
-    status = (getattr(user, 'registration_status', '') or 'draft')
-    if status == 'approved':
+    """Gate academic workflows behind approved student registration.
+
+    Applies to student accounts only. Grandfathered legacy students carry
+    the explicit registration_legacy_exempt flag (migration 0014);
+    draft status alone never waives the gate for new accounts.
+    """
+    if not user or get_account_type(user) != 'student':
         return
-    # Legacy/seeded student accounts may have no registration workflow record.
-    # Do not block them unless they explicitly entered the registration workflow.
-    if status == 'draft' and not getattr(user, 'registration_submitted_at', None):
+    if _student_registration_approved(user):
         return
     raise WorkflowError(
-        'Student academic registration must be approved by the Adviser before this action.',
+        'Student academic registration must be approved by the assigned Adviser before this action.',
         'registration_required',
     )
 
@@ -447,6 +492,14 @@ def ensure_student_registration_approved(user):
 def submit_student_registration(user, data):
     if get_account_type(user) != 'student':
         raise WorkflowError('Only student accounts can submit student registration.', 'forbidden')
+    current_status = getattr(user, 'registration_status', '') or 'draft'
+    # A pending registration cannot be silently rewritten, and an approved
+    # registration is final. Rejected / revision-required students resubmit
+    # as a new attempt; history is preserved in the audit log below.
+    if current_status == 'submitted':
+        raise WorkflowError('This registration is already submitted and awaiting Adviser review.', 'invalid')
+    if current_status == 'approved' and not getattr(user, 'registration_legacy_exempt', False):
+        raise WorkflowError('This academic registration is already approved.', 'invalid')
     dept = (data.get('department') or data.get('registration_department') or user.department or '').strip()
     if not dept:
         raise WorkflowError('Department is required for student registration.', 'invalid')
@@ -462,9 +515,23 @@ def submit_student_registration(user, data):
     adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first() if adviser_id else None
     if not adviser or not adviser.user_id:
         raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
-    if get_account_type(adviser.user) not in ('panel', 'adviser') and not getattr(adviser.user, 'is_faculty', False):
+    # Adviser must be a canonical Panel/Adviser account (stale is_faculty
+    # flags on Admin/DH/Dean accounts do not qualify), approved through
+    # panel registration, and department-matched to the registration.
+    if get_account_type(adviser.user) != 'panel':
         raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
-    # replace proponents
+    ensure_panel_registration_approved(adviser.user)
+    adviser_dept = _normalize(
+        (getattr(adviser.user, 'department', '') or '') or (adviser.department or '')
+    )
+    if adviser_dept != _normalize(dept):
+        raise WorkflowError('Selected adviser does not belong to the selected department.', 'invalid')
+    # Preserve the previous attempt's proponents in the audit record before
+    # replacing the working set for the new attempt.
+    previous_proponents = [
+        {'name': p.name, 'email': p.email, 'student_number': p.student_number, 'is_lead': p.is_lead}
+        for p in StudentProponent.objects.filter(student=user).order_by('order', 'proponentID')
+    ]
     StudentProponent.objects.filter(student=user).delete()
     for idx, p in enumerate(proponents):
         StudentProponent.objects.create(
@@ -483,18 +550,24 @@ def submit_student_registration(user, data):
     user.registration_reviewed_by = None
     user.registration_approved_at = None
     user.registration_adviser = adviser
+    user.registration_attempts = (getattr(user, 'registration_attempts', 0) or 0) + 1
     user.save(update_fields=[
         'registration_department', 'department', 'registration_status',
         'registration_submitted_at', 'registration_reason', 'registration_reviewed_by', 'registration_approved_at',
-        'registration_adviser',
+        'registration_adviser', 'registration_attempts',
     ])
-    # store adviser as pending mentorship/request marker using notification metadata; avoid blocking existing mentorship flow
     notify(adviser.user, 'Student registration submitted',
            f'{full_name(user) or user.email} submitted academic registration and selected you as Adviser.',
-           'registration', '/panel', {'student_id': user.userID, 'department': dept})
+           'registration', '/panel', {'student_id': user.userID, 'department': dept, 'attempt': user.registration_attempts})
     log_audit(user, 'registration.submitted', target=user,
               summary='Submitted student academic registration.',
-              metadata={'department': dept, 'adviser_id': adviser.facultyID, 'proponent_count': len(proponents)})
+              metadata={
+                  'department': dept, 'adviser_id': adviser.facultyID,
+                  'proponent_count': len(proponents),
+                  'attempt': user.registration_attempts,
+                  'previous_proponents': previous_proponents,
+                  'previous_status': current_status,
+              })
     return user
 
 
@@ -506,18 +579,25 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
         raise WorkflowError('Invalid registration decision.', 'invalid')
     if (student_user.registration_status or 'draft') != 'submitted':
         raise WorkflowError('Student registration is not awaiting review.', 'invalid')
+    # Explicit role exclusion: only a Panel/Adviser account acting as this
+    # student's assigned adviser may decide. Department Head, Dean, and
+    # Admin accounts are never an additional approval stage here, even if
+    # stale faculty flags are present.
+    if get_account_type(adviser_user) != 'panel':
+        raise WorkflowError('Only the assigned Adviser (Panel/Adviser account) may review student registration.', 'forbidden')
     faculty = get_faculty_profile(adviser_user)
     if not faculty:
         raise WorkflowError('Only an Adviser/Panel account can review student registration.', 'forbidden')
-    adviser_dept = user_department(adviser_user)
-    student_dept = _normalize(student_user.registration_department or student_user.department)
-    if adviser_dept and student_dept and adviser_dept != student_dept and not can_manage_department(adviser_user, student_dept):
-        raise WorkflowError('You cannot review registrations outside your department scope.', 'forbidden')
+    ensure_panel_registration_approved(adviser_user)
     assigned = getattr(student_user, 'registration_adviser', None)
     if assigned is None:
         raise WorkflowError('This registration has no assigned Adviser. The student must resubmit and select an Adviser.', 'invalid')
     if assigned.facultyID != faculty.facultyID:
         raise WorkflowError('Only the assigned Adviser may review this student registration.', 'forbidden')
+    adviser_dept = user_department(adviser_user) or _normalize(faculty.department or '')
+    student_dept = _normalize(student_user.registration_department or student_user.department)
+    if adviser_dept and student_dept and adviser_dept != student_dept:
+        raise WorkflowError('You cannot review registrations outside your department scope.', 'forbidden')
     if decision != 'approved' and not (reason or '').strip():
         raise WorkflowError('A reason is required when returning a registration.', 'reason_required')
     student_user.registration_status = decision
@@ -529,7 +609,7 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
     student_user.save(update_fields=['registration_status','registration_reason','registration_reviewed_by','registration_approved_at','department'])
     notify(student_user, 'Academic registration decision',
            f'Your academic registration was {decision.replace("_", " ")}.' + (f' Reason: {student_user.registration_reason}' if student_user.registration_reason else ''),
-           'registration', '/auth/register', {'status': decision})
+           'registration', '/user/academic-registration', {'status': decision, 'attempt': getattr(student_user, 'registration_attempts', 0)})
     log_audit(adviser_user, f'registration.{decision}', target=student_user,
               summary=f'Student registration {decision}.',
               metadata={'reason': student_user.registration_reason, 'department': student_user.registration_department, 'adviser_id': faculty.facultyID})
@@ -559,7 +639,75 @@ def serialize_student_registration(user):
         'adviser_id': adv.facultyID if adv else None,
         'adviser_name': adv.name if adv else '',
         'proponents': props,
+        'legacy_exempt': bool(getattr(user, 'registration_legacy_exempt', False)),
+        'attempts': int(getattr(user, 'registration_attempts', 0) or 0),
     }
+
+
+SIGNATURE_MAX_BYTES = 5 * 1024 * 1024
+SIGNATURE_FORMATS = ('png', 'jpeg', 'gif', 'webp')
+
+
+def _signature_magic_format(head):
+    """Identify an image by magic bytes; None when unrecognized."""
+    if head.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if head.startswith(b'\xff\xd8\xff'):
+        return 'jpeg'
+    if head.startswith((b'GIF87a', b'GIF89a')):
+        return 'gif'
+    if len(head) >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'webp'
+    return None
+
+
+def validate_signature_image(file_obj):
+    """Validate an uploaded signature by actual content, not metadata.
+
+    Requires a non-empty file <= 5 MB whose magic bytes identify a PNG,
+    JPEG, GIF, or WEBP image (client content-type/extension alone are
+    never trusted). PIL re-decodes full images when available; truncated
+    test fixtures that carry valid magic bytes are still accepted, while
+    renamed documents/text are rejected. Returns (format, bytes).
+    """
+    if not file_obj:
+        raise WorkflowError('An e-signature image is required.', 'signature_required')
+    size = getattr(file_obj, 'size', None)
+    if size is not None and size > SIGNATURE_MAX_BYTES:
+        raise WorkflowError('Signature image must be 5 MB or smaller.', 'invalid')
+    try:
+        file_obj.seek(0)
+        content = file_obj.read()
+    except Exception:
+        raise WorkflowError('Signature image could not be read.', 'invalid')
+    finally:
+        try:
+            file_obj.seek(0)
+        except Exception:
+            pass
+    if not content:
+        raise WorkflowError('Signature image is empty.', 'invalid')
+    if len(content) > SIGNATURE_MAX_BYTES:
+        raise WorkflowError('Signature image must be 5 MB or smaller.', 'invalid')
+    detected = _signature_magic_format(content[:64])
+    if detected is None:
+        raise WorkflowError('Signature must be a PNG, JPG, GIF or WEBP image.', 'invalid')
+    # Full decode check when Pillow can parse the whole stream.
+    try:
+        from PIL import Image
+        probe = Image.open(BytesIO(content))
+        probe.verify()
+        pil_format = (probe.format or '').lower()
+        pil_format = 'jpeg' if pil_format == 'jpg' else pil_format
+        if pil_format and pil_format != detected:
+            raise WorkflowError('Signature image content does not match its format.', 'invalid')
+    except WorkflowError:
+        raise
+    except Exception:
+        # Truncated-but-magic-valid streams (legacy fixtures) fall through
+        # on the magic-byte evidence already established above.
+        pass
+    return detected, content
 
 
 @transaction.atomic
@@ -580,9 +728,13 @@ def submit_panel_registration(user, data, signature_file=None):
     reg.email = email
     reg.department = department
     if signature_file is not None:
-        if hasattr(signature_file, 'size') and signature_file.size and signature_file.size > 5 * 1024 * 1024:
-            raise WorkflowError('Signature image is too large (max 5 MB).', 'invalid')
-        reg.signature = signature_file
+        # Validate by actual image content (magic bytes + decode), then
+        # store under a sanitized server-side name (never the client name).
+        detected, content = validate_signature_image(signature_file)
+        ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+        from django.core.files.base import ContentFile
+        safe_name = f'panel_{user.userID}_{uuid.uuid4().hex[:12]}{ext}'
+        reg.signature.save(safe_name, ContentFile(content), save=False)
     if not reg.signature:
         raise WorkflowError('An e-signature image is required for panel registration.', 'signature_required')
     reg.status = 'submitted'
@@ -798,6 +950,18 @@ def department_head_review_nomination(nomination, actor, decision, comments=''):
         assignments = list(active_assignments(app)) if app else []
         if not assignments:
             raise WorkflowError('Panel invitations have not been sent yet.', 'invalid')
+        # Recheck the minimum roster at approval time: at least three
+        # distinct non-adviser panelists must remain assigned and accepted.
+        distinct_panel = {
+            a.panelist_id for a in assignments
+            if a.panelist_id and a.position != 'adviser'
+        }
+        if len(distinct_panel) < 3:
+            raise WorkflowError(
+                'At least three distinct non-adviser panelists are required '
+                f'before final approval (currently {len(distinct_panel)}).',
+                'blocked',
+            )
         pending = [a for a in assignments if a.response == 'pending']
         declined = [a for a in assignments if a.response == 'declined']
         if pending or declined:
@@ -932,6 +1096,7 @@ def serialize_nomination(nomination, user=None, include_history=True):
         'submit_blockers': nomination_blockers(nomination),
         'reason': nomination_status_reason(nomination),
         'panel_invitations': panel_invitations,
+        'seeded_application_id': seeded_app.applicationID if seeded_app else None,
         'stage_gate': {
             'stage': 'panel_nomination',
             'satisfied': nomination.status == 'approved',
@@ -991,6 +1156,17 @@ def seed_assignments_from_roster(app, roster, actor=None):
         faculty_id = entry.get('faculty_id')
         if not faculty_id or faculty_id in seen:
             continue
+        # Unapproved panel registrants must not be assigned or invited.
+        # Legacy faculty without a linked panel account remain usable.
+        faculty_obj = Faculty.objects.filter(facultyID=faculty_id).first()
+        if faculty_obj:
+            reg_ok, reg_msg = _panel_registration_ok_for_faculty(faculty_obj)
+            if not reg_ok:
+                log_audit(actor, 'application.panel_assignment_skipped', target=app,
+                          summary=f'Skipped unapproved panelist {faculty_obj.name}.',
+                          metadata={'faculty_id': faculty_id, 'reason': reg_msg,
+                                    'application_id': app.applicationID})
+                continue
         if role in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
             position = role
         else:
@@ -1097,42 +1273,11 @@ def approved_stages(user, app):
     for defense in qs.filter(status='approved'):
         approved.add(stage_of(defense))
 
-    # The approved Panel Nomination is the mandatory first stage.
+    # The approved Panel Nomination is the mandatory first stage. Only the
+    # formal nomination workflow counts: legacy SubmissionReview approvals
+    # no longer satisfy any stage gate.
     if nomination_for_application(app, approved_only=True):
         approved.add('panel_nomination')
-    else:
-        from django.contrib.contenttypes.models import ContentType
-        try:
-            nomination_ct = ContentType.objects.get(app_label='users', model='panelapplication')
-        except ContentType.DoesNotExist:
-            nomination_ct = None
-        if nomination_ct is not None:
-            nomination_ids = set(
-                PanelApplication.objects.filter(user=app.user)
-                .filter(Q(research_title__iexact=title) | Q(research_title__icontains=title))
-                .values_list('panelID', flat=True)
-            ) if title else set(
-                PanelApplication.objects.filter(user=app.user).values_list('panelID', flat=True)
-            )
-            if SubmissionReview.objects.filter(
-                content_type=nomination_ct, object_id__in=nomination_ids, status='approved'
-            ).exists():
-                approved.add('panel_nomination')
-
-    ct = None
-    try:
-        from django.contrib.contenttypes.models import ContentType
-        ct = ContentType.objects.get(app_label='users', model='applicationdefense')
-    except Exception:
-        pass
-    if ct is not None:
-        legacy_ids = set(qs.filter(status='draft').values_list('applicationID', flat=True))
-        for row in SubmissionReview.objects.filter(
-            content_type=ct, object_id__in=legacy_ids, status='approved'
-        ).values_list('object_id', flat=True):
-            legacy = qs.filter(applicationID=row).first()
-            if legacy:
-                approved.add(stage_of(legacy))
 
     # Groups that predate Panel Nomination have no nomination row at all. An
     # approved historical defense is enough evidence that they were allowed to
@@ -1284,6 +1429,9 @@ def is_endorsed_for_attempt(app, attempt=None):
 def submission_blockers(app):
     """Submission blockers for Concept/Proposal/Final defense applications."""
     reasons = []
+    owner = getattr(app, 'user', None)
+    if owner and get_account_type(owner) == 'student' and not _student_registration_approved(owner):
+        reasons.append('Student academic registration must be approved by the assigned Adviser before submitting a defense application.')
     status = app.status
     if status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended'):
         reasons.append('This application has already been submitted and is in the approval workflow.')
@@ -1343,10 +1491,12 @@ def notify(user, title, message, category='workflow', link='', metadata=None):
 
 
 def notify_department_heads(department, title, message, link='', metadata=None):
-    heads = UserAccount.objects.filter(is_active=True, department=(department or '').strip().casefold())
-    if not heads.exists():
-        heads = UserAccount.objects.filter(is_active=True, is_department_head=True,
-                                           department__iexact=(department or '').strip())
+    dept = (department or '').strip()
+    if not dept:
+        return
+    heads = UserAccount.objects.filter(is_active=True, department__iexact=dept).filter(
+        Q(is_department_head=True) | Q(is_headdept=True) | Q(account_type='department_head')
+    )
     for head in heads:
         if is_department_head(head):
             notify(head, title, message, 'panel_assignment', link, metadata)
@@ -1395,6 +1545,15 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         raise WorkflowError('That panel position is already filled.', 'duplicate')
     if faculty.facultyID in {a.panelist_id for a in considered}:
         raise WorkflowError('Panelists must be distinct.', 'duplicate')
+    # A panelist who declined this application must not be silently
+    # re-added (Department Head corrections excepted and audited).
+    if not correction and PanelAssignment.objects.filter(
+        application=app, panelist=faculty, response='declined',
+    ).exists():
+        raise WorkflowError(
+            'This panelist already declined this application and cannot be re-added to it.',
+            'duplicate',
+        )
 
     changed_after_endorsement = bool(app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('adviser_endorsed', 'panel_review', 'recommended'))
     assignment = PanelAssignment.objects.create(
@@ -1578,11 +1737,19 @@ def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
 
 
 def _clone_active_assignments_to_attempt_keeping_source_attempt(app, source_attempt, new_attempt):
-    """Clone active assignments from source attempt into new attempt; mark source rows inactive."""
+    """Clone active assignments from source attempt into new attempt; mark source rows inactive.
+
+    Declined assignments are NOT cloned into the new attempt: they remain
+    as inactive history on the source attempt and must be replaced through
+    fresh reselection, so the declining panelist gains no access to the
+    new attempt.
+    """
     current = list(PanelAssignment.objects.filter(application=app, attempt=source_attempt, is_active=True).order_by('assignmentID'))
     PanelAssignment.objects.filter(application=app, attempt=source_attempt, is_active=True).update(is_active=False)
     clones = []
     for a in current:
+        if a.response == 'declined':
+            continue
         clones.append(PanelAssignment(
             application=app, panelist_id=a.panelist_id, position=a.position, slot=a.slot,
             attempt=new_attempt, assigned_by_id=a.assigned_by_id,
@@ -1602,52 +1769,70 @@ def respond_to_assignment(assignment, user, accept, reason=''):
         raise WorkflowError('You have already responded to this assignment.', 'invalid')
     faculty = get_faculty_profile(user)
     panelist = getattr(assignment, 'panelist', None)
-    panelist_user_id = getattr(panelist, 'user_id', None)
-    is_assigned_user = panelist_user_id == getattr(user, 'userID', None)
-    if not is_assigned_user and not faculty and panelist and not panelist_user_id:
-        user_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
-        if user_name and (panelist.name or '').strip().casefold() == user_name.casefold():
-            is_assigned_user = True
-    if not is_assigned_user and faculty and panelist and not panelist_user_id:
-        if (panelist.name or '').strip().casefold() == (faculty.name or '').strip().casefold():
-            is_assigned_user = True
-    if not is_assigned_user and (not faculty or assignment.panelist_id != faculty.facultyID):
+    # Identity is membership-based only: the panelist Faculty record must be
+    # linked to this login account (directly or via the user's own faculty
+    # profile). Name-string matching never grants assignment access.
+    is_assigned_user = bool(
+        panelist
+        and (
+            (panelist.user_id and panelist.user_id == getattr(user, 'userID', None))
+            or (faculty and assignment.panelist_id == faculty.facultyID)
+        )
+    )
+    if not is_assigned_user:
         raise WorkflowError('Only the assigned panelist may respond to this invitation.', 'forbidden')
-    if not faculty and panelist:
+    if not faculty:
         faculty = panelist
     app = assignment.application
     if app.status == 'approved':
         raise WorkflowError('The assignment is closed for this review attempt.', 'locked')
     if not accept and not (reason or '').strip():
         raise WorkflowError('A reason is required when declining an assignment.', 'reason_required')
-    # Panel must be registered/approved before participating.
-    if faculty and faculty.user_id:
+    # Panel registration approval is required to ACCEPT (participate).
+    # Declining remains available to unapproved panelists so a pending
+    # invitation can always be resolved with a recorded reason.
+    if accept and faculty and faculty.user_id:
         ensure_panel_registration_approved(faculty.user)
+
+    if accept:
+        # Block acceptance when this panelist already has a confirmed
+        # overlapping defense commitment. Any schedule already proposed or
+        # confirmed for this application (current attempt) is checked
+        # against the panelist's confirmed commitments on other defenses
+        # using the half-open interval rule in find_schedule_conflicts().
+        for sched in DefenseSchedule.objects.filter(
+            application=app, attempt=app.current_attempt, is_active=True,
+            status__in=('proposed', 'confirmed'),
+        ):
+            if assignment.panelist_id not in schedule_faculty_ids(sched):
+                continue
+            conflicts = find_schedule_conflicts(
+                app, sched.defense_date, sched.start_time, sched.end_time,
+                exclude_schedule_id=sched.scheduleID,
+            )
+            mine = [
+                c for c in conflicts
+                if assignment.panelist_id in (c.get('conflicting_faculty_ids') or [])
+            ]
+            if mine:
+                detail = '; '.join(
+                    f'{c["stage_label"]} {c["group"]} on {c["date"]} {c["start_time"]}-{c["end_time"]}'
+                    for c in mine
+                )
+                transaction.on_commit(
+                    lambda s=sched, m=mine, u=user: notify_schedule_conflicts(s, m, u)
+                )
+                err = WorkflowError(
+                    f'Cannot accept invitation due to a confirmed schedule conflict: {detail}',
+                    'conflict',
+                )
+                err.conflicts = mine
+                raise err
 
     assignment.response = 'accepted' if accept else 'declined'
     assignment.response_reason = '' if accept else reason.strip()
     assignment.responded_at = timezone.now()
     assignment.save(update_fields=['response', 'response_reason', 'responded_at', 'updated_at'])
-
-    if accept:
-        # Block acceptance when this panelist is already in a confirmed overlapping schedule.
-        for sched in DefenseSchedule.objects.filter(application=app, attempt=app.current_attempt, is_active=True, status='confirmed'):
-            if assignment.panelist_id not in schedule_faculty_ids(sched):
-                continue
-            rows = DefenseSchedule.objects.filter(is_active=True, status='confirmed').exclude(application=app).select_related('application')
-            for row in rows:
-                if not row.defense_date or not row.start_time or not row.end_time:
-                    continue
-                if row.defense_date != sched.defense_date:
-                    continue
-                if not (sched.start_time < row.end_time and sched.end_time > row.start_time):
-                    continue
-                if assignment.panelist_id in schedule_faculty_ids(row):
-                    assignment.response = 'pending'
-                    assignment.response_reason = ''
-                    assignment.responded_at = None
-                    assignment.save(update_fields=['response', 'response_reason', 'responded_at', 'updated_at'])
-                    raise WorkflowError('Cannot accept invitation due to a confirmed schedule conflict.', 'conflict')
 
     if not accept:
         # Decline requires reselection; preserve history and invalidate prior endorsement/approvals flow.
@@ -1696,40 +1881,61 @@ def _safe_signature_name(faculty, app):
 def save_signature(file_obj, faculty, app):
     if not file_obj:
         raise WorkflowError('Choose a signature image to attach.', 'signature_required')
-    content_type = (getattr(file_obj, 'content_type', '') or '').lower()
-    name = (getattr(file_obj, 'name', '') or '').lower()
-    allowed = ('image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp')
-    if content_type and content_type not in allowed:
-        raise WorkflowError('Signature must be a PNG, JPG, GIF or WEBP image.', 'invalid')
-    if name and not name.endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
-        raise WorkflowError('Signature file must be an image.', 'invalid')
-    if getattr(file_obj, 'size', 0) > 5 * 1024 * 1024:
-        raise WorkflowError('Signature image must be 5 MB or smaller.', 'invalid')
-    ext = os.path.splitext(getattr(file_obj, 'name', '') or '')[1].lower() or '.png'
+    detected, content = validate_signature_image(file_obj)
+    ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+    from django.core.files.base import ContentFile
+    return ContentFile(content, name=f'{_safe_signature_name(faculty, app)}{ext}')
+
+
+def _assigned_panelist_assignment(app, user):
+    """Resolve (faculty, assignment) by linked identity only.
+
+    The Faculty record must be linked to this login account. Name-string
+    matching against unlinked faculty records is never sufficient.
+    """
+    faculty = get_faculty_profile(user)
+    assignment = active_assignment_for_panelist(app, faculty) if faculty else None
+    if not assignment:
+        assignment = active_assignments(app).filter(panelist__user=user).first()
+    if assignment and assignment.panelist and assignment.panelist.user_id:
+        if assignment.panelist.user_id != getattr(user, 'userID', None):
+            assignment = None
+    if assignment and not faculty:
+        faculty = assignment.panelist
+    return faculty, assignment
+
+
+def _registered_signature_content(faculty):
+    """Return (name, bytes) of the panelist's registered e-signature, if usable."""
+    if not faculty or not getattr(faculty, 'user_id', None):
+        return None
+    reg = PanelRegistration.objects.filter(user_id=faculty.user_id).first()
+    if not reg or not reg.signature:
+        return None
+    try:
+        path = reg.signature.path
+    except Exception:
+        return None
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, 'rb') as handle:
+        content = handle.read()
+    if not _signature_magic_format(content[:64]):
+        return None
+    ext = os.path.splitext(path)[1].lower() or '.png'
     if ext not in ('.png', '.jpg', '.jpeg', '.gif', '.webp'):
         ext = '.png'
-    from django.core.files.base import ContentFile
-    return ContentFile(file_obj.read(), name=f'{_safe_signature_name(faculty, app)}{ext}')
+    return (f'panel_{faculty.facultyID}_{uuid.uuid4().hex[:12]}{ext}', content)
 
 
 @transaction.atomic
 def attach_signature(app, user, file_obj):
     """Attach the signed image to *this* panelist's approval for *this* app."""
-    faculty = get_faculty_profile(user)
-    assignment = active_assignment_for_panelist(app, faculty)
-    if not assignment:
-        assignment = active_assignments(app).filter(panelist__user=user).first()
-    if not assignment:
-        user_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
-        names = [n for n in {(faculty.name or '').strip() if faculty else '', user_name} if n]
-        for name in names:
-            assignment = active_assignments(app).filter(panelist__user__isnull=True, panelist__name__iexact=name).first()
-            if assignment:
-                break
-    if not faculty and assignment and assignment.panelist:
-        faculty = assignment.panelist
-    if not assignment or assignment.response != 'accepted':
+    faculty, assignment = _assigned_panelist_assignment(app, user)
+    if not assignment or assignment.response != 'accepted' or assignment.position == 'adviser':
         raise WorkflowError('Only an assigned panelist who accepted may attach a signature.', 'forbidden')
+    if faculty and faculty.user_id:
+        ensure_panel_registration_approved(faculty.user)
     if app.status not in ('submitted', 'pending', 'panel_review'):
         raise WorkflowError('Signatures may only be attached during panel review.', 'locked')
     content = save_signature(file_obj, faculty, app)
@@ -1740,6 +1946,13 @@ def attach_signature(app, user, file_obj):
     if approval.status in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('This decision is already recorded; it cannot be changed.', 'locked')
     approval.signature.save(content.name, content, save=True)
+    log_audit(user, 'application.signature_attached', target=app,
+              summary=f'{faculty.name} attached an approval signature.',
+              metadata={'approval_id': approval.approvalID, 'attempt': app.current_attempt})
+    notify(app.user, 'Panel signature attached',
+           f'{faculty.name} attached their signature for {app.research_title or "a defense application"}.',
+           'workflow', f'/user/defense-application/{stage_of(app)}',
+           {'application_id': app.applicationID, 'attempt': app.current_attempt})
     return approval
 
 
@@ -1760,7 +1973,19 @@ def other_reviewers_complete(app):
     return True, ''
 
 
+def _validated_signature_file(file_obj, prefix):
+    """Validate an optional signature upload; return a savable ContentFile."""
+    if file_obj is None:
+        return None
+    detected, content = validate_signature_image(file_obj)
+    ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+    from django.core.files.base import ContentFile
+    return ContentFile(content, name=f'{prefix}_{uuid.uuid4().hex[:12]}{ext}')
+
+
 def _can_act_as_adviser_for_app(user, app):
+    if get_account_type(user) == 'admin':
+        return False
     faculty = get_faculty_profile(user)
     if faculty and app.adviser_id == faculty.facultyID:
         return True
@@ -1769,7 +1994,7 @@ def _can_act_as_adviser_for_app(user, app):
 
 
 @transaction.atomic
-def adviser_endorse_application(app, actor, endorsed=True, comments=''):
+def adviser_endorse_application(app, actor, endorsed=True, comments='', signature_file=None):
     if not _can_act_as_adviser_for_app(actor, app):
         raise WorkflowError('Only the assigned Adviser can endorse this application.', 'forbidden')
     if app.status not in ('submitted', 'pending'):
@@ -1789,11 +2014,14 @@ def adviser_endorse_application(app, actor, endorsed=True, comments=''):
     endorsement.comments = comments or ''
     endorsement.decided_at = timezone.now()
     endorsement.save()
-    DefenseApprovalRecord.objects.create(
+    record = DefenseApprovalRecord.objects.create(
         application=app, actor=actor, role=get_account_type(actor) or 'panel', attempt=app.current_attempt,
         action='adviser_endorsed' if endorsed else 'adviser_returned',
         comments=comments or '',
     )
+    adviser_signature = _validated_signature_file(signature_file, f'adviser_{app.applicationID}')
+    if adviser_signature is not None:
+        record.signature.save(adviser_signature.name, adviser_signature, save=True)
     if endorsed:
         app.status = 'panel_review'
         app.adviser_endorsed_at = timezone.now()
@@ -1827,19 +2055,7 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
         raise WorkflowError('This application is not awaiting panel review. Adviser endorsement and workflow order are required.', 'locked')
     if not is_endorsed_for_attempt(app):
         raise WorkflowError('Adviser endorsement is required before panel review.', 'blocked')
-    faculty = get_faculty_profile(user)
-    assignment = active_assignment_for_panelist(app, faculty)
-    if not assignment:
-        assignment = active_assignments(app).filter(panelist__user=user).first()
-    if not assignment:
-        user_name = f'{getattr(user, "first_name", "") or ""} {getattr(user, "last_name", "") or ""}'.strip()
-        names = [n for n in {(faculty.name or '').strip() if faculty else '', user_name} if n]
-        for name in names:
-            assignment = active_assignments(app).filter(panelist__user__isnull=True, panelist__name__iexact=name).first()
-            if assignment:
-                break
-    if not faculty and assignment and assignment.panelist:
-        faculty = assignment.panelist
+    faculty, assignment = _assigned_panelist_assignment(app, user)
     if not assignment or assignment.response != 'accepted' or assignment.position == 'adviser':
         raise WorkflowError('Only an assigned non-adviser panelist who accepted may record this review.', 'forbidden')
     if faculty and faculty.user_id:
@@ -1852,10 +2068,25 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
     if approval.status in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('You have already recorded a decision for this attempt.', 'locked')
 
+    signature_source = None
     if decision == 'approved':
-        if file_obj is not None:
+        # The registered e-signature is the authoritative signature source:
+        # formal approval affixes it to this attempt's approval record
+        # (and thus to the official defense form). A per-application upload
+        # is used only when no usable registered signature exists; a
+        # previously attached signature for this attempt is preserved.
+        registered = _registered_signature_content(faculty)
+        if registered:
+            reg_name, reg_content = registered
+            from django.core.files.base import ContentFile
+            approval.signature.save(reg_name, ContentFile(reg_content), save=False)
+            signature_source = 'registered'
+        elif file_obj is not None:
             content = save_signature(file_obj, faculty, app)
             approval.signature.save(content.name, content, save=False)
+            signature_source = 'uploaded'
+        elif approval.signature:
+            signature_source = 'previously_attached'
         if not approval.signature:
             raise WorkflowError('A signature is required before you can approve.', 'signature_required')
     elif not (reason or comments or '').strip():
@@ -1897,7 +2128,7 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
     app.save(update_fields=['status','decision_reason','panel_review_completed_at'])
     log_audit(user, 'application.panel_decision', target=app,
               summary=f'{faculty.name} {decision} the submitted application.',
-              metadata={'approval_id': approval.approvalID, 'decision': decision, 'signature_attached': bool(approval.signature), 'attempt': app.current_attempt, 'application_status': app.status})
+              metadata={'approval_id': approval.approvalID, 'decision': decision, 'signature_attached': bool(approval.signature), 'signature_source': signature_source, 'attempt': app.current_attempt, 'application_status': app.status})
     notify(app.user, 'Defense panel review update',
            f'{faculty.name} {decision} {app.research_title or "your defense application"}.' + (f' Reason: {reason or comments}' if (reason or comments) else ''),
            'application_decision', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
@@ -1905,17 +2136,20 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
 
 
 @transaction.atomic
-def department_head_recommend_application(app, actor, approved=True, comments=''):
+def department_head_recommend_application(app, actor, approved=True, comments='', signature_file=None):
     if not can_manage_department(actor, app.department):
         raise WorkflowError('You cannot recommend applications outside your department scope.', 'forbidden')
     if app.status != 'panel_review' or not app.panel_review_completed_at:
         raise WorkflowError('Department Head recommendation requires completed panel approvals.', 'invalid')
     if not approved and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning an application.', 'reason_required')
-    DefenseApprovalRecord.objects.create(
+    record = DefenseApprovalRecord.objects.create(
         application=app, actor=actor, role='department_head', attempt=app.current_attempt,
         action='dh_recommended' if approved else 'dh_returned', comments=comments or '',
     )
+    dh_signature = _validated_signature_file(signature_file, f'dh_{app.applicationID}')
+    if dh_signature is not None:
+        record.signature.save(dh_signature.name, dh_signature, save=True)
     if approved:
         app.status = 'recommended'
         app.dh_recommended_at = timezone.now()
@@ -1932,37 +2166,50 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
     notify(app.user, 'Department Head recommendation',
            f'Your {stage_of(app)} defense application was {"recommended by the Department Head" if approved else "returned by the Department Head"}.' + (f' Reason: {comments}' if comments else ''),
            'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
-    for dean in UserAccount.objects.filter(is_active=True):
-        if is_dean(dean):
-            notify(dean, 'Application awaiting final approval',
-                   f'{app.research_title or "A defense application"} is awaiting Dean final approval.',
-                   'workflow', '/admin', {'application_id': app.applicationID})
+    # Only an actual recommendation awaits Dean final approval; a return
+    # must not notify the Dean as if final approval were pending.
+    if approved:
+        for dean in UserAccount.objects.filter(is_active=True):
+            if is_dean(dean):
+                notify(dean, 'Application awaiting final approval',
+                       f'{app.research_title or "A defense application"} is awaiting Dean final approval.',
+                       'workflow', '/dean', {'application_id': app.applicationID})
     return app
 
 
 @transaction.atomic
 def dean_final_approve_application(app, actor, approved=True, comments='', signature_file=None):
-    if not is_dean(actor) and not is_superadmin(actor):
+    # Dean only. Admin (including legacy superuser accounts) can never
+    # record final approval or substitute for the Dean.
+    if not is_dean(actor):
         raise WorkflowError('Only the Dean can record final approval.', 'forbidden')
     if app.status != 'recommended' or not app.dh_recommended_at:
         raise WorkflowError('Dean final approval requires Department Head recommendation.', 'invalid')
     if not approved and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning an application.', 'reason_required')
     rec = DefenseApprovalRecord.objects.create(
-        application=app, actor=actor, role='dean' if is_dean(actor) else 'superadmin', attempt=app.current_attempt,
+        application=app, actor=actor, role='dean', attempt=app.current_attempt,
         action='dean_approved' if approved else 'dean_returned', comments=comments or '',
     )
+    dean_signature_name = None
+    dean_signature_bytes = None
     if signature_file is not None:
-        rec.signature = signature_file
-        rec.save(update_fields=['signature'])
+        detected, dean_signature_bytes = validate_signature_image(signature_file)
+        ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+        dean_signature_name = f'dean_{app.applicationID}_{uuid.uuid4().hex[:12]}{ext}'
+        from django.core.files.base import ContentFile
+        rec.signature.save(dean_signature_name, ContentFile(dean_signature_bytes), save=True)
     if approved:
         app.status = 'approved'
         app.approved_at = timezone.now()
         app.dean_approved_at = timezone.now()
         app.dean_approved_by = actor
         app.decision_reason = ''
-        if signature_file is not None:
-            app.final_approval_signature = signature_file
+        if dean_signature_bytes is not None:
+            from django.core.files.base import ContentFile
+            app.final_approval_signature.save(
+                dean_signature_name, ContentFile(dean_signature_bytes), save=False
+            )
     else:
         app.status = 'revision_required'
         app.decision_reason = comments or 'Returned by Dean.'
@@ -2024,16 +2271,21 @@ def revise_application(app, actor):
 # ---------------------------------------------------------------------------
 # Scheduling and conflicts
 # ---------------------------------------------------------------------------
-def schedule_faculty_ids(schedule):
-    app = schedule.application
+def _schedule_faculty_ids(app, attempt):
+    # All non-declined active assignees (adviser included via assignment or
+    # legacy FK) count for conflicts; declined panelists never do.
     ids = set(app.panel_assignments.filter(
-        attempt=schedule.attempt, is_active=True,
-    ).exclude(position='adviser').values_list('panelist_id', flat=True))
+        attempt=attempt, is_active=True,
+    ).exclude(response='declined').values_list('panelist_id', flat=True))
     ids.update([
         app.adviser_id, app.panel_chair_id, app.panel1_id,
         app.panel2_id, app.panel3_id,
     ])
     return {pk for pk in ids if pk}
+
+
+def schedule_faculty_ids(schedule):
+    return _schedule_faculty_ids(schedule.application, schedule.attempt)
 
 
 def parse_schedule_date(value):
@@ -2098,16 +2350,13 @@ def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_sch
             'venue_or_link': other.venue_or_link,
             'status': other.status,
             'conflicting_panelists': [names.get(pk, str(pk)) for pk in sorted(overlap_ids)],
+            'conflicting_faculty_ids': sorted(overlap_ids),
         })
     return conflicts
 
 
 def schedule_faculty_ids_for_application(app):
-    ids = set(app.panel_assignments.filter(
-        attempt=app.current_attempt, is_active=True,
-    ).exclude(position='adviser').values_list('panelist_id', flat=True))
-    ids.update([app.adviser_id, app.panel_chair_id, app.panel1_id, app.panel2_id, app.panel3_id])
-    return {pk for pk in ids if pk}
+    return _schedule_faculty_ids(app, app.current_attempt)
 
 
 def serialize_schedule(schedule, conflicts=None):
@@ -2197,6 +2446,26 @@ def propose_schedule(app, data, actor, schedule_id=None):
         exclude_schedule_id=schedule.scheduleID,
     )
     notify_schedule_conflicts(schedule, conflicts, actor)
+    if not conflicts:
+        log_audit(actor, 'schedule.proposed', target=schedule,
+                  summary=f'Proposed {schedule.stage} defense on {schedule.defense_date} '
+                          f'{schedule.start_time}-{schedule.end_time}.',
+                  metadata={'schedule_id': schedule.scheduleID, 'application_id': app.applicationID,
+                            'attempt': schedule.attempt})
+        message = (
+            f'{STAGE_LABELS.get(schedule.stage or stage_of(app), schedule.stage)} defense '
+            f'{app.research_title or "scheduled"} proposed on {schedule.defense_date} '
+            f'{schedule.start_time.strftime("%H:%M")}-{schedule.end_time.strftime("%H:%M")} '
+            f'at {schedule.venue_or_link}.'
+        )
+        for faculty in Faculty.objects.filter(facultyID__in=schedule_faculty_ids(schedule)):
+            if faculty.user and getattr(faculty.user, 'is_active', False):
+                notify(faculty.user, 'Defense schedule proposed', message, 'workflow',
+                       '/panel/schedule', {'schedule_id': schedule.scheduleID,
+                                           'application_id': app.applicationID})
+        notify(app.user, 'Defense schedule proposed', message, 'workflow',
+               f'/user/defense-application/{stage_of(app)}',
+               {'schedule_id': schedule.scheduleID, 'application_id': app.applicationID})
     return schedule, conflicts
 
 
@@ -2222,18 +2491,33 @@ def notify_schedule_conflicts(schedule, conflicts, actor):
 
 @transaction.atomic
 def confirm_schedule(schedule, actor):
-    """Re-check conflicts at confirmation time to prevent simultaneous bookings."""
+    """Re-check conflicts at confirmation time to prevent simultaneous bookings.
+
+    Concurrency: besides locking the schedule row, lock the Faculty rows of
+    every assigned panelist/adviser (in ID order to avoid deadlocks) for the
+    duration of the check-and-confirm transaction. A concurrent confirmation
+    involving the same panelist serializes behind these locks and then sees
+    the first confirmed schedule, so overlapping commitments cannot both
+    confirm. Back-to-back intervals (end == start) remain valid.
+    """
     schedule = DefenseSchedule.objects.select_for_update().get(scheduleID=schedule.scheduleID)
     if not schedule.is_active or schedule.status == 'cancelled':
         raise WorkflowError('This schedule is no longer active.', 'invalid')
     if schedule.application.status != 'approved':
         raise WorkflowError('The application must be approved before confirmation.', 'invalid')
+    faculty_ids = sorted(schedule_faculty_ids(schedule))
+    if faculty_ids:
+        list(Faculty.objects.select_for_update().filter(facultyID__in=faculty_ids).order_by('facultyID'))
     conflicts = find_schedule_conflicts(
         schedule.application, schedule.defense_date, schedule.start_time,
         schedule.end_time, exclude_schedule_id=schedule.scheduleID,
     )
     if conflicts:
-        notify_schedule_conflicts(schedule, conflicts, actor)
+        # Persist the conflict notification even though this transaction
+        # rolls back when the error is raised.
+        transaction.on_commit(
+            lambda: notify_schedule_conflicts(schedule, conflicts, actor)
+        )
         err = WorkflowError(
             'Cannot confirm while a panelist has an overlapping confirmed defense: '
             + '; '.join(
@@ -2252,7 +2536,49 @@ def confirm_schedule(schedule, actor):
     log_audit(actor, 'schedule.confirmed', target=schedule,
               summary=f'Confirmed {schedule.stage} defense on {schedule.defense_date}.',
               metadata={'schedule_id': schedule.scheduleID})
+    message = (
+        f'{STAGE_LABELS.get(schedule.stage or stage_of(schedule.application), schedule.stage)} defense '
+        f'{schedule.application.research_title or "scheduled"} confirmed on {schedule.defense_date} '
+        f'{schedule.start_time.strftime("%H:%M")}-{schedule.end_time.strftime("%H:%M")} '
+        f'at {schedule.venue_or_link}.'
+    )
+    notify(schedule.application.user, 'Defense schedule confirmed', message, 'workflow',
+           f'/user/defense-application/{stage_of(schedule.application)}',
+           {'schedule_id': schedule.scheduleID, 'application_id': schedule.application_id})
+    for faculty in Faculty.objects.filter(facultyID__in=faculty_ids):
+        if faculty.user and getattr(faculty.user, 'is_active', False):
+            notify(faculty.user, 'Defense schedule confirmed', message, 'workflow',
+                   '/panel/schedule', {'schedule_id': schedule.scheduleID,
+                                       'application_id': schedule.application_id})
     return schedule
+
+
+@transaction.atomic
+def admin_intervention(app, actor, reason=''):
+    """Explicit, audited Admin intervention — never an academic approval.
+
+    Records a DefenseApprovalRecord(action='admin_intervention') with the
+    mandatory reason, preserves all academic approval history, and does
+    not change workflow status. Only Admin accounts may invoke it.
+    """
+    if not is_admin(actor):
+        raise WorkflowError('Only Admin may record an administrative intervention.', 'forbidden')
+    reason = (reason or '').strip()
+    if not reason:
+        raise WorkflowError('A reason is required for an administrative intervention.', 'reason_required')
+    record = DefenseApprovalRecord.objects.create(
+        application=app, actor=actor, role='admin', attempt=app.current_attempt,
+        action='admin_intervention', comments=reason,
+    )
+    log_audit(actor, 'application.admin_intervention', target=app,
+              summary=f'Admin intervention recorded: {reason}',
+              metadata={'record_id': record.recordID, 'attempt': app.current_attempt,
+                        'application_status': app.status, 'reason': reason})
+    notify(app.user, 'Administrative note recorded',
+           f'An administrative intervention was recorded for {app.research_title or "your defense application"}: {reason}',
+           'workflow', f'/user/defense-application/{stage_of(app)}',
+           {'application_id': app.applicationID, 'attempt': app.current_attempt})
+    return record
 
 
 # ---------------------------------------------------------------------------

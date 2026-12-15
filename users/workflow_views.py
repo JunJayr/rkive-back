@@ -7,7 +7,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
-from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -19,10 +19,10 @@ from .models import (
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
-    is_dean, is_research_admin, is_superadmin, log_audit,
+    is_admin, is_dean, is_research_admin, is_superadmin, log_audit,
 )
 from .workflow_services import (
-    APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError,
+    APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError, admin_intervention,
     active_assignment_for_panelist, active_assignments, adviser_endorse_application,
     adviser_review_nomination, apply_application_data,
     assign_panelist, attach_signature, can_assign_panels, can_edit_application,
@@ -53,8 +53,22 @@ def _error(message, status=400, **extra):
     return JsonResponse(payload, status=status)
 
 
-def _workflow_error_response(exc):
-    code = {'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404}.get(exc.code, 400)
+def _workflow_error_response(exc, request=None):
+    # Preserve the existing API status contract (blocked/panel-registration
+    # errors historically surface as 400); only the registration gate,
+    # previously uncovered by clients, maps to 403.
+    code = {
+        'forbidden': 403, 'registration_required': 403,
+        'locked': 409, 'conflict': 409, 'not_found': 404,
+    }.get(exc.code, 400)
+    # Audit denied sensitive workflow attempts (authorization failures,
+    # sequencing blocks, conflicts) so bypass attempts leave a trail.
+    if request is not None and getattr(request, 'user', None) is not None \
+            and getattr(request.user, 'is_authenticated', False) \
+            and exc.code in ('forbidden', 'locked', 'conflict', 'panel_registration_required', 'registration_required'):
+        log_audit(request.user, 'workflow.denied', summary=exc.message,
+                  metadata={'code': exc.code, 'path': getattr(request, 'path', '')},
+                  request=request)
     payload = {'error': exc.message, 'code': exc.code}
     if hasattr(exc, 'conflicts'):
         payload['conflicts'] = exc.conflicts
@@ -137,18 +151,20 @@ class ApplicationListCreateView(APIView):
         if stage:
             qs = qs.filter(defense_type=stage)
         scope = (request.GET.get('scope') or 'mine').strip()
-        if scope == 'mine':
-            ids = [a.applicationID for a in qs if can_view_application(user, a)]
-            qs = qs.filter(applicationID__in=ids)
-        elif scope == 'department':
-            if not is_department_head(user) and not is_superadmin(user):
+        # Default-deny: unknown scopes fall back to the caller's own
+        # visible applications instead of leaking every application.
+        if scope == 'department':
+            if not is_department_head(user):
                 return _error('Department scope is restricted to Department Heads.', 403)
             qs = qs.filter(department__iexact=user_department(user))
         elif scope == 'all':
             if not can_administer_academics(user) and not is_department_head(user) and not is_dean(user):
                 return _error('Not authorized to list all applications.', 403)
-            if is_department_head(user) and not is_superadmin(user):
+            if is_department_head(user) and not can_administer_academics(user):
                 qs = qs.filter(department__iexact=user_department(user))
+        else:
+            ids = [a.applicationID for a in qs if can_view_application(user, a)]
+            qs = qs.filter(applicationID__in=ids)
         return Response([serialize_application(a, user, include_history=False) for a in qs[:200]])
 
     def post(self, request):
@@ -160,7 +176,7 @@ class ApplicationListCreateView(APIView):
         try:
             ensure_student_registration_approved(request.user)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         title = (data.get('research_title') or '').strip()
         app = ApplicationDefense(
             user=request.user, defense_type=stage, status='draft',
@@ -192,9 +208,13 @@ class ApplicationListCreateView(APIView):
         if isinstance(member_ids, (int, str)):
             member_ids = [member_ids]
         for member_id in member_ids:
-            target = UserAccount.objects.filter(userID=member_id).first()
-            if target:
-                app.group_members.add(target)
+            # Group membership is server-validated: only existing, active
+            # student accounts may be added as research group members.
+            target = UserAccount.objects.filter(userID=member_id, is_active=True).first()
+            if not target or get_account_type(target) != 'student':
+                return _error('group_member_ids must reference existing active student accounts.', 400,
+                              code='invalid')
+            app.group_members.add(target)
         app.group_members.add(request.user)
         log_audit(request.user, 'application.created', target=app,
                   summary=f'Created {stage} defense application.',
@@ -292,7 +312,7 @@ class ApplicationReviseView(APIView):
         try:
             revise_application(app, request.user)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         roster = app.faculty_roster or nomination_roster(nomination_for_application(app))
         seed_assignments_from_roster(app, roster, request.user)
         return Response(serialize_application(app, request.user))
@@ -319,20 +339,28 @@ class PanelNominationListCreateView(APIView):
         if scope == 'mine':
             qs = [n for n in qs if _nomination_visible(request.user, n)]
             return Response([serialize_nomination(n, request.user, include_history=False) for n in qs[:200]])
-        if not (is_department_head(request.user) or is_superadmin(request.user)):
+        if not (is_department_head(request.user) or is_admin(request.user)):
             return _error('Department scope is restricted to Department Heads.', 403)
         department = user_department(request.user)
-        if not is_superadmin(request.user):
+        if is_department_head(request.user) and not is_admin(request.user):
             qs = qs.filter(department__iexact=department)
         return Response([serialize_nomination(n, request.user, include_history=False) for n in qs[:200]])
 
     def post(self, request):
+        # Panel Nomination creation is a student/team-leader action.
+        try:
+            from .workflow_services import ensure_student_registration_approved
+            ensure_student_registration_approved(request.user)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        if get_account_type(request.user) != 'student':
+            return _error('Only student accounts may create a Panel Nomination.', 403, code='forbidden')
         data = dict(request.data or {})
         submit = bool(data.pop('submit', False))
         try:
             nomination, _ = save_nomination(request.user, data, submit=submit)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user), status=201)
 
 
@@ -366,7 +394,7 @@ class PanelNominationDetailView(APIView):
         try:
             save_nomination(request.user, payload, nomination=nomination, submit=submit)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
 
 
@@ -388,7 +416,7 @@ class PanelNominationSubmitView(APIView):
                 nomination=nomination, submit=True,
             )
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
 
 
@@ -404,7 +432,7 @@ class PanelNominationReviseView(APIView):
         try:
             revise_nomination(nomination, request.user)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
 
 
@@ -427,7 +455,7 @@ class StudentRegistrationView(APIView):
         try:
             user = submit_student_registration(request.user, request.data)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_student_registration(user), status=201)
 
 
@@ -441,7 +469,7 @@ class StudentRegistrationReviewView(APIView):
         try:
             user = review_student_registration(target, request.user, decision, reason)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_student_registration(user))
 
 
@@ -452,10 +480,11 @@ class PanelRegistrationView(APIView):
     def get(self, request):
         if (request.GET.get('scope') or '').strip() == 'department':
             # Department Head queue, scoped to the head's department.
-            if not (is_department_head(request.user) or is_superadmin(request.user)):
+            # Admin may monitor the queue but cannot decide registrations.
+            if not (is_department_head(request.user) or is_admin(request.user)):
                 return _error('Department scope is restricted to Department Heads.', 403)
             qs = PanelRegistration.objects.select_related('user').order_by('-updated_at', '-registrationID')
-            if not is_superadmin(request.user):
+            if is_department_head(request.user) and not is_admin(request.user):
                 qs = qs.filter(department__iexact=user_department(request.user))
             return Response([serialize_panel_registration(r) for r in qs[:200]])
         reg = PanelRegistration.objects.filter(user=request.user).first()
@@ -465,7 +494,7 @@ class PanelRegistrationView(APIView):
         try:
             reg = submit_panel_registration(request.user, request.data, request.FILES.get('signature'))
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_panel_registration(reg), status=201)
 
 
@@ -478,14 +507,14 @@ class PanelRegistrationSignatureView(APIView):
             raise Http404('No signature on file.')
         if not (
             reg.user_id == request.user.userID
-            or is_superadmin(request.user)
+            or is_admin(request.user)
             or can_manage_department(request.user, reg.department)
         ):
             return _error('You do not have access to this signature.', 403)
         from django.http import FileResponse as _FileResponse
         return _FileResponse(
             reg.signature.open('rb'),
-            content_type='application/octet-stream',
+            content_type=_signature_content_type(reg.signature.name),
             filename=os.path.basename(reg.signature.name),
         )
 
@@ -500,7 +529,7 @@ class PanelRegistrationReviewView(APIView):
         try:
             reg = review_panel_registration(reg, request.user, decision, reason)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_panel_registration(reg))
 
 
@@ -514,7 +543,7 @@ class AdviserNominationReviewView(APIView):
         try:
             nomination = adviser_review_nomination(nomination, request.user, decision, comments)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
 
 
@@ -528,35 +557,43 @@ class DepartmentHeadNominationReviewView(APIView):
         try:
             nomination = department_head_review_nomination(nomination, request.user, decision, comments)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
 
 
 class ApplicationAdviserEndorseView(APIView):
     permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser, JSONParser,)
 
     def post(self, request, application_id):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         endorsed = str(request.data.get('endorsed', 'true')).lower() not in ('false', '0', 'no')
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
-            app = adviser_endorse_application(app, request.user, endorsed=endorsed, comments=comments)
+            app = adviser_endorse_application(
+                app, request.user, endorsed=endorsed, comments=comments,
+                signature_file=request.FILES.get('signature'),
+            )
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
 
 
 class ApplicationDHRecommendView(APIView):
     permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser, JSONParser,)
 
     def post(self, request, application_id):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         approved = str(request.data.get('approved', 'true')).lower() not in ('false', '0', 'no')
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
-            app = department_head_recommend_application(app, request.user, approved=approved, comments=comments)
+            app = department_head_recommend_application(
+                app, request.user, approved=approved, comments=comments,
+                signature_file=request.FILES.get('signature'),
+            )
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
 
 
@@ -571,8 +608,27 @@ class ApplicationDeanFinalApproveView(APIView):
         try:
             app = dean_final_approve_application(app, request.user, approved=approved, comments=comments, signature_file=request.FILES.get('signature'))
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
+
+
+class AdminInterventionView(APIView):
+    """Audited Admin intervention. Never substitutes for academic approval:
+    workflow status is unchanged and the reason is mandatory."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        reason = request.data.get('reason') or request.data.get('comments') or ''
+        try:
+            record = admin_intervention(app, request.user, reason=reason)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        return Response({
+            'message': 'Administrative intervention recorded. Academic approval status is unchanged.',
+            'record_id': record.recordID,
+            'application': serialize_application(app, request.user),
+        }, status=201)
 
 
 class PanelAssignmentView(APIView):
@@ -616,7 +672,7 @@ class PanelAssignmentView(APIView):
                 replace_assignment=replace_id, correction=correction,
             )
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         data = serialize_application(app, request.user)
         return Response({'assignment': serialize_assignment(assignment), **data}, status=201)
 
@@ -631,7 +687,7 @@ class PanelAssignmentRemoveView(APIView):
         try:
             remove_panelist(app, assignment_id, request.user, correction=False)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
 
 
@@ -645,7 +701,7 @@ class PanelCorrectionUnlockView(APIView):
         try:
             unlock_panel_for_correction(app, request.user)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
 
 
@@ -699,7 +755,7 @@ class PanelAssignmentRespondView(APIView):
                 reason=request.data.get('reason') or '',
             )
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response({
             'assignment': serialize_assignment(assignment),
             'application': serialize_application(assignment.application, request.user),
@@ -715,7 +771,7 @@ class ApplicationSignatureView(APIView):
         try:
             approval = attach_signature(app, request.user, request.FILES.get('signature'))
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response({
             'message': 'Signature attached to your approval for this application.',
             'approval': {
@@ -737,7 +793,7 @@ class PanelApprovalSignatureView(APIView):
             return _error('You do not have access to this signature.', 403)
         return FileResponse(
             approval.signature.open('rb'),
-            content_type='application/octet-stream',
+            content_type=_signature_content_type(approval.signature.name),
             filename=os.path.basename(approval.signature.name),
         )
 
@@ -762,7 +818,7 @@ class ApplicationDecisionView(APIView):
                 file_obj=request.FILES.get('signature'),
             )
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         # Never expose a final-approved app from panel decision path; service also prevents it.
         if updated.status == 'approved' and not updated.dean_approved_at:
             return _error('Final approval requires Dean action.', 403, code='forbidden')
@@ -777,10 +833,21 @@ class ApplicationDecisionView(APIView):
         })
 
 
+def _signature_content_type(name):
+    ext = os.path.splitext(name or '')[1].lower()
+    return {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.gif': 'image/gif',
+        '.webp': 'image/webp',
+    }.get(ext, 'application/octet-stream')
+
+
 def _serve_signature_file(file_field):
     return FileResponse(
         file_field.open('rb'),
-        content_type='application/octet-stream',
+        content_type=_signature_content_type(file_field.name),
         filename=os.path.basename(file_field.name),
     )
 
@@ -834,7 +901,7 @@ class ApplicationFormView(APIView):
         try:
             path, count = render_signed_form(app)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         response = FileResponse(open(path, 'rb'), content_type=(
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         ))
@@ -881,7 +948,7 @@ class ApplicationScheduleView(APIView):
             )
         except (WorkflowError, ValueError) as exc:
             if isinstance(exc, WorkflowError):
-                return _workflow_error_response(exc)
+                return _workflow_error_response(exc, request)
             return _error(str(exc))
         payload = serialize_schedule(schedule, conflicts)
         payload['message'] = (
@@ -903,7 +970,7 @@ class ScheduleConfirmView(APIView):
         try:
             confirmed = confirm_schedule(schedule, request.user)
         except WorkflowError as exc:
-            return _workflow_error_response(exc)
+            return _workflow_error_response(exc, request)
         return Response(serialize_schedule(confirmed))
 
 
@@ -953,8 +1020,8 @@ class DepartmentListCreateView(APIView):
         } for d in Department.objects.all()])
 
     def post(self, request):
-        if not is_superadmin(request.user):
-            return _error('Only a Superadmin may manage departments.', 403)
+        if not is_admin(request.user):
+            return _error('Only an Admin may manage departments.', 403)
         name = (request.data.get('name') or '').strip()
         if not name:
             return _error('name is required.')
@@ -970,8 +1037,8 @@ class DepartmentDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request, department_id):
-        if not is_superadmin(request.user):
-            return _error('Only a Superadmin may manage departments.', 403)
+        if not is_admin(request.user):
+            return _error('Only an Admin may manage departments.', 403)
         obj = get_object_or_404(Department, departmentID=department_id)
         if 'name' in request.data:
             obj.name = (request.data.get('name') or '').strip() or obj.name
@@ -983,8 +1050,8 @@ class DepartmentDetailView(APIView):
         return Response({'department_id': obj.departmentID, 'name': obj.name, 'code': obj.code})
 
     def delete(self, request, department_id):
-        if not is_superadmin(request.user):
-            return _error('Only a Superadmin may manage departments.', 403)
+        if not is_admin(request.user):
+            return _error('Only an Admin may manage departments.', 403)
         obj = get_object_or_404(Department, departmentID=department_id)
         name = obj.name
         obj.delete()
@@ -998,12 +1065,12 @@ class SettingsView(APIView):
 
     def get(self, request):
         if not can_manage_settings(request.user):
-            return _error('Admin or Superadmin access required.', 403)
+            return _error('Admin access required.', 403)
         return Response({s.key: s.value for s in SystemSetting.objects.all()})
 
     def put(self, request):
         if not can_manage_settings(request.user):
-            return _error('Admin or Superadmin access required.', 403)
+            return _error('Admin access required.', 403)
         if not isinstance(request.data, dict):
             return _error('Invalid settings payload.')
         updated = {}
@@ -1023,7 +1090,7 @@ class OfficialTemplateListView(APIView):
 
     def get(self, request):
         if not can_manage_settings(request.user):
-            return _error('Admin or Superadmin access required.', 403)
+            return _error('Admin access required.', 403)
         return Response([{
             'code': t.code,
             'name': t.name,
@@ -1042,7 +1109,7 @@ class OfficialTemplateDetailView(APIView):
 
     def patch(self, request, code):
         if not can_manage_settings(request.user):
-            return _error('Admin or Superadmin access required.', 403)
+            return _error('Admin access required.', 403)
         template = get_object_or_404(OfficialTemplate, code=code)
         for field in ('name', 'form_number', 'revision'):
             if field in request.data:
@@ -1115,7 +1182,7 @@ class WorkflowStatusView(APIView):
         return Response({
             'stages': stages,
             'account_type': get_account_type(request.user),
-            'can_manage_system': is_superadmin(request.user),
+            'can_manage_system': is_admin(request.user),
             'can_manage_settings': can_manage_settings(request.user),
-            'can_assign_panels': is_department_head(request.user) or is_superadmin(request.user),
+            'can_assign_panels': is_department_head(request.user),
         })

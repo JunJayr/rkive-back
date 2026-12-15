@@ -104,6 +104,14 @@ class WorkflowTestBase(MediaIsolatedTestCase, APITestCase):
             email='outsider@example.com', password='pass12345',
             first_name='Outsider', last_name='Student', department='Computer Science',
         )
+        # Fixtures represent legitimate pre-existing student accounts, so
+        # they carry the explicit migration-0014 legacy exemption. Newly
+        # created students never receive it automatically.
+        UserAccount.objects.filter(
+            userID__in=[cls.student.userID, cls.member.userID, cls.other_student.userID]
+        ).update(registration_legacy_exempt=True)
+        for account in (cls.student, cls.member, cls.other_student):
+            account.registration_legacy_exempt = True
 
         cls.p1 = cls._make_faculty('Dr. Alice Reyes', cls.head.department)
         cls.p2 = cls._make_faculty('Dr. Ben Carlos', cls.head.department)
@@ -289,7 +297,9 @@ class RoleAndAccountScopeTests(WorkflowTestBase):
         self.client.force_authenticate(user=self.admin)
         data = _body(self.client.get('/api/user-role/'))
         self.assertEqual(data['account_type'], 'admin')
-        self.assertFalse(data['can_create_accounts'])
+        # Consolidated Admin manages accounts but never academic approvals.
+        self.assertTrue(data['can_create_accounts'])
+        self.assertFalse(data['can_assign_panels'])
 
     def test_head_creates_only_own_department_accounts(self):
         self.client.force_authenticate(user=self.head)
@@ -317,13 +327,13 @@ class RoleAndAccountScopeTests(WorkflowTestBase):
             blocked = self.client.post('/api/list-users/', data, format='json')
             self.assertEqual(blocked.status_code, 403, _body(blocked))
 
-    def test_admin_cannot_create_but_can_make_basic_edits(self):
+    def test_admin_manages_accounts_and_cannot_grant_superadmin(self):
         self.client.force_authenticate(user=self.admin)
         created = self.client.post('/api/list-users/', {
             'email': 'adminmade@example.com', 'password': 'pass12345',
             'repassword': 'pass12345', 'account_type': 'student',
         }, format='json')
-        self.assertEqual(created.status_code, 403)
+        self.assertEqual(created.status_code, 201, _body(created))
 
         target = UserAccount.objects.create_user(
             email='editable@example.com', password='pass12345', first_name='Old',
@@ -335,8 +345,9 @@ class RoleAndAccountScopeTests(WorkflowTestBase):
         target.refresh_from_db()
         self.assertEqual(target.first_name, 'Updated')
 
+        # The removed Superadmin role can never be granted.
         blocked = self.client.put(
-            f'/api/list-users/{target.userID}/', {'account_type': 'admin'}, format='json'
+            f'/api/list-users/{target.userID}/', {'account_type': 'superadmin'}, format='json'
         )
         self.assertEqual(blocked.status_code, 403)
 
@@ -1269,7 +1280,10 @@ class LegacyCompatibilityTests(WorkflowTestBase):
         response = self.assign(app, self.p1, 'panel_chair', actor=legacy)
         self.assertEqual(response.status_code, 201, _body(response))
 
-    def test_legacy_application_review_still_satisfies_stage_gate(self):
+    def test_legacy_application_review_does_not_satisfy_stage_gate(self):
+        # Legacy SubmissionReview approvals no longer credit any stage;
+        # only the formal workflow (approved nomination + Dean-approved
+        # defenses) satisfies prerequisites.
         self.client.force_authenticate(user=self.student)
         title = 'Legacy Approved Concept'
         concept = self.make_app('concept', title=title, nomination_status=None)
@@ -1283,7 +1297,8 @@ class LegacyCompatibilityTests(WorkflowTestBase):
             'stage': 'proposal', 'research_title': title,
             'department': self.head.department,
         }, format='json')
-        self.assertEqual(proposal.status_code, 201, _body(proposal))
+        self.assertEqual(proposal.status_code, 403, _body(proposal))
+        self.assertEqual(_body(proposal)['code'], 'stage_gate')
 
     def test_manuscript_requires_approved_final_defense(self):
         app = self.make_app('final', title='Approved Final for Manuscript')

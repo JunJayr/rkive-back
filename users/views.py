@@ -65,6 +65,7 @@ from .services import (
     get_related_manuscripts,
     is_committee_chair_for,
     is_privileged_user,
+    is_admin,
     is_research_admin,
     is_superadmin,
     log_audit,
@@ -141,11 +142,13 @@ class UserRoleView(APIView):
         # Legacy aliases are exposed for older clients; canonical role is
         # `account_type`/`role` and uses exactly the five supported values.
         is_panel = account_type == 'panel'
-        is_admin_role = account_type in ('admin', 'superadmin')
+        is_admin_role = account_type == 'admin'
         return Response({
             'account_type': account_type,
             'role': account_type,
-            'is_superadmin': is_superadmin(user),
+            # Deprecated alias retained for older clients; the Superadmin
+            # role no longer exists and this never grants academic powers.
+            'is_superadmin': is_admin(user),
             'is_research_admin': is_research_admin(user),
             'is_admin': is_admin_role,
             'is_panel': is_panel,
@@ -168,7 +171,7 @@ class UserRoleView(APIView):
             'can_create_accounts': can_create_department_accounts(user),
             'can_manage_accounts': can_manage_accounts(user),
             'can_import_accounts': can_import_accounts(user),
-            'can_assign_panels': bool(is_department_head(user) or is_superadmin(user)),
+            'can_assign_panels': bool(is_department_head(user)),
         })
 
 
@@ -209,6 +212,8 @@ class LogoutView(APIView):
         return response
 
 class FacultyListView(APIView):
+    permission_classes = [IsAuthenticated]
+
     def get(self, request):
         faculty = Faculty.objects.all()
         serializer = FacultySerializer(faculty, many=True)
@@ -546,7 +551,7 @@ class ApplicationAdminDocxView(APIView):
     def post(self, request, *args, **kwargs):
         from .workflow_services import can_manage_settings
         if not can_manage_settings(request.user):
-            return JsonResponse({'error': 'Admin or Superadmin access required.'}, status=403)
+            return JsonResponse({'error': 'Admin access required.'}, status=403)
         context = request.data
         for key in ('rev', 'date'):
             if key in context:
@@ -736,7 +741,7 @@ class PanelAdminDocxView(APIView):
     def post(self, request, *args, **kwargs):
         from .workflow_services import can_manage_settings
         if not can_manage_settings(request.user):
-            return JsonResponse({'error': 'Admin or Superadmin access required.'}, status=403)
+            return JsonResponse({'error': 'Admin access required.'}, status=403)
         context = request.data
         for key in ('rev', 'date'):
             if key in context:
@@ -1143,7 +1148,7 @@ class ManuscriptReviewView(APIView):
             raise Http404('Manuscript not found.')
 
         if not can_approve_manuscript(user, manuscript):
-            return JsonResponse({'error': 'You are not authorized to review this manuscript. Academic decisions are limited to assigned faculty or audited Superadmin intervention.'}, status=403)
+            return JsonResponse({'error': 'You are not authorized to review this manuscript. Academic decisions are limited to assigned faculty or assigned faculty.'}, status=403)
 
         review_status = (request.data.get('status') or '').strip()
         comments = (request.data.get('comments') or '').strip()
@@ -1176,7 +1181,7 @@ class ManuscriptReviewView(APIView):
             'manuscript.review',
             target=manuscript,
             summary=f'Manuscript {review_status}.',
-            metadata={'status': review_status, 'reviewID': review.reviewID, 'exceptional': is_superadmin(user)},
+            metadata={'status': review_status, 'reviewID': review.reviewID},
             request=request,
         )
 
@@ -1266,16 +1271,16 @@ class FacultyApplicationReviewView(APIView):
         except (PanelApplication.DoesNotExist, ApplicationDefense.DoesNotExist):
             raise Http404('Application not found.')
 
-        if committee_decision and not (is_committee_chair_for(request.user, obj) or is_superadmin(request.user)):
-            return JsonResponse({'error': 'Only the assigned Committee Chairperson (or audited Superadmin intervention) can record a formal committee outcome.'}, status=403)
+        if committee_decision and not is_committee_chair_for(request.user, obj):
+            return JsonResponse({'error': 'Only the assigned Committee Chairperson can record a formal committee outcome.'}, status=403)
 
         if not can_review_application(request.user, obj):
-            return JsonResponse({'error': 'You are not authorized to review this application. Academic decisions are limited to assigned faculty or audited Superadmin intervention.'}, status=403)
+            return JsonResponse({'error': 'You are not authorized to review this application. Academic decisions are limited to assigned faculty.'}, status=403)
 
         from .services import committee_review_completeness
         completeness = committee_review_completeness(obj)
         is_chair = is_committee_chair_for(request.user, obj)
-        formal = bool(committee_decision or is_chair or is_superadmin(request.user))
+        formal = bool(committee_decision or is_chair)
 
         # Panel nomination decisions must follow the centralized workflow order:
         # Adviser review first, then Department Head final approval.
@@ -1285,8 +1290,7 @@ class FacultyApplicationReviewView(APIView):
             )
             try:
                 if not formal:
-                    # Non-formal review note only; do not mutate final workflow state.
-                    review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
+                    return JsonResponse({'error': 'Informal legacy reviews are disabled. Use the formal Adviser/Panel/Department Head workflow.'}, status=403)
                 else:
                     if review_status == 'approved':
                         # Final nomination approval is DH-only and requires adviser/invitation flow.
@@ -1300,13 +1304,23 @@ class FacultyApplicationReviewView(APIView):
             except WorkflowError as exc:
                 return JsonResponse({'error': exc.message, 'code': exc.code}, status=409 if exc.code in ('locked','conflict') else 403 if exc.code=='forbidden' else 400)
         else:
-            review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
+            # Defense decisions must go through the formal chain service
+            # (endorsement -> assigned panelist + signature -> DH -> Dean).
+            if not formal:
+                return JsonResponse({'error': 'Informal legacy reviews are disabled. Use the formal panel review workflow.'}, status=403)
+            from .workflow_services import WorkflowError, record_panel_decision
+            try:
+                review, obj = record_panel_decision(
+                    obj, request.user, review_status, comments=comments, reason=comments,
+                )
+            except WorkflowError as exc:
+                return JsonResponse({'error': exc.message, 'code': exc.code}, status=409 if exc.code in ('locked','conflict') else 403 if exc.code=='forbidden' else 400)
         log_audit(
             request.user,
             'application.committee_decision' if (committee_decision or is_chair) else 'application.review',
             target=obj,
             summary=f'Application {review_status}.' + (' (committee decision)' if committee_decision or is_chair else ''),
-            metadata={'type': app_type, 'status': review_status, 'reviewID': review.reviewID, 'committee_chair': is_chair, 'committee_decision': committee_decision or is_chair, 'exceptional': is_superadmin(request.user), 'completeness': completeness},
+            metadata={'type': app_type, 'status': review_status, 'reviewID': getattr(review, 'reviewID', getattr(review, 'approvalID', None)), 'committee_chair': is_chair, 'committee_decision': committee_decision or is_chair, 'completeness': completeness},
             request=request,
         )
         return JsonResponse({
@@ -1314,7 +1328,7 @@ class FacultyApplicationReviewView(APIView):
             'id': obj_id,
             'type': app_type,
             'status': review_status,
-            'reviewID': review.reviewID,
+            'reviewID': getattr(review, 'reviewID', getattr(review, 'approvalID', None)),
             'committee_decision': committee_decision or is_chair,
             'completeness': completeness,
         }, status=200)
@@ -1322,19 +1336,13 @@ class FacultyApplicationReviewView(APIView):
 
 # Utility Views
 class AuditLogListView(APIView):
-    """Audit trail. Superadmin: full access. Admin: limited academic/operational visibility."""
+    """Audit trail. Consolidated Admin has full monitoring visibility."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
         if not can_administer_academics(request.user):
             return JsonResponse({'error': 'Not authorized.'}, status=403)
         qs = AuditLog.objects.select_related('actor').all()
-        if is_research_admin(request.user) and not is_superadmin(request.user):
-            allowed_prefixes = ('user.', 'faculty.', 'manuscript.', 'application.', 'repository.')
-            q = Q()
-            for p in allowed_prefixes:
-                q |= Q(action__startswith=p)
-            qs = qs.filter(q)
         action = (request.GET.get('action') or '').strip()
         if action:
             qs = qs.filter(action__icontains=action)
@@ -1445,7 +1453,7 @@ class AccountImportView(APIView):
     def post(self, request, *args, **kwargs):
         from .services import can_import_accounts
         if not can_import_accounts(request.user):
-            return JsonResponse({'error': 'Only a Superadmin may import accounts.'}, status=403)
+            return JsonResponse({'error': 'Only an Admin may import accounts.'}, status=403)
 
         action = (request.data.get('action') or 'preview').strip().lower()
         upload = request.FILES.get('file')
@@ -1507,19 +1515,20 @@ class AccountImportView(APIView):
 class ListUsersView(APIView):
     """Account administration with department-scoped Department Heads.
 
-    Superadmin keeps full control (including privileged roles). Admin may view
-    accounts and make basic profile edits, but routine department account
-    creation/editing belongs to the Department Head and is limited to that
-    department's student/faculty accounts.
+    The consolidated Admin role keeps full account-administration control
+    (including privileged role assignment as a system-management act);
+    Admin has no academic approval authority. Department Heads may manage
+    only their own department's student/panel accounts and can never grant
+    privileged roles. The removed Superadmin role cannot be granted.
     """
     permission_classes = [IsAuthenticated]
 
-    VALID_TYPES = ('student', 'panel', 'department_head', 'dean', 'admin', 'superadmin')
+    VALID_TYPES = ('student', 'panel', 'department_head', 'dean', 'admin')
     DEPARTMENT_TYPES = ('student', 'panel')
-    # Privileged roles can only be granted by a Superadmin. In particular,
+    # Privileged roles can only be granted by an Admin. In particular,
     # 'dean' (final defense approver) can never be self-assigned by a
-    # Department Head or an ordinary Admin through account management.
-    PRIVILEGED_TYPES = ('superadmin', 'admin', 'department_head', 'dean')
+    # Department Head through account management.
+    PRIVILEGED_TYPES = ('admin', 'department_head', 'dean')
     ROLE_FIELDS = {
         'account_type', 'department', 'is_staff', 'is_superuser', 'is_dean',
         'is_headdept', 'is_department_head', 'is_faculty', 'is_student',
@@ -1527,13 +1536,14 @@ class ListUsersView(APIView):
     }
 
     def _is_root(self, user):
-        return is_superadmin(user)
+        # Consolidated Admin (legacy superuser/staff accounts included).
+        return is_admin(user)
 
     def _is_head(self, user):
         return is_department_head(user)
 
     def _is_admin(self, user):
-        return is_research_admin(user)
+        return is_admin(user)
 
     def _raw_department(self, user):
         raw = (getattr(user, 'department', '') or '').strip()
@@ -1591,8 +1601,10 @@ class ListUsersView(APIView):
     def _apply_account_type(self, user, account_type):
         account_type = normalize_account_type(account_type)
         user.account_type = account_type
-        user.is_staff = account_type in ('admin', 'superadmin')
-        user.is_superuser = account_type == 'superadmin'
+        user.is_staff = account_type == 'admin'
+        # The removed Superadmin role is never granted; no account created
+        # here receives Django superuser status.
+        user.is_superuser = False
         is_head = account_type == 'department_head'
         user.is_department_head = is_head
         user.is_headdept = is_head
@@ -1600,7 +1612,7 @@ class ListUsersView(APIView):
         user.is_student = account_type == 'student'
         # Dean is a canonical final-approver role: keep the legacy flag in
         # sync so both account_type='dean' and is_dean=True checks pass.
-        # (Callers must already have restricted this to Superadmins.)
+        # (Callers must already have restricted this to Admins.)
         user.is_dean = account_type == 'dean'
 
     def get(self, request, *args, **kwargs):
@@ -1639,7 +1651,7 @@ class ListUsersView(APIView):
     def post(self, request, *args, **kwargs):
         actor = request.user
         if not can_create_department_accounts(actor):
-            return JsonResponse({'error': 'Only a Superadmin or Department Head may create accounts.'}, status=403)
+            return JsonResponse({'error': 'Only an Admin or Department Head may create accounts.'}, status=403)
         root = self._is_root(actor)
         head = self._is_head(actor)
         data = request.data
@@ -1658,15 +1670,16 @@ class ListUsersView(APIView):
         elif not activation_required:
             return JsonResponse({'error': 'A password is required when the activation email is disabled.'}, status=400)
 
-        account_type = normalize_account_type(data.get('account_type') or 'student')
+        raw_account_type = (data.get('account_type') or 'student').strip().lower()
+        if raw_account_type == 'superadmin':
+            return JsonResponse({'error': 'The Superadmin role was removed. Create an Admin account instead.'}, status=403)
+        account_type = normalize_account_type(raw_account_type)
         if account_type not in self.VALID_TYPES:
             return JsonResponse({'error': 'Invalid account type.'}, status=400)
-        if account_type == 'superadmin':
-            return JsonResponse({'error': 'Superadmin accounts cannot be created here.'}, status=403)
         if account_type == 'dean' and not root:
-            return JsonResponse({'error': 'Only a Superadmin may create Dean accounts.'}, status=403)
+            return JsonResponse({'error': 'Only an Admin may create Dean accounts.'}, status=403)
         if not root and account_type in self.PRIVILEGED_TYPES:
-            return JsonResponse({'error': 'Department Heads cannot create Admin, Superadmin, Department Head or Dean accounts.'}, status=403)
+            return JsonResponse({'error': 'Department Heads cannot create Admin, Department Head or Dean accounts.'}, status=403)
         if not root and account_type not in self.DEPARTMENT_TYPES:
             return JsonResponse({'error': 'Invalid department account type.'}, status=403)
 
@@ -1751,24 +1764,25 @@ class ListUsersView(APIView):
                 return JsonResponse({'error': 'Role flags cannot be set directly.', 'fields': legacy_fields}, status=403)
 
         if 'account_type' in data:
-            account_type = normalize_account_type(data.get('account_type'))
+            raw_account_type = (data.get('account_type') or '').strip().lower()
+            if raw_account_type == 'superadmin':
+                return JsonResponse({'error': 'The Superadmin role was removed and cannot be granted.'}, status=403)
+            account_type = normalize_account_type(raw_account_type)
             if account_type not in self.VALID_TYPES:
                 return JsonResponse({'error': 'Invalid account type.'}, status=400)
-            if account_type == 'superadmin':
-                return JsonResponse({'error': 'Superadmin access cannot be granted from account management.'}, status=403)
             if account_type == 'dean' and not root:
-                return JsonResponse({'error': 'Only a Superadmin may assign Dean access.'}, status=403)
+                return JsonResponse({'error': 'Only an Admin may assign Dean access.'}, status=403)
             if not root and account_type in self.PRIVILEGED_TYPES:
-                return JsonResponse({'error': 'You cannot grant Admin, Superadmin, Department Head or Dean access.'}, status=403)
+                return JsonResponse({'error': 'You cannot grant Admin, Department Head or Dean access.'}, status=403)
             if head and account_type not in self.DEPARTMENT_TYPES:
                 return JsonResponse({'error': 'Department Heads may only manage student and faculty accounts.'}, status=403)
             self._apply_account_type(user, account_type)
         elif root:
-            # Legacy boolean payloads remain supported for Superadmin only.
+            # Legacy boolean payloads remain supported for Admin only.
             legacy_fields = {'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_department_head', 'is_faculty', 'is_student'}
             if legacy_fields.intersection(data.keys()):
                 if bool(data.get('is_superuser')) and not user.is_superuser:
-                    return JsonResponse({'error': 'Superadmin access cannot be granted from account management.'}, status=403)
+                    return JsonResponse({'error': 'Superuser access cannot be granted from account management.'}, status=403)
                 user.is_staff = bool(data.get('is_staff', user.is_staff))
                 user.is_superuser = bool(data.get('is_superuser', user.is_superuser))
                 is_head = bool(data.get('is_department_head', data.get('is_headdept', user.is_department_head)))
@@ -1776,7 +1790,7 @@ class ListUsersView(APIView):
                 user.is_headdept = is_head
                 user.is_faculty = bool(data.get('is_faculty', user.is_faculty))
                 user.is_student = bool(data.get('is_student', user.is_student))
-                # Superadmin-only legacy path: preserve/set the Dean flag
+                # Admin-only legacy path: preserve/set the Dean flag
                 # explicitly instead of silently wiping an existing Dean.
                 user.is_dean = bool(data.get('is_dean', user.is_dean))
                 if user.is_superuser:
@@ -1814,7 +1828,7 @@ class ListUsersView(APIView):
     def delete(self, request, *args, **kwargs):
         actor = request.user
         if not (self._is_root(actor) or self._is_head(actor)):
-            return JsonResponse({'error': 'Only a Superadmin or Department Head may delete accounts.'}, status=403)
+            return JsonResponse({'error': 'Only an Admin or Department Head may delete accounts.'}, status=403)
         try:
             user = User.objects.get(userID=kwargs.get('userID'))
         except User.DoesNotExist:
@@ -1832,12 +1846,12 @@ class ListUsersView(APIView):
 
 
 class BulkDeleteAccountsView(APIView):
-    """Delete many accounts in one audited request (Superadmin only)."""
+    """Delete many accounts in one audited request (Admin only)."""
     permission_classes = [IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
-        if not is_superadmin(request.user):
-            return JsonResponse({'error': 'Only a Superadmin may delete accounts.'}, status=403)
+        if not is_admin(request.user):
+            return JsonResponse({'error': 'Only an Admin may delete accounts.'}, status=403)
 
         raw_ids = request.data.get('userIDs')
         if not isinstance(raw_ids, list) or not raw_ids:
@@ -1891,12 +1905,12 @@ class BulkDeleteAccountsView(APIView):
 
 
 class UserActivationView(APIView):
-    """Resend an activation link to an inactive account (Superadmin only)."""
+    """Resend an activation link to an inactive account (Admin only)."""
     permission_classes = [IsAuthenticated]
 
     def post(self, request, userID, *args, **kwargs):
-        if not is_superadmin(request.user):
-            return JsonResponse({'error': 'Only a Superadmin may resend activation links.'}, status=403)
+        if not is_admin(request.user):
+            return JsonResponse({'error': 'Only an Admin may resend activation links.'}, status=403)
         try:
             user = User.objects.get(userID=userID)
         except User.DoesNotExist:
@@ -1917,14 +1931,34 @@ class UserActivationView(APIView):
 
 
 class SubmissionReviewViewSet(viewsets.ModelViewSet):
+    """Legacy review records are read-only history.
+
+    Academic decisions must go through the formal workflow services;
+    direct writes here previously bypassed sequencing and are disabled.
+    """
     queryset = SubmissionReview.objects.all()
     serializer_class = SubmissionReviewSerializer
 
     def get_permissions(self):
-        # Reviews are the audit trail for approvals: writes are admin-only.
         if self.action in ['list', 'retrieve']:
             return [IsAuthenticated()]
         return [IsAdminUser()]
+
+    def _disabled(self, request, *args, **kwargs):
+        return JsonResponse({
+            'error': 'Legacy review administration is disabled. Record decisions through the formal RKIVE workflow.'
+        }, status=403)
+
+    create = _disabled
+    update = _disabled
+    partial_update = _disabled
+    destroy = _disabled
+
+    def get_queryset(self):
+        user = self.request.user
+        if is_admin(user) or is_department_head(user):
+            return SubmissionReview.objects.all()
+        return SubmissionReview.objects.filter(reviewer=user)
 
 class ContentTypeViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = ContentType.objects.all()

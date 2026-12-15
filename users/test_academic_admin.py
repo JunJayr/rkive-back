@@ -27,7 +27,8 @@ class RoleNormalizationTests(SimpleTestCase):
             'department_head': 'department_head',
             'headdept': 'department_head',
             'admin': 'admin',
-            'superadmin': 'superadmin',
+            # Former Superadmin role consolidated into Admin.
+            'superadmin': 'admin',
         }
         for value, role in expected.items():
             with self.subTest(value=value):
@@ -64,11 +65,13 @@ class AccountAdministrationTests(WorkflowTestBase):
             'activation_required': False,
         }
 
-    def test_admin_and_student_cannot_create_accounts(self):
+    def test_admin_can_create_accounts_student_cannot(self):
+        # Consolidated Admin manages accounts (system administration only;
+        # this grants no academic approval authority).
         response = self._create_account(
             self.admin, self._password_payload('admin-created@example.com')
         )
-        self.assertEqual(response.status_code, 403, _body(response))
+        self.assertEqual(response.status_code, 201, _body(response))
 
         response = self._create_account(
             self.student, self._password_payload('student-created@example.com')

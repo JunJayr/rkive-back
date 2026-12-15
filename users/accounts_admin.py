@@ -11,7 +11,7 @@ from django.db import IntegrityError, transaction
 
 from .models import Department, UserAccount
 from .services import (
-    ACCOUNT_TYPE_LABELS, ACCOUNT_TYPES, ensure_faculty_profile, is_superadmin,
+    ACCOUNT_TYPE_LABELS, ACCOUNT_TYPES, ensure_faculty_profile, is_admin,
     log_audit, normalize_account_type,
 )
 from .workflow_services import is_department_head
@@ -91,7 +91,7 @@ def validate_rows(rows, actor):
     db_emails = {
         email.casefold() for email in UserAccount.objects.values_list('email', flat=True)
     }
-    actor_is_root = is_superadmin(actor)
+    actor_is_root = is_admin(actor)
     actor_is_head = is_department_head(actor)
     own_department = _clean(getattr(actor, 'department', ''))
     results = []
@@ -111,11 +111,11 @@ def validate_rows(rows, actor):
             errors.append('A valid email is required.')
         if not role:
             errors.append(f'account_type must be one of: {", ".join(ACCOUNT_TYPES)}.')
-        if role == 'superadmin':
-            errors.append('Superadmin accounts cannot be created through account creation or CSV import.')
+        if _clean(row.get('account_type')).casefold() == 'superadmin':
+            errors.append('The Superadmin role was removed and cannot be created through account creation or CSV import.')
         if role and not actor_is_root:
-            if role in {'admin', 'superadmin', 'department_head'}:
-                errors.append('Only a Superadmin may assign elevated account roles.')
+            if role in {'admin', 'department_head'}:
+                errors.append('Only an Admin may assign elevated account roles.')
             if actor_is_head and role not in {'student', 'panel'}:
                 errors.append('Department Heads may only import Students and Panel / Advisers.')
         if role == 'department_head' and not programs and not department:
@@ -161,8 +161,8 @@ def validate_rows(rows, actor):
 
 def _set_role(user, role):
     user.account_type = role
-    user.is_staff = role in {'admin', 'superadmin'}
-    user.is_superuser = role == 'superadmin'
+    user.is_staff = role == 'admin'
+    user.is_superuser = False
     is_head = role == 'department_head'
     user.is_department_head = is_head
     user.is_headdept = is_head

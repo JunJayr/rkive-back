@@ -14,13 +14,15 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
     from those flags by migrations (legacy data may predate newer roles).
     """
 
+    # Exactly five canonical roles. The former Superadmin role was
+    # consolidated into Admin (see migration 0014); 'superadmin' values in
+    # legacy rows normalize to 'admin' in services.normalize_account_type.
     ROLE_CHOICES = [
         ('student', 'Student'),
         ('panel', 'Panel / Adviser'),
         ('department_head', 'Department Head'),
         ('dean', 'Dean'),
         ('admin', 'Admin'),
-        ('superadmin', 'Superadmin'),
     ]
 
     userID = models.AutoField(primary_key=True)
@@ -73,6 +75,14 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
         related_name='registration_advisees',
         help_text="Assigned adviser selected during student academic registration.",
     )
+    # Explicit, auditable grandfathering for legitimate pre-existing student
+    # accounts only. Never set automatically for newly created accounts;
+    # draft status alone is not proof of eligibility (migration 0014).
+    registration_legacy_exempt = models.BooleanField(
+        default=False, db_index=True,
+        help_text="Grandfathered legacy student: registration gate waived for historical records.",
+    )
+    registration_attempts = models.PositiveIntegerField(default=0)
 
     objects = UserAccountManager()
 

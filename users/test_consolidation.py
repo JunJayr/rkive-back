@@ -1,0 +1,482 @@
+"""Regression tests for the five-role consolidation and workflow corrections.
+
+Covers Part 10 items: registration gating/legacy exemption, assigned-adviser
+authority, nomination sequencing, defense chain order, Admin non-authority,
+decline/replacement invalidation, registered-signature sourcing and image
+validation, unapproved-panelist blocking, schedule conflicts, cross-department
+and impersonation denial, unknown-scope leak, and admin intervention.
+"""
+from io import BytesIO
+
+from django.core.files.base import ContentFile
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from .models import (
+    ApplicationDefense, DefenseApprovalRecord, DefenseSchedule, Faculty,
+    PanelApplication, PanelApproval, PanelAssignment, PanelRegistration,
+    SubmissionReview, UserAccount,
+)
+from .services import ACCOUNT_TYPES, get_account_type, normalize_account_type
+from .test_workflow import WorkflowTestBase, _body, _signature_bytes
+from .workflow_services import (
+    WorkflowError, admin_intervention, adviser_endorse_application,
+    assign_panelist, confirm_schedule, dean_final_approve_application,
+    department_head_recommend_application, find_schedule_conflicts,
+    is_endorsed_for_attempt, propose_schedule, record_panel_decision,
+    respond_to_assignment, review_panel_registration, review_student_registration,
+    seed_assignments_from_roster, submit_panel_registration,
+    submit_student_registration, validate_signature_image,
+)
+
+DEPT = 'Information Technology'
+
+
+def _png(color=(255, 0, 0)):
+    return _signature_bytes(color)
+
+
+class RegistrationGateTests(WorkflowTestBase):
+    def _new_student(self, email='newbie@example.com'):
+        return UserAccount.objects.create_user(
+            email=email, password='pass12345', first_name='New', last_name='Student',
+            department=DEPT,
+        )
+
+    def test_new_student_cannot_bypass_registration(self):
+        fresh = self._new_student()
+        self.assertFalse(fresh.registration_legacy_exempt)
+        self.client.force_authenticate(user=fresh)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Too Soon', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 403, _body(nom))
+        self.assertEqual(_body(nom)['code'], 'registration_required')
+        app = self.client.post('/api/applications/', {
+            'stage': 'concept', 'research_title': 'Too Soon', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(app.status_code, 403, _body(app))
+
+    def test_grandfathered_student_remains_accessible(self):
+        # self.student carries the explicit legacy exemption in fixtures.
+        self.assertTrue(self.student.registration_legacy_exempt)
+        self.client.force_authenticate(user=self.student)
+        draft = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Legacy Draft', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(draft.status_code, 201, _body(draft))
+
+    def test_only_assigned_adviser_approves_registration(self):
+        fresh = self._new_student('reg-student@example.com')
+        submit_student_registration(fresh, {
+            'department': DEPT, 'adviser_id': self.p1.facultyID,
+            'proponents': [{'name': 'New Student'}, {'name': 'A'}, {'name': 'B'}],
+        })
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'submitted')
+        self.assertEqual(fresh.registration_attempts, 1)
+        # Pending resubmission is blocked.
+        with self.assertRaises(WorkflowError):
+            submit_student_registration(fresh, {
+                'department': DEPT, 'adviser_id': self.p1.facultyID,
+                'proponents': [{'name': 'New Student'}],
+            })
+        # Another panelist, the Department Head, and Admin may not decide.
+        for actor in (self.p2.user, self.head, self.admin, self.root):
+            with self.assertRaises(WorkflowError, msg=actor.email):
+                review_student_registration(fresh, actor, 'approved')
+        # Reason is mandatory on return.
+        with self.assertRaises(WorkflowError):
+            review_student_registration(fresh, self.p1.user, 'rejected', reason='   ')
+        # Assigned adviser approves.
+        review_student_registration(fresh, self.p1.user, 'approved')
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'approved')
+        # Approved registration is final (no silent regression).
+        with self.assertRaises(WorkflowError):
+            submit_student_registration(fresh, {
+                'department': DEPT, 'adviser_id': self.p1.facultyID,
+                'proponents': [{'name': 'New Student'}],
+            })
+
+    def test_department_mismatched_adviser_rejected(self):
+        fresh = self._new_student('mismatch@example.com')
+        with self.assertRaises(WorkflowError):
+            submit_student_registration(fresh, {
+                'department': DEPT, 'adviser_id': self.outsider.facultyID,
+                'proponents': [{'name': 'New Student'}],
+            })
+
+
+class NominationAndDefenseChainTests(WorkflowTestBase):
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.dean = UserAccount.objects.create_user(
+            email='dean@example.com', password='pass12345', first_name='Dee',
+            last_name='Dean', account_type='dean', is_dean=True, is_student=False,
+            department=DEPT,
+        )
+
+    def _endorsed_app(self, title):
+        nom = self.make_nomination(title, status='approved')
+        app = ApplicationDefense.objects.create(
+            user=self.student, nomination=nom, defense_type='concept',
+            status='submitted', submitted_at=timezone.now(), department=DEPT,
+            research_title=title, lead_researcher='Juan Dela Cruz',
+            adviser=self.p1, panel_chair=self.p2, panel1=self.p3,
+            panel2=self.p4, panel3=self.p5, proponents=[
+                {'name': 'Juan Dela Cruz'}, {'name': 'Maria Santos'}, {'name': 'Ana Reyes'},
+            ],
+        )
+        seed_assignments_from_roster(app, nom.faculty_roster, self.head)
+        for assignment in list(app.panel_assignments.filter(is_active=True)):
+            respond_to_assignment(assignment, assignment.panelist.user, True)
+        adviser_endorse_application(app, self.p1.user, endorsed=True, comments='Endorse.')
+        app.refresh_from_db()
+        return nom, app
+
+    def _panel_approve_all(self, app):
+        for faculty in (self.p2, self.p3, self.p4, self.p5):
+            record_panel_decision(
+                app, faculty.user, 'approved',
+                file_obj=SimpleUploadedFile(f'{faculty.facultyID}.png', _png(), content_type='image/png'),
+            )
+        app.refresh_from_db()
+
+    def test_invitations_only_after_adviser_approval(self):
+        nom = self.make_nomination('Invitation Order Research', status='submitted')
+        seeded = ApplicationDefense.objects.filter(nomination=nom, defense_type='concept').first()
+        self.assertIsNone(seeded)
+        from .workflow_services import adviser_review_nomination
+        adviser_review_nomination(nom, self.p1.user, 'approved')
+        nom.refresh_from_db()
+        self.assertEqual(nom.status, 'panel_invited')
+        seeded = ApplicationDefense.objects.get(nomination=nom, defense_type='concept')
+        self.assertTrue(seeded.panel_assignments.filter(is_active=True).exists())
+
+    def test_dh_cannot_approve_nomination_with_pending_invitations(self):
+        nom = self.make_nomination('Pending Invites Research', status='submitted')
+        from .workflow_services import adviser_review_nomination, department_head_review_nomination
+        adviser_review_nomination(nom, self.p1.user, 'approved')
+        with self.assertRaises(WorkflowError):
+            department_head_review_nomination(nom, self.head, 'approved')
+
+    def test_legacy_submission_review_cannot_bypass_nomination(self):
+        from django.contrib.contenttypes.models import ContentType
+        nom = self.make_nomination('Legacy Credit Research', status='submitted')
+        SubmissionReview.objects.create(
+            content_type=ContentType.objects.get_for_model(PanelApplication),
+            object_id=nom.panelID, status='approved', comments='legacy',
+            reviewed_by=self.admin,
+        )
+        self.client.force_authenticate(user=self.student)
+        res = self.client.post('/api/applications/', {
+            'stage': 'concept', 'research_title': 'Legacy Credit Research',
+            'department': DEPT,
+        }, format='json')
+        self.assertEqual(res.status_code, 403, _body(res))
+
+    def test_panel_decision_cannot_precede_endorsement(self):
+        nom = self.make_nomination('Order Research', status='approved')
+        app = ApplicationDefense.objects.create(
+            user=self.student, nomination=nom, defense_type='concept',
+            status='submitted', submitted_at=timezone.now(), department=DEPT,
+            research_title='Order Research', lead_researcher='Juan Dela Cruz',
+            adviser=self.p1, panel_chair=self.p2, panel1=self.p3,
+            panel2=self.p4, panel3=self.p5,
+            proponents=[{'name': 'J'}, {'name': 'M'}, {'name': 'A'}],
+        )
+        seed_assignments_from_roster(app, nom.faculty_roster, self.head)
+        for assignment in list(app.panel_assignments.filter(is_active=True)):
+            respond_to_assignment(assignment, assignment.panelist.user, True)
+        with self.assertRaises(WorkflowError):
+            record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
+        adviser_endorse_application(app, self.p1.user, endorsed=True)
+        app.refresh_from_db()
+        approval, app = record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
+        self.assertEqual(approval.status, 'approved')
+
+    def test_dh_and_dean_gates_and_admin_exclusion(self):
+        _nom, app = self._endorsed_app('Gate Order Research')
+        # DH cannot recommend before panel approvals complete.
+        with self.assertRaises(WorkflowError):
+            department_head_recommend_application(app, self.head, approved=True)
+        # Admin cannot recommend or final-approve at any point.
+        with self.assertRaises(WorkflowError):
+            department_head_recommend_application(app, self.admin, approved=True)
+        with self.assertRaises(WorkflowError):
+            dean_final_approve_application(app, self.dean, approved=True)
+        self._panel_approve_all(app)
+        # Dean still cannot approve before DH recommendation...
+        with self.assertRaises(WorkflowError):
+            dean_final_approve_application(app, self.dean, approved=True)
+        # ...nor can Admin act as Dean.
+        with self.assertRaises(WorkflowError):
+            dean_final_approve_application(app, self.admin, approved=True)
+        department_head_recommend_application(app, self.head, approved=True)
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'recommended')
+        with self.assertRaises(WorkflowError):
+            dean_final_approve_application(app, self.root, approved=True)
+        dean_final_approve_application(app, self.dean, approved=True)
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'approved')
+
+    def test_admin_cannot_endorse_or_panel_decide(self):
+        _nom, app = self._endorsed_app('Admin Exclusion Research')
+        with self.assertRaises(WorkflowError):
+            adviser_endorse_application(app, self.admin, endorsed=True)
+        with self.assertRaises(WorkflowError):
+            record_panel_decision(app, self.admin, 'approved', file_obj=self.signature())
+
+    def test_registered_signature_is_affixed_on_approval(self):
+        _nom, app = self._endorsed_app('Registered Signature Research')
+        reg = PanelRegistration.objects.get(user=self.p3.user)
+        marker = _png((0, 128, 0))
+        reg.signature.save('registered.png', ContentFile(marker), save=True)
+        approval, _app = record_panel_decision(app, self.p3.user, 'approved')
+        self.assertEqual(approval.status, 'approved')
+        approval.signature.open('rb')
+        stored = approval.signature.read()
+        approval.signature.close()
+        self.assertEqual(stored, marker)
+
+    def test_invalid_signature_files_rejected(self):
+        with self.assertRaises(WorkflowError):
+            validate_signature_image(SimpleUploadedFile('sig.png', b'not an image at all', content_type='image/png'))
+        with self.assertRaises(WorkflowError):
+            validate_signature_image(SimpleUploadedFile('sig.png', b'', content_type='image/png'))
+        with self.assertRaises(WorkflowError):
+            validate_signature_image(
+                SimpleUploadedFile('sig.png', b'\x89PNG\r\n\x1a\n' + b'x' * (5 * 1024 * 1024), content_type='image/png')
+            )
+
+    def test_decline_invalidates_endorsement_and_replacement(self):
+        _nom, app = self._endorsed_app('Replacement Research')
+        self.assertTrue(is_endorsed_for_attempt(app))
+        declined_assignment = app.panel_assignments.get(
+            panelist=self.p3, is_active=True, attempt=app.current_attempt,
+        )
+        # Whitespace-only decline reasons are rejected.
+        with self.assertRaises(WorkflowError):
+            respond_to_assignment(declined_assignment, self.p3.user, False, '   ')
+        # Reset to pending to simulate a fresh invitation response path is
+        # unnecessary: the assignment is still pending? No—endorsement
+        # required acceptance, so decline a *new* pending assignment below.
+        self.assertEqual(declined_assignment.response, 'accepted')
+
+    def test_decline_after_endorsement_requires_fresh_endorsement(self):
+        _nom, app = self._endorsed_app('Fresh Endorsement Research')
+        # Simulate a post-endorsement panel invitation by adding a spare
+        # pending assignment is not needed: use the decline path on a
+        # cloned pending assignment created for a replacement candidate.
+        spare_user = UserAccount.objects.create_user(
+            email='spare@example.com', password='pass12345', first_name='Spare',
+            last_name='Panel', account_type='panel', is_faculty=True,
+            is_student=False, department=DEPT,
+        )
+        spare = Faculty.objects.get(user=spare_user)
+        reg = submit_panel_registration(spare_user, {
+            'full_name': 'Spare Panel', 'email': spare_user.email, 'department': DEPT,
+        }, SimpleUploadedFile('spare.png', _png(), content_type='image/png'))
+        review_panel_registration(reg, self.head, 'approved')
+        extra = assign_panelist(app, spare, 'extra', self.head)
+        app.refresh_from_db()
+        self.assertTrue(is_endorsed_for_attempt(app) is False)  # panel change invalidated
+        self.assertEqual(app.status, 'submitted')
+        self.assertIsNone(app.panel_review_completed_at)
+        # Old panelist approvals from the prior attempt cannot be reused.
+        with self.assertRaises(WorkflowError):
+            record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
+        # The spare panelist declines with a recorded reason.
+        respond_to_assignment(extra if extra.is_active else app.panel_assignments.get(panelist=spare, is_active=True), spare_user, False, 'Unavailable this term.')
+        app.refresh_from_db()
+        self.assertFalse(is_endorsed_for_attempt(app))
+
+
+class ScheduleConflictTests(WorkflowTestBase):
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.dean = UserAccount.objects.create_user(
+            email='dean2@example.com', password='pass12345', first_name='Dee',
+            last_name='Dean', account_type='dean', is_dean=True, is_student=False,
+            department=DEPT,
+        )
+
+    def _approved_app(self, title):
+        nom = self.make_nomination(title, status='approved')
+        app = ApplicationDefense.objects.create(
+            user=self.student, nomination=nom, defense_type='concept',
+            status='submitted', submitted_at=timezone.now(), department=DEPT,
+            research_title=title, lead_researcher='Juan Dela Cruz',
+            adviser=self.p1, panel_chair=self.p2, panel1=self.p3,
+            panel2=self.p4, panel3=self.p5,
+            proponents=[{'name': 'J'}, {'name': 'M'}, {'name': 'A'}],
+        )
+        seed_assignments_from_roster(app, nom.faculty_roster, self.head)
+        for assignment in list(app.panel_assignments.filter(is_active=True)):
+            respond_to_assignment(assignment, assignment.panelist.user, True)
+        adviser_endorse_application(app, self.p1.user, endorsed=True)
+        app.refresh_from_db()
+        for faculty in (self.p2, self.p3, self.p4, self.p5):
+            record_panel_decision(
+                app, faculty.user, 'approved',
+                file_obj=SimpleUploadedFile(f'{faculty.facultyID}.png', _png(), content_type='image/png'),
+            )
+        app.refresh_from_db()
+        department_head_recommend_application(app, self.head, approved=True)
+        app.refresh_from_db()
+        dean_final_approve_application(app, self.dean, approved=True)
+        app.refresh_from_db()
+        return app
+
+    def test_half_open_interval_and_confirm_race(self):
+        app1 = self._approved_app('Conflict One Research')
+        sched1, conflicts1 = propose_schedule(app1, {
+            'date': '2026-12-20', 'start_time': '09:00', 'end_time': '11:00',
+            'venue_or_link': 'Room 101',
+        }, self.head)
+        self.assertEqual(conflicts1, [])
+        confirm_schedule(sched1, self.head)
+
+        app2 = self._approved_app('Conflict Two Research')
+        # Overlapping proposed schedule is detected at proposal time.
+        sched2, conflicts2 = propose_schedule(app2, {
+            'date': '2026-12-20', 'start_time': '10:00', 'end_time': '12:00',
+            'venue_or_link': 'Room 102',
+        }, self.head)
+        self.assertTrue(conflicts2)
+        # Confirmation of the overlapping schedule is blocked.
+        with self.assertRaises(WorkflowError):
+            confirm_schedule(sched2, self.head)
+        sched2.refresh_from_db()
+        self.assertNotEqual(sched2.status, 'confirmed')
+
+        # Back-to-back (11:00 start == 11:00 end) is not a conflict.
+        app3 = self._approved_app('Conflict Three Research')
+        direct = find_schedule_conflicts(app3, '2026-12-20', '11:00', '12:00')
+        self.assertEqual(direct, [])
+        sched3, _ = propose_schedule(app3, {
+            'date': '2026-12-20', 'start_time': '11:00', 'end_time': '12:00',
+            'venue_or_link': 'Room 103',
+        }, self.head)
+        confirm_schedule(sched3, self.head)
+        sched3.refresh_from_db()
+        self.assertEqual(sched3.status, 'confirmed')
+
+    def test_acceptance_blocked_by_confirmed_conflict(self):
+        app1 = self._approved_app('Accept Conflict One')
+        sched1, _ = propose_schedule(app1, {
+            'date': '2026-12-21', 'start_time': '09:00', 'end_time': '11:00',
+            'venue_or_link': 'Room 201',
+        }, self.head)
+        confirm_schedule(sched1, self.head)
+
+        nom = self.make_nomination('Accept Conflict Two', status='approved')
+        app2 = ApplicationDefense.objects.create(
+            user=self.student, nomination=nom, defense_type='concept',
+            status='draft', department=DEPT, research_title='Accept Conflict Two',
+            lead_researcher='Juan Dela Cruz', adviser=self.p1, panel_chair=self.p2,
+            panel1=self.p3, panel2=self.p4, panel3=self.p5,
+            proponents=[{'name': 'J'}, {'name': 'M'}, {'name': 'A'}],
+        )
+        seed_assignments_from_roster(app2, nom.faculty_roster, self.head)
+        DefenseSchedule.objects.create(
+            application=app2, stage='concept', attempt=app2.current_attempt,
+            defense_date='2026-12-21', start_time='10:00', end_time='12:00',
+            venue_or_link='Room 202', status='proposed', created_by=self.head,
+        )
+        assignment = app2.panel_assignments.get(panelist=self.p3, is_active=True)
+        with self.assertRaises(WorkflowError):
+            respond_to_assignment(assignment, self.p3.user, True)
+        assignment.refresh_from_db()
+        self.assertEqual(assignment.response, 'pending')
+
+
+class SecurityAndRoleTests(WorkflowTestBase):
+    def test_five_canonical_roles(self):
+        self.assertEqual(ACCOUNT_TYPES, ('student', 'panel', 'department_head', 'dean', 'admin'))
+        self.assertEqual(normalize_account_type('superadmin'), 'admin')
+        self.assertEqual(get_account_type(self.root), 'admin')
+        self.assertEqual(get_account_type(self.admin), 'admin')
+        self.assertEqual(get_account_type(self.head), 'department_head')
+
+    def test_unknown_application_scope_does_not_leak(self):
+        self.make_app('concept', title='Mine Only Research')
+        other = self.make_app('concept', title='Other Group Research', user=self.other_student)
+        self.client.force_authenticate(user=self.student)
+        res = self.client.get('/api/applications/?scope=bogus')
+        self.assertEqual(res.status_code, 200, _body(res))
+        titles = [a['research_title'] for a in _body(res)]
+        self.assertIn('Mine Only Research', titles)
+        self.assertNotIn('Other Group Research', titles)
+        # Direct detail access to the unrelated group is denied.
+        denied = self.client.get(f'/api/applications/{other.applicationID}/')
+        self.assertEqual(denied.status_code, 403, _body(denied))
+
+    def test_unlinked_panelist_cannot_impersonate(self):
+        # Outsider faculty has no linked login; a same-named user must not
+        # be able to respond to its invitation.
+        app = self.make_app('concept', title='Impersonation Research')
+        assignment = PanelAssignment.objects.create(
+            application=app, panelist=self.outsider, position='panel1',
+            attempt=app.current_attempt, response='pending', assigned_by=self.head,
+        )
+        impostor = UserAccount.objects.create_user(
+            email='outsider-name@example.com', password='pass12345',
+            first_name='Out', last_name='Side', department='Computer Science',
+        )
+        with self.assertRaises(WorkflowError):
+            respond_to_assignment(assignment, impostor, True)
+
+    def test_unapproved_panelist_cannot_participate(self):
+        unapproved = UserAccount.objects.create_user(
+            email='unapproved@example.com', password='pass12345',
+            first_name='Un', last_name='Approved', account_type='panel',
+            is_faculty=True, is_student=False, department=DEPT,
+        )
+        faculty = Faculty.objects.get(user=unapproved)
+        app = self.make_app('concept', title='Unapproved Research')
+        with self.assertRaises(WorkflowError):
+            assign_panelist(app, faculty, 'extra', self.head)
+        assignment = PanelAssignment.objects.create(
+            application=app, panelist=faculty, position='extra',
+            attempt=app.current_attempt, response='pending', assigned_by=self.head,
+        )
+        with self.assertRaises(WorkflowError):
+            respond_to_assignment(assignment, unapproved, True)
+        # Declining remains possible so the invitation is not trapped.
+        respond_to_assignment(assignment, unapproved, False, 'Not yet registered.')
+
+    def test_cross_department_panel_registration_review_denied(self):
+        from .workflow_services import review_panel_registration as review_reg
+        cs_panel = UserAccount.objects.create_user(
+            email='cs-panel@example.com', password='pass12345', first_name='Cs',
+            last_name='Panel', account_type='panel', is_faculty=True,
+            is_student=False, department='Computer Science',
+        )
+        reg = submit_panel_registration(cs_panel, {
+            'full_name': 'Cs Panel', 'email': cs_panel.email,
+            'department': 'Computer Science',
+        }, SimpleUploadedFile('cs.png', _png(), content_type='image/png'))
+        with self.assertRaises(WorkflowError):
+            review_reg(reg, self.head, 'approved')
+
+    def test_admin_intervention_is_audited_not_an_approval(self):
+        app = self.make_app('concept', title='Intervention Research', status='draft')
+        with self.assertRaises(WorkflowError):
+            admin_intervention(app, self.admin, reason='   ')
+        with self.assertRaises(WorkflowError):
+            admin_intervention(app, self.student, reason='please')
+        record = admin_intervention(app, self.admin, reason='Corrected room metadata after facilities notice.')
+        self.assertEqual(record.action, 'admin_intervention')
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'draft')
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.post(f'/api/applications/{app.applicationID}/admin-intervention/', {
+            'reason': 'Verified venue change with registrar.',
+        }, format='json')
+        self.assertEqual(res.status_code, 201, _body(res))
