@@ -45,8 +45,8 @@ from .serializers import *  # noqa: F401,F403
 from .serializers import AuditLogSerializer
 from .workflow import get_workflow_config
 from .workflow_services import (
-    approved_stages, can_create_department_accounts, is_department_head,
-    stage_of, user_department,
+    approved_stages, can_create_department_accounts, departments_match,
+    is_department_head, stage_of, user_department,
 )
 from .services import (
     REVIEW_DECISIONS,
@@ -1552,19 +1552,46 @@ class ListUsersView(APIView):
         faculty = get_faculty_profile(user)
         return (getattr(faculty, 'department', '') or '').strip()
 
+    def _department_values(self, user):
+        values = []
+        direct = (getattr(user, 'department', '') or '').strip()
+        if direct:
+            values.append(direct)
+        faculty = get_faculty_profile(user)
+        faculty_department = (getattr(faculty, 'department', '') or '').strip()
+        if faculty_department:
+            values.append(faculty_department)
+        return values
+
     def _in_scope(self, actor, target):
         own = user_department(actor)
         if not own:
             return False
-        target_departments = set()
-        direct = (getattr(target, 'department', '') or '').strip()
-        if direct:
-            target_departments.add(direct.casefold())
-        faculty = get_faculty_profile(target)
-        faculty_department = (getattr(faculty, 'department', '') or '').strip()
-        if faculty_department:
-            target_departments.add(faculty_department.casefold())
-        return own in target_departments
+        departments = list(Department.objects.all())
+        return any(
+            departments_match(own, value, departments)
+            for value in self._department_values(target)
+        )
+
+    def _validate_department(self, department):
+        """Reject departments that match no Department record, when records exist.
+
+        Matching is canonical (name, code, or legacy program code such as
+        ``BSIT`` for Information Technology), so stored legacy labels remain
+        valid. When no Department records exist (legacy/test databases) the
+        historical free-text behaviour is preserved.
+        """
+        if not (department or '').strip():
+            return None
+        departments = list(Department.objects.all())
+        if not departments:
+            return None
+        if any(departments_match(department, record.name, departments) for record in departments):
+            return None
+        return JsonResponse(
+            {'error': 'Department does not match an existing department record.'},
+            status=400,
+        )
 
     @staticmethod
     def _is_privileged(target):
@@ -1596,6 +1623,10 @@ class ListUsersView(APIView):
             'role': get_account_type(user),
             'program_scope': getattr(user, 'program_scope', None) or [],
             'role_needs_review': bool(getattr(user, 'role_needs_review', False)),
+            # Academic registration state, shown separately from the
+            # activation (is_active) status in the account directory.
+            'registration_status': getattr(user, 'registration_status', '') or 'draft',
+            'registration_legacy_exempt': bool(getattr(user, 'registration_legacy_exempt', False)),
         }
 
     def _apply_account_type(self, user, account_type):
@@ -1619,14 +1650,8 @@ class ListUsersView(APIView):
         actor = request.user
         if not (self._is_root(actor) or self._is_admin(actor) or self._is_head(actor)):
             return JsonResponse({'error': 'Not authorized.'}, status=403)
-        users = User.objects.all().order_by('userID')
-        if self._is_head(actor):
-            if not user_department(actor):
-                return JsonResponse({'error': 'No department is assigned to your account.'}, status=403)
-            users = users.filter(
-                Q(department__iexact=self._raw_department(actor))
-                | Q(faculty_profile__department__iexact=self._raw_department(actor))
-            ).distinct()
+        departments = list(Department.objects.all())
+        users = User.objects.select_related('faculty_profile').order_by('userID')
 
         query = (request.GET.get('search') or '').strip()
         if query:
@@ -1634,18 +1659,43 @@ class ListUsersView(APIView):
                 Q(first_name__icontains=query) | Q(last_name__icontains=query)
                 | Q(email__icontains=query)
             )
-        role = normalize_account_type(request.GET.get('role') or request.GET.get('account_type'))
-        if role:
-            users = users.filter(account_type=role)
-        department = (request.GET.get('department') or '').strip()
-        if department:
-            users = users.filter(Q(department__iexact=department) | Q(faculty_profile__department__iexact=department))
         program = (request.GET.get('program') or '').strip()
         if program:
             users = users.filter(program_scope__icontains=program)
         status = (request.GET.get('status') or '').strip().lower()
         if status in ('active', 'inactive'):
             users = users.filter(is_active=(status == 'active'))
+        users = list(users.distinct())
+
+        if self._is_head(actor):
+            if not user_department(actor):
+                return JsonResponse({'error': 'No department is assigned to your account.'}, status=403)
+            own_department = self._raw_department(actor)
+            users = [
+                user for user in users
+                if any(
+                    departments_match(own_department, value, departments)
+                    for value in self._department_values(user)
+                )
+            ]
+        # Role filtering uses the canonical role resolution (stored type
+        # wins, legacy flags resolve default student records), so legacy
+        # flag-only panel/admin accounts are not missed by exact stored
+        # account_type matching.
+        role = normalize_account_type(request.GET.get('role') or request.GET.get('account_type'))
+        if role:
+            users = [user for user in users if get_account_type(user) == role]
+        # Department filtering is canonical too: a stored legacy code such
+        # as BSIT matches the Information Technology department filter.
+        department = (request.GET.get('department') or '').strip()
+        if department:
+            users = [
+                user for user in users
+                if any(
+                    departments_match(department, value, departments)
+                    for value in self._department_values(user)
+                )
+            ]
         return Response([self._serialize(u) for u in users])
 
     def post(self, request, *args, **kwargs):
@@ -1684,15 +1734,19 @@ class ListUsersView(APIView):
             return JsonResponse({'error': 'Invalid department account type.'}, status=403)
 
         department = (data.get('department') or '').strip()
+        department_records = list(Department.objects.all())
         if head:
             own_department = self._raw_department(actor)
             if not own_department:
                 return JsonResponse({'error': 'No department is assigned to your account.'}, status=403)
-            if department and department.casefold() != own_department.casefold():
+            if department and not departments_match(department, own_department, department_records):
                 return JsonResponse({'error': 'You may only create accounts in your own department.'}, status=403)
-            department = own_department
+            department = department or own_department
         elif not root:
             return JsonResponse({'error': 'Not authorized to create accounts.'}, status=403)
+        invalid_department = self._validate_department(department)
+        if invalid_department is not None:
+            return invalid_department
 
         programs = data.get('program_scope') or []
         if isinstance(programs, str):
@@ -1763,6 +1817,22 @@ class ListUsersView(APIView):
             if legacy_fields:
                 return JsonResponse({'error': 'Role flags cannot be set directly.', 'fields': legacy_fields}, status=403)
 
+        # An administrator may edit their own basic profile, but never their
+        # own privileges or activation state (no self-promotion/lockout).
+        if user.userID == getattr(actor, 'userID', None):
+            if 'account_type' in data:
+                requested_type = normalize_account_type((data.get('account_type') or '').strip().lower())
+                if requested_type and requested_type != get_account_type(user):
+                    return JsonResponse({'error': 'You cannot change your own role.'}, status=403)
+            for field in (
+                'is_staff', 'is_superuser', 'is_dean', 'is_department_head',
+                'is_headdept', 'is_faculty', 'is_student',
+            ):
+                if field in data and bool(data.get(field)) != bool(getattr(user, field, False)):
+                    return JsonResponse({'error': 'You cannot change your own privileges.'}, status=403)
+            if 'is_active' in data and not bool(data.get('is_active')):
+                return JsonResponse({'error': 'You cannot deactivate your own account.'}, status=403)
+
         if 'account_type' in data:
             raw_account_type = (data.get('account_type') or '').strip().lower()
             if raw_account_type == 'superadmin':
@@ -1798,10 +1868,14 @@ class ListUsersView(APIView):
 
         if 'department' in data:
             department = (data.get('department') or '').strip()
+            department_records = list(Department.objects.all())
             if head:
                 own_department = self._raw_department(actor)
-                if department.casefold() != own_department.casefold():
+                if not departments_match(department, own_department, department_records):
                     return JsonResponse({'error': 'You may only assign accounts to your own department.'}, status=403)
+            invalid_department = self._validate_department(department)
+            if invalid_department is not None:
+                return invalid_department
             user.department = department
         elif head:
             # Legacy faculty accounts may only have the faculty-profile department.
@@ -1821,6 +1895,7 @@ class ListUsersView(APIView):
         log_audit(actor, 'user.update', target=user, summary=f'Updated account {user.email}.',
                   metadata={
                       'account_type': get_account_type(user),
+                      'is_active': user.is_active,
                       'faculty_roster_id': faculty.facultyID if faculty else None,
                   }, request=request)
         return JsonResponse({'message': 'User updated successfully', **self._serialize(user)}, status=200)

@@ -30,7 +30,8 @@ from .workflow_services import (
     can_view_application, confirm_schedule, dean_final_approve_application,
     department_head_recommend_application, department_head_review_nomination,
     find_schedule_conflicts,
-    approved_stages, is_department_head, is_group_member, latest_nomination,
+    approved_stages, is_department_head, is_group_member, is_nomination_adviser,
+    latest_nomination,
     nomination_blockers, nomination_for_application, nomination_roster,
     nomination_status_reason, normalize_proponents, notify, panelist_schedules,
     propose_schedule,
@@ -42,6 +43,8 @@ from .workflow_services import (
     serialize_panel_registration, serialize_schedule, serialize_student_registration,
     set_nomination_decision, stage_of, stage_gate,
     submission_blockers, submit_panel_registration, submit_student_registration,
+    ensure_student_registration_approved, matching_department_values,
+    student_registration_gate,
     sync_nomination_approval_from_invitations,
     unlock_panel_for_correction, user_department,
 )
@@ -265,6 +268,13 @@ class ApplicationSubmitView(APIView):
                 payload = serialize_application(app, request.user)
                 payload['already_submitted'] = True
                 return Response(payload)
+            # Defense submission is downstream of Panel Nomination: never
+            # let a draft created outside the gated create path bypass the
+            # Adviser-approved academic registration requirement.
+            try:
+                ensure_student_registration_approved(request.user)
+            except WorkflowError as exc:
+                return _workflow_error_response(exc, request)
             # Older drafts may predate roster seeding. Create this stage's
             # invitations before checking readiness so every concept, proposal
             # and final defense requires its own panel confirmations.
@@ -343,7 +353,10 @@ class PanelNominationListCreateView(APIView):
             return _error('Department scope is restricted to Department Heads.', 403)
         department = user_department(request.user)
         if is_department_head(request.user) and not is_admin(request.user):
-            qs = qs.filter(department__iexact=department)
+            # Department labels may hold the canonical name, its code, or a
+            # legacy program code (e.g. BSIT vs Information Technology).
+            values = matching_department_values(department, list(Department.objects.all()))
+            qs = qs.filter(department__in=values)
         return Response([serialize_nomination(n, request.user, include_history=False) for n in qs[:200]])
 
     def post(self, request):
@@ -1155,9 +1168,13 @@ class WorkflowStatusView(APIView):
             key = item['key']
             if key == 'panel_nomination':
                 latest = nomination
-                available = True
-                missing = []
-                reason = nomination_status_reason(nomination)
+                # Panel Nomination is only available to students whose
+                # Academic Registration was approved by their assigned
+                # Adviser (or who carry the explicit legacy exemption).
+                registered, gate_message = student_registration_gate(request.user)
+                available = registered
+                missing = [] if available else ['student_registration']
+                reason = gate_message if not available else nomination_status_reason(nomination)
             else:
                 stage_apps = [a for a in apps if stage_of(a) == key]
                 latest = max(stage_apps, key=lambda a: (a.created_at, a.applicationID)) if stage_apps else None

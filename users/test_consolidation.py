@@ -108,6 +108,151 @@ class RegistrationGateTests(WorkflowTestBase):
                 'proponents': [{'name': 'New Student'}],
             })
 
+    def _submit_registration(self, student, adviser=None):
+        adviser = adviser or self.p1
+        submit_student_registration(student, {
+            'department': DEPT, 'adviser_id': adviser.facultyID,
+            'proponents': [{'name': 'New Student'}, {'name': 'A'}, {'name': 'B'}],
+        })
+        student.refresh_from_db()
+        return student
+
+    def test_pending_and_rejected_cannot_create_nomination_via_api(self):
+        fresh = self._submit_registration(self._new_student('pending@example.com'))
+        self.assertEqual(fresh.registration_status, 'submitted')
+        self.client.force_authenticate(user=fresh)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Pending Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 403, _body(nom))
+        self.assertEqual(_body(nom)['code'], 'registration_required')
+        self.assertIn('awaiting approval', _body(nom)['error'])
+        # An ORM-created draft cannot be submitted directly either.
+        draft = self.make_nomination('Pending Direct', status='draft', user=fresh)
+        direct = self.client.post(f'/api/panel-nominations/{draft.panelID}/submit/', {}, format='json')
+        self.assertEqual(direct.status_code, 403, _body(direct))
+        self.assertEqual(_body(direct)['code'], 'registration_required')
+        # Rejection keeps the gate closed.
+        review_student_registration(fresh, self.p1.user, 'rejected', reason='Fix proponents.')
+        fresh.refresh_from_db()
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Rejected Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 403, _body(nom))
+        self.assertIn('rejected by your Adviser', _body(nom)['error'])
+
+    def test_approved_status_without_assigned_adviser_linkage_is_rejected(self):
+        # Legitimate approval by the assigned Adviser opens the gate.
+        fresh = self._submit_registration(self._new_student('linked@example.com'))
+        review_student_registration(fresh, self.p1.user, 'approved')
+        self.client.force_authenticate(user=fresh)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Linked Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 201, _body(nom))
+        # A forged 'approved' status reviewed by a different panelist fails.
+        forged = self._submit_registration(self._new_student('forged@example.com'))
+        UserAccount.objects.filter(userID=forged.userID).update(
+            registration_status='approved',
+            registration_reviewed_by=self.p2.user,
+            registration_approved_at=timezone.now(),
+        )
+        forged.refresh_from_db()
+        self.client.force_authenticate(user=forged)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Forged Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 403, _body(nom))
+        self.assertEqual(_body(nom)['code'], 'registration_required')
+        # An 'approved' status with no assigned Adviser on record also fails.
+        orphan = self._submit_registration(self._new_student('orphan@example.com'))
+        UserAccount.objects.filter(userID=orphan.userID).update(
+            registration_status='approved',
+            registration_adviser=None,
+            registration_reviewed_by=self.p1.user,
+            registration_approved_at=timezone.now(),
+        )
+        orphan.refresh_from_db()
+        self.client.force_authenticate(user=orphan)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Orphan Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 403, _body(nom))
+
+    def test_student_and_other_adviser_cannot_self_approve_via_api(self):
+        fresh = self._submit_registration(self._new_student('selfapprove@example.com'))
+        self.client.force_authenticate(user=fresh)
+        res = self.client.post(
+            f'/api/registration/student/{fresh.userID}/review/',
+            {'decision': 'approved'}, format='json',
+        )
+        self.assertEqual(res.status_code, 403, _body(res))
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'submitted')
+        self.client.force_authenticate(user=self.p2.user)
+        res = self.client.post(
+            f'/api/registration/student/{fresh.userID}/review/',
+            {'decision': 'approved'}, format='json',
+        )
+        self.assertEqual(res.status_code, 403, _body(res))
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'submitted')
+
+    def test_group_member_cannot_bypass_unapproved_owner(self):
+        # Approved (legacy-exempt) group member cannot submit a nomination
+        # owned by a student whose registration was never approved.
+        owner = self._new_student('owner-unapproved@example.com')
+        nom = self.make_nomination('Owner Gate Research', status='draft', user=owner)
+        nom.group_members.add(owner, self.member)
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post(f'/api/panel-nominations/{nom.panelID}/submit/', {}, format='json')
+        self.assertEqual(res.status_code, 403, _body(res))
+        self.assertEqual(_body(res)['code'], 'registration_required')
+        # And an unapproved group member cannot submit the approved
+        # owner's nomination either.
+        nom = self.make_nomination('Member Gate Research', status='draft')
+        nom.group_members.add(owner)
+        self.client.force_authenticate(user=owner)
+        res = self.client.post(f'/api/panel-nominations/{nom.panelID}/submit/', {}, format='json')
+        self.assertEqual(res.status_code, 403, _body(res))
+
+    def test_defense_application_submit_requires_approved_registration(self):
+        fresh = self._new_student('defense-gate@example.com')
+        app = ApplicationDefense.objects.create(
+            user=fresh, defense_type='concept', status='draft',
+            research_title='Direct Defense Research', department=DEPT,
+            lead_researcher='New Student',
+        )
+        self.client.force_authenticate(user=fresh)
+        res = self.client.post(f'/api/applications/{app.applicationID}/submit/', {}, format='json')
+        self.assertEqual(res.status_code, 403, _body(res))
+        self.assertEqual(_body(res)['code'], 'registration_required')
+
+    def test_workflow_status_panel_nomination_follows_registration(self):
+        fresh = self._new_student('status-gate@example.com')
+        self.client.force_authenticate(user=fresh)
+        data = _body(self.client.get('/api/workflow/status/'))
+        stage = next(s for s in data['stages'] if s['key'] == 'panel_nomination')
+        self.assertFalse(stage['available'])
+        self.assertIn('Academic Registration', stage['reason'])
+        self.client.force_authenticate(user=self.student)
+        data = _body(self.client.get('/api/workflow/status/'))
+        stage = next(s for s in data['stages'] if s['key'] == 'panel_nomination')
+        self.assertTrue(stage['available'])
+
+    def test_legacy_department_code_adviser_matches_canonical_department(self):
+        bsit_adviser = self._make_faculty('Dr. Bee Ess', 'BSIT')
+        fresh = self._submit_registration(
+            self._new_student('bsit-student@example.com'), adviser=bsit_adviser,
+        )
+        self.assertEqual(fresh.registration_status, 'submitted')
+        review_student_registration(fresh, bsit_adviser.user, 'approved')
+        self.client.force_authenticate(user=fresh)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'BSIT Adviser Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 201, _body(nom))
+
 
 class NominationAndDefenseChainTests(WorkflowTestBase):
     @classmethod

@@ -6,7 +6,7 @@ from django.test import SimpleTestCase, override_settings
 from django.utils import timezone
 
 from .models import (
-    ApplicationDefense, DepartmentalClearance, Faculty, GradingRubric,
+    ApplicationDefense, Department, DepartmentalClearance, Faculty, GradingRubric,
     Manuscript, MentorshipRequest, PanelAssignment, PanelScore, RevisionItem,
     UserAccount,
 )
@@ -204,6 +204,117 @@ class AccountAdministrationTests(WorkflowTestBase):
             f'/api/list-users/{userID}/', {'is_superuser': True}, format='json'
         )
         self.assertEqual(flag_elevated.status_code, 403, _body(flag_elevated))
+
+    def test_role_and_department_filters_use_canonical_values(self):
+        legacy_panel = UserAccount.objects.create_user(
+            email='legacy-panel@example.com', password='pass12345',
+            first_name='Legacy', last_name='Panel',
+            account_type='student', is_faculty=True, is_student=False,
+            department='BSIT',
+        )
+        # Canonical resolution: default-student stored type + faculty flag.
+        self.assertEqual(get_account_type(legacy_panel), 'panel')
+        self.client.force_authenticate(user=self.root)
+
+        def emails(url):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200, _body(response))
+            return [entry['email'] for entry in _body(response)]
+
+        self.assertIn('legacy-panel@example.com', emails('/api/list-users/?role=panel'))
+        self.assertNotIn('legacy-panel@example.com', emails('/api/list-users/?role=student'))
+        # Department filter matches canonical names and legacy codes alike.
+        self.assertIn(
+            'legacy-panel@example.com',
+            emails('/api/list-users/?department=Information%20Technology'),
+        )
+        self.assertIn('legacy-panel@example.com', emails('/api/list-users/?department=BSIT'))
+        self.assertNotIn(
+            'legacy-panel@example.com',
+            emails('/api/list-users/?department=Computer%20Science'),
+        )
+        # Case-insensitive partial search by email and by name.
+        self.assertIn('legacy-panel@example.com', emails('/api/list-users/?search=LEGACY-PANEL'))
+        self.assertIn('legacy-panel@example.com', emails('/api/list-users/?search=legacy'))
+        # Status filter uses activation state.
+        self.assertIn('legacy-panel@example.com', emails('/api/list-users/?status=active'))
+        self.assertNotIn('legacy-panel@example.com', emails('/api/list-users/?status=inactive'))
+        # Registration state is exposed separately from activation status.
+        entry = next(
+            item for item in _body(self.client.get('/api/list-users/?search=legacy-panel'))
+            if item['email'] == 'legacy-panel@example.com'
+        )
+        self.assertTrue(entry['is_active'])
+        self.assertEqual(entry['registration_status'], 'draft')
+        self.assertFalse(entry['registration_legacy_exempt'])
+
+    def test_admin_cannot_change_own_role_or_deactivate_self(self):
+        self.client.force_authenticate(user=self.root)
+        demote = self.client.put(
+            f'/api/list-users/{self.root.userID}/',
+            {'account_type': 'student'}, format='json',
+        )
+        self.assertEqual(demote.status_code, 403, _body(demote))
+        deactivate = self.client.put(
+            f'/api/list-users/{self.root.userID}/',
+            {'is_active': False}, format='json',
+        )
+        self.assertEqual(deactivate.status_code, 403, _body(deactivate))
+        # Basic profile edits to oneself remain allowed.
+        rename = self.client.put(
+            f'/api/list-users/{self.root.userID}/',
+            {'first_name': 'Rooty'}, format='json',
+        )
+        self.assertEqual(rename.status_code, 200, _body(rename))
+        self.root.refresh_from_db()
+        self.assertEqual(self.root.first_name, 'Rooty')
+        self.assertTrue(self.root.is_active)
+        self.assertEqual(get_account_type(self.root), 'admin')
+
+    def test_admin_can_deactivate_and_reactivate_other_account(self):
+        created = self._create_account(
+            self.root,
+            self._password_payload('toggle-active@example.com', 'student'),
+        )
+        self.assertEqual(created.status_code, 201, _body(created))
+        userID = _body(created)['userID']
+        self.client.force_authenticate(user=self.root)
+        off = self.client.put(
+            f'/api/list-users/{userID}/', {'is_active': False}, format='json',
+        )
+        self.assertEqual(off.status_code, 200, _body(off))
+        self.assertFalse(_body(off)['is_active'])
+        on = self.client.put(
+            f'/api/list-users/{userID}/', {'is_active': True}, format='json',
+        )
+        self.assertEqual(on.status_code, 200, _body(on))
+        self.assertTrue(_body(on)['is_active'])
+
+    def test_department_assignment_validated_against_records_when_present(self):
+        Department.objects.create(name='Information Technology', code='')
+        # Legacy code BSIT canonical-matches the existing record.
+        created = self._create_account(
+            self.root,
+            self._password_payload('dept-valid@example.com', 'student', 'BSIT'),
+        )
+        self.assertEqual(created.status_code, 201, _body(created))
+        userID = _body(created)['userID']
+        bad_create = self._create_account(
+            self.root,
+            self._password_payload('dept-invalid@example.com', 'student', 'No Such Department'),
+        )
+        self.assertEqual(bad_create.status_code, 400, _body(bad_create))
+        self.client.force_authenticate(user=self.root)
+        bad_update = self.client.put(
+            f'/api/list-users/{userID}/',
+            {'department': 'No Such Department'}, format='json',
+        )
+        self.assertEqual(bad_update.status_code, 400, _body(bad_update))
+        good_update = self.client.put(
+            f'/api/list-users/{userID}/',
+            {'department': 'Information Technology'}, format='json',
+        )
+        self.assertEqual(good_update.status_code, 200, _body(good_update))
 
     @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_password_and_activation_email_can_be_used_together(self):

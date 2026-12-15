@@ -79,9 +79,18 @@ class ContentTypeSerializer(serializers.ModelSerializer):
         fields = ['id', 'app_label', 'model']
 
 class FacultySerializer(serializers.ModelSerializer):
+    # The linked login account's department is the affiliation the academic
+    # workflow checks for Adviser/Panel eligibility; expose it alongside the
+    # Faculty record's own department so clients can group by the effective
+    # department without a second request.
+    user_department = serializers.SerializerMethodField()
+
     class Meta:
         model = Faculty
-        fields = '__all__'
+        fields = ['facultyID', 'name', 'title', 'department', 'user', 'user_department']
+
+    def get_user_department(self, obj):
+        return getattr(obj.user, 'department', '') or '' if obj.user_id else ''
 
 
 class FacultyAdminSerializer(serializers.ModelSerializer):

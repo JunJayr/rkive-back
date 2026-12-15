@@ -65,6 +65,71 @@ def _normalize(value):
     return (value or '').strip().casefold()
 
 
+# Legacy program codes stored on older Faculty/user rows (for example
+# ``BSIT``) refer to the same department as the canonical Department record
+# name (``Information Technology``). Map them to the canonical name key so
+# department matching works across naming conventions without creating
+# duplicate Department records.
+LEGACY_DEPARTMENT_ALIASES = {
+    'bsit': 'information technology',
+    'bscs': 'computer science',
+    'bsds': 'data science',
+    'ds': 'data science',
+}
+
+
+def canonical_department_key(value, departments=None):
+    """Canonical comparison key for a department label.
+
+    Resolves legacy program codes to their Department record name and, when
+    ``departments`` (Department records) are supplied, resolves a record's
+    ``code`` to its ``name`` as well. Without records only the legacy alias
+    map applies, which keeps hot per-object checks query-free.
+    """
+    key = ' '.join((value or '').strip().casefold().split())
+    if not key:
+        return ''
+    key = LEGACY_DEPARTMENT_ALIASES.get(key, key)
+    if departments:
+        for department in departments:
+            name_key = ' '.join((department.name or '').strip().casefold().split())
+            name_key = LEGACY_DEPARTMENT_ALIASES.get(name_key, name_key)
+            code_key = ' '.join((department.code or '').strip().casefold().split())
+            code_key = LEGACY_DEPARTMENT_ALIASES.get(code_key, code_key)
+            if key in {name_key, code_key} and name_key:
+                return name_key
+    return key
+
+
+def departments_match(left, right, departments=None):
+    """True when two department labels refer to the same department."""
+    left_key = canonical_department_key(left, departments)
+    return bool(left_key) and left_key == canonical_department_key(right, departments)
+
+
+def matching_department_values(value, departments=None):
+    """Raw department strings that refer to the same department as ``value``.
+
+    Used to filter rows whose department column may hold the canonical name,
+    its code, or a legacy program code (e.g. ``Information Technology``,
+    ``BSIT``).
+    """
+    target = canonical_department_key(value, departments)
+    values = {(value or '').strip()}
+    if departments:
+        for department in departments:
+            for raw in (department.name, department.code):
+                if raw and canonical_department_key(raw, departments) == target:
+                    values.add(raw.strip())
+    for alias, canonical in LEGACY_DEPARTMENT_ALIASES.items():
+        if canonical == target:
+            values.add(alias)
+    values.update({alias.upper() for alias, canonical in LEGACY_DEPARTMENT_ALIASES.items() if canonical == target})
+    if target:
+        values.add(target)
+    return {item for item in values if item}
+
+
 def user_department(user):
     """Effective department for scoping, from the account or faculty profile."""
     if not user or not getattr(user, 'is_authenticated', False):
@@ -111,14 +176,14 @@ def can_manage_department(user, department):
     """
     if not is_department_head(user) or not user_department(user):
         return False
-    if _normalize(department) == user_department(user):
+    if departments_match(department, user_department(user)):
         return True
     # A Department Head may also manage records explicitly scoped to one of
     # their assigned programs when the department field is a broader unit.
-    program = _normalize(department)
-    return bool(program) and program in {
-        _normalize(value) for value in (getattr(user, 'program_scope', None) or [])
-    }
+    return any(
+        departments_match(department, value)
+        for value in (getattr(user, 'program_scope', None) or [])
+    )
 
 
 def full_name(user):
@@ -462,13 +527,77 @@ def nomination_status_reason(nomination):
     return 'Panel Nomination has not been approved yet.'
 
 
+def _assigned_adviser_approved(user):
+    """True when an approved registration was decided by the assigned Adviser.
+
+    The status string alone is never sufficient: the recorded reviewer must
+    be the Faculty record the student selected as assigned Adviser (linked
+    login account match, or faculty-profile match for unlinked records).
+    """
+    try:
+        adviser_id = getattr(user, 'registration_adviser_id', None)
+        reviewer_id = getattr(user, 'registration_reviewed_by_id', None)
+        if not adviser_id or not reviewer_id:
+            return False
+        adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first()
+        if not adviser:
+            return False
+        if adviser.user_id:
+            return adviser.user_id == reviewer_id
+        reviewer = UserAccount.objects.filter(userID=reviewer_id).first()
+        faculty = get_faculty_profile(reviewer) if reviewer else None
+        return bool(faculty and faculty.facultyID == adviser.facultyID)
+    except Exception:
+        return False
+
+
 def _student_registration_approved(user):
     """True only for Adviser-approved registration or explicit legacy exemption."""
     if not user:
         return False
     if getattr(user, 'registration_legacy_exempt', False):
         return True
-    return (getattr(user, 'registration_status', '') or 'draft') == 'approved'
+    if (getattr(user, 'registration_status', '') or 'draft') != 'approved':
+        return False
+    return _assigned_adviser_approved(user)
+
+
+def student_registration_gate(user):
+    """Return ``(approved, message)`` for the student's registration gate.
+
+    Non-student accounts are not gated by student registration and report
+    approved with an empty message.
+    """
+    if not user or get_account_type(user) != 'student':
+        return True, ''
+    if _student_registration_approved(user):
+        return True, ''
+    status = getattr(user, 'registration_status', '') or 'draft'
+    if status == 'submitted':
+        message = (
+            'Your Academic Registration is currently awaiting approval from your '
+            'assigned Adviser. You can proceed to Panel Nomination once your '
+            'registration has been approved.'
+        )
+    elif status in ('rejected', 'revision_required'):
+        reason = (getattr(user, 'registration_reason', '') or '').strip()
+        message = (
+            'Your Academic Registration was rejected by your Adviser. Please review '
+            'the feedback, make the necessary corrections, and resubmit your registration.'
+            + (f' Adviser reason: {reason}' if reason else '')
+        )
+    elif status == 'approved':
+        message = (
+            'Your Academic Registration is not recorded as approved by your assigned '
+            'Adviser. Please complete Academic Registration and obtain your Adviser\'s '
+            'approval before proceeding to Panel Nomination.'
+        )
+    else:
+        message = (
+            'Please complete your Academic Registration and obtain your Adviser\'s '
+            'approval before proceeding to Panel Nomination.'
+        )
+    return False, message
 
 
 def ensure_student_registration_approved(user):
@@ -476,16 +605,14 @@ def ensure_student_registration_approved(user):
 
     Applies to student accounts only. Grandfathered legacy students carry
     the explicit registration_legacy_exempt flag (migration 0014);
-    draft status alone never waives the gate for new accounts.
+    draft status alone never waives the gate for new accounts. An
+    ``approved`` status additionally requires that the assigned Adviser is
+    the recorded reviewer, so a bare status value cannot bypass the gate.
     """
-    if not user or get_account_type(user) != 'student':
+    approved, message = student_registration_gate(user)
+    if approved:
         return
-    if _student_registration_approved(user):
-        return
-    raise WorkflowError(
-        'Student academic registration must be approved by the assigned Adviser before this action.',
-        'registration_required',
-    )
+    raise WorkflowError(message, 'registration_required')
 
 
 @transaction.atomic
@@ -521,10 +648,12 @@ def submit_student_registration(user, data):
     if get_account_type(adviser.user) != 'panel':
         raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
     ensure_panel_registration_approved(adviser.user)
-    adviser_dept = _normalize(
-        (getattr(adviser.user, 'department', '') or '') or (adviser.department or '')
-    )
-    if adviser_dept != _normalize(dept):
+    departments = list(Department.objects.all())
+    adviser_depts = [
+        getattr(adviser.user, 'department', '') or '',
+        adviser.department or '',
+    ]
+    if not any(departments_match(dept, adviser_dept, departments) for adviser_dept in adviser_depts):
         raise WorkflowError('Selected adviser does not belong to the selected department.', 'invalid')
     # Preserve the previous attempt's proponents in the audit record before
     # replacing the working set for the new attempt.
@@ -594,9 +723,17 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
         raise WorkflowError('This registration has no assigned Adviser. The student must resubmit and select an Adviser.', 'invalid')
     if assigned.facultyID != faculty.facultyID:
         raise WorkflowError('Only the assigned Adviser may review this student registration.', 'forbidden')
-    adviser_dept = user_department(adviser_user) or _normalize(faculty.department or '')
-    student_dept = _normalize(student_user.registration_department or student_user.department)
-    if adviser_dept and student_dept and adviser_dept != student_dept:
+    departments = list(Department.objects.all())
+    adviser_depts = [
+        getattr(adviser_user, 'department', '') or '',
+        faculty.department or '',
+    ]
+    student_dept = student_user.registration_department or student_user.department
+    if (
+        any(_normalize(value) for value in adviser_depts)
+        and (student_dept or '').strip()
+        and not any(departments_match(student_dept, value, departments) for value in adviser_depts)
+    ):
         raise WorkflowError('You cannot review registrations outside your department scope.', 'forbidden')
     if decision != 'approved' and not (reason or '').strip():
         raise WorkflowError('A reason is required when returning a registration.', 'reason_required')
@@ -840,6 +977,14 @@ def serialize_panel_registration(reg):
 @transaction.atomic
 def save_nomination(user, data, nomination=None, submit=False):
     ensure_student_registration_approved(user)
+    if nomination is not None and getattr(nomination, 'user_id', None):
+        # A group nomination belongs to its owner's registration as well as
+        # the caller's: an approved group member cannot submit on behalf of
+        # a nomination whose owner registration was never approved, and a
+        # non-student editor (Adviser/Department Head) cannot bypass the
+        # owner's gate either. Non-student owners are not gated here.
+        if nomination.user_id != getattr(user, 'userID', None):
+            ensure_student_registration_approved(nomination.user)
     created = nomination is None
     nomination = nomination or PanelApplication(user=user, status='draft')
     apply_nomination_data(nomination, data, user)
@@ -875,6 +1020,7 @@ def save_nomination(user, data, nomination=None, submit=False):
 
 @transaction.atomic
 def revise_nomination(nomination, actor):
+    ensure_student_registration_approved(actor)
     if nomination.status not in ('rejected', 'revision_required'):
         raise WorkflowError('Only a rejected nomination can be revised.', 'invalid')
     nomination.status = 'draft'
