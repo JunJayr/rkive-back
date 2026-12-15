@@ -36,6 +36,8 @@ from .workflow_services import (
     nomination_status_reason, normalize_proponents, notify, panelist_schedules,
     propose_schedule,
     record_panel_decision, refresh_panel_lock, remove_panelist,
+    replace_assignment, replace_nomination_assignment, reassignment_role,
+    request_assignment_change,
     render_signed_form, respond_to_assignment, revise_application,
     review_panel_registration, review_student_registration, signed_download_gate,
     revise_nomination, save_nomination, seed_assignments_from_roster,
@@ -695,13 +697,110 @@ class PanelAssignmentRemoveView(APIView):
 
     def delete(self, request, application_id, assignment_id):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
-        if not can_assign_panels(request.user, app):
-            return _error('Only the Department Head for this department may remove panelists.', 403)
+        assignment = PanelAssignment.objects.filter(
+            assignmentID=assignment_id, application=app,
+            attempt=app.current_attempt, is_active=True,
+        ).first()
+        # Legacy Department Head correction flow, or the audited
+        # reassignment authority (Department Head / Dean / assigned
+        # Adviser for panelist positions). The service re-validates.
+        if not can_assign_panels(request.user, app) and not (
+            assignment is not None and reassignment_role(request.user, app, assignment)
+        ):
+            return _error('Only the Department Head, the Dean, or the assigned Adviser may remove panelists.', 403)
         try:
-            remove_panelist(app, assignment_id, request.user, correction=False)
+            remove_panelist(
+                app, assignment_id, request.user, correction=False,
+                reason=(request.data or {}).get('reason') or '',
+            )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
+
+
+class PanelAssignmentReplaceView(APIView):
+    """Audited, reason-required reassignment of one application assignment.
+
+    Department Heads and the Dean may replace any assignment (including
+    the Adviser); the assigned Adviser may replace panelists only.
+    Research-group students instead record a reassignment request
+    (notifications + audit) without changing the assignment.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id, assignment_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this application.', 403)
+        faculty_id = request.data.get('faculty_id') or request.data.get('panelist_id')
+        faculty = Faculty.objects.filter(facultyID=faculty_id).select_related('user').first()
+        if not faculty:
+            return _error('A valid faculty member is required.')
+        reason = (request.data.get('reason') or '').strip()
+        old = PanelAssignment.objects.filter(
+            assignmentID=assignment_id, application=app,
+            attempt=app.current_attempt, is_active=True,
+        ).select_related('panelist').first()
+        if not old:
+            return _error('The assignment to replace was not found.', 404)
+        try:
+            if reassignment_role(request.user, app, old):
+                assignment = replace_assignment(app, assignment_id, faculty, request.user, reason=reason)
+                return Response({
+                    'requested': False,
+                    'assignment': serialize_assignment(assignment),
+                    'application': serialize_application(app, request.user),
+                }, status=201)
+            if is_group_member(request.user, app):
+                request_assignment_change(app, old, request.user, faculty, reason=reason)
+                return Response({
+                    'requested': True,
+                    'assignment': serialize_assignment(old),
+                    'application': serialize_application(app, request.user),
+                })
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        return _error(
+            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
+            403, code='forbidden',
+        )
+
+
+class PanelNominationReplaceView(APIView):
+    """Audited, reason-required replacement of a nomination roster entry."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, nomination_id):
+        nomination = get_object_or_404(
+            PanelApplication.objects.select_related('user'), panelID=nomination_id,
+        )
+        if not (
+            _nomination_visible(request.user, nomination)
+            or get_account_type(request.user) == 'dean'
+            or can_manage_department(request.user, nomination.department or user_department(request.user))
+        ):
+            return _error('You do not have access to this nomination.', 403)
+        role_position = (
+            request.data.get('role') or request.data.get('position') or ''
+        ).strip()
+        faculty_id = request.data.get('faculty_id') or request.data.get('panelist_id')
+        faculty = Faculty.objects.filter(facultyID=faculty_id).select_related('user').first()
+        if not faculty:
+            return _error('A valid faculty member is required.')
+        if not role_position:
+            return _error('A roster role is required.')
+        try:
+            assignment, requested = replace_nomination_assignment(
+                nomination, role_position, faculty, request.user,
+                reason=(request.data.get('reason') or '').strip(),
+            )
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        return Response({
+            'requested': requested,
+            'assignment': serialize_assignment(assignment) if assignment else None,
+            'nomination': serialize_nomination(nomination, request.user),
+        }, status=200 if requested else 201)
 
 
 class PanelCorrectionUnlockView(APIView):

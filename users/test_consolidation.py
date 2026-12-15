@@ -93,20 +93,43 @@ class RegistrationGateTests(WorkflowTestBase):
         review_student_registration(fresh, self.p1.user, 'approved')
         fresh.refresh_from_db()
         self.assertEqual(fresh.registration_status, 'approved')
-        # Approved registration is final (no silent regression).
-        with self.assertRaises(WorkflowError):
-            submit_student_registration(fresh, {
-                'department': DEPT, 'adviser_id': self.p1.facultyID,
-                'proponents': [{'name': 'New Student'}],
-            })
+        # Correcting an approved registration resubmits it for Adviser
+        # re-review (never a silent in-place modification): the status
+        # returns to submitted and a new attempt is recorded.
+        submit_student_registration(fresh, {
+            'department': DEPT, 'adviser_id': self.p1.facultyID,
+            'proponents': [{'name': 'New Student'}],
+        })
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'submitted')
+        self.assertEqual(fresh.registration_attempts, 2)
+        self.assertIsNone(fresh.registration_approved_at)
+        # Panel Nomination is locked again until the re-approval.
+        self.client.force_authenticate(user=fresh)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Re-review Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 403, _body(nom))
 
-    def test_department_mismatched_adviser_rejected(self):
-        fresh = self._new_student('mismatch@example.com')
-        with self.assertRaises(WorkflowError):
-            submit_student_registration(fresh, {
-                'department': DEPT, 'adviser_id': self.outsider.facultyID,
-                'proponents': [{'name': 'New Student'}],
-            })
+    def test_cross_department_adviser_is_allowed(self):
+        # An IT student may select an adviser from another department
+        # (e.g. Computer Science); grouping is organisational only and
+        # eligibility (panel account + approved panel registration) rules.
+        fresh = self._new_student('crossdept@example.com')
+        submit_student_registration(fresh, {
+            'department': DEPT, 'adviser_id': self.outsider.facultyID,
+            'proponents': [{'name': 'New Student'}],
+        })
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'submitted')
+        review_student_registration(fresh, self.outsider.user, 'approved')
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'approved')
+        self.client.force_authenticate(user=fresh)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Cross Department Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 201, _body(nom))
 
     def _submit_registration(self, student, adviser=None):
         adviser = adviser or self.p1
@@ -239,6 +262,90 @@ class RegistrationGateTests(WorkflowTestBase):
         data = _body(self.client.get('/api/workflow/status/'))
         stage = next(s for s in data['stages'] if s['key'] == 'panel_nomination')
         self.assertTrue(stage['available'])
+
+    def test_adviser_without_panel_registration_can_be_selected_and_review(self):
+        # Panel registration (Department Head approval to participate in
+        # defenses) is a downstream defense requirement only. It must not
+        # gate Academic Registration submission or the assigned Adviser's
+        # review of that registration.
+        adviser_user = UserAccount.objects.create_user(
+            email='no-panel-reg@example.com', password='pass12345',
+            first_name='No', last_name='PanelReg',
+            account_type='panel', is_faculty=True, is_student=False,
+            department=DEPT,
+        )
+        adviser = Faculty.objects.filter(user=adviser_user).first() or Faculty.objects.create(
+            name='Dr No PanelReg', department=DEPT, user=adviser_user,
+        )
+        self.assertFalse(PanelRegistration.objects.filter(user=adviser_user).exists())
+
+        fresh = self._new_student('no-panel-reg-student@example.com')
+        self.client.force_authenticate(user=fresh)
+        res = self.client.post('/api/registration/student/', {
+            'department': DEPT, 'adviser_id': adviser.facultyID,
+            'proponents': [{'name': 'New Student'}],
+        }, format='json')
+        self.assertEqual(res.status_code, 201, _body(res))
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'submitted')
+
+        self.client.force_authenticate(user=adviser_user)
+        res = self.client.post(
+            f'/api/registration/student/{fresh.userID}/review/',
+            {'decision': 'approved'}, format='json',
+        )
+        self.assertEqual(res.status_code, 200, _body(res))
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'approved')
+
+        # Approved registration still unlocks Panel Nomination creation.
+        self.client.force_authenticate(user=fresh)
+        nom = self.client.post('/api/panel-nominations/', {
+            'research_title': 'No Panel Reg Research', 'department': DEPT,
+        }, format='json')
+        self.assertEqual(nom.status_code, 201, _body(nom))
+
+        # Downstream restriction preserved: the same adviser cannot be
+        # assigned to a defense panel without approved panel registration.
+        from .workflow_services import assign_panelist
+        app = self.make_app('Downstream Panel Reg Research')
+        with self.assertRaises(WorkflowError) as ctx:
+            assign_panelist(app, adviser, 'extra', self.head)
+        self.assertEqual(ctx.exception.code, 'panel_registration_required')
+
+    def test_department_head_cannot_use_student_registration_endpoints(self):
+        fresh = self._submit_registration(self._new_student('dh-gate@example.com'))
+        self.client.force_authenticate(user=self.head)
+        res = self.client.post('/api/registration/student/', {
+            'department': DEPT, 'adviser_id': self.p1.facultyID,
+            'proponents': [{'name': 'Head Impression'}],
+        }, format='json')
+        self.assertEqual(res.status_code, 403, _body(res))
+        res = self.client.post(
+            f'/api/registration/student/{fresh.userID}/review/',
+            {'decision': 'approved'}, format='json',
+        )
+        self.assertEqual(res.status_code, 403, _body(res))
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.registration_status, 'submitted')
+
+    def test_inactive_adviser_cannot_be_selected(self):
+        adviser_user = UserAccount.objects.create_user(
+            email='inactive-adviser@example.com', password='pass12345',
+            first_name='In', last_name='Active', account_type='panel',
+            is_faculty=True, is_student=False, department=DEPT, is_active=False,
+        )
+        adviser = Faculty.objects.filter(user=adviser_user).first() or Faculty.objects.create(
+            name='Dr In Active', department=DEPT, user=adviser_user,
+        )
+        fresh = self._new_student('inactive-adviser-student@example.com')
+        self.client.force_authenticate(user=fresh)
+        res = self.client.post('/api/registration/student/', {
+            'department': DEPT, 'adviser_id': adviser.facultyID,
+            'proponents': [{'name': 'New Student'}],
+        }, format='json')
+        self.assertEqual(res.status_code, 400, _body(res))
+        self.assertIn('inactive', _body(res)['error'].lower())
 
     def test_legacy_department_code_adviser_matches_canonical_department(self):
         bsit_adviser = self._make_faculty('Dr. Bee Ess', 'BSIT')

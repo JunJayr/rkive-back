@@ -625,8 +625,10 @@ def submit_student_registration(user, data):
     # as a new attempt; history is preserved in the audit log below.
     if current_status == 'submitted':
         raise WorkflowError('This registration is already submitted and awaiting Adviser review.', 'invalid')
-    if current_status == 'approved' and not getattr(user, 'registration_legacy_exempt', False):
-        raise WorkflowError('This academic registration is already approved.', 'invalid')
+    # An approved registration may be corrected only by resubmitting it as a
+    # new attempt: this resets the status to 'submitted' below, so Panel
+    # Nomination stays locked until the (possibly new) assigned Adviser
+    # reviews and re-approves it. Nothing is silently modified in place.
     dept = (data.get('department') or data.get('registration_department') or user.department or '').strip()
     if not dept:
         raise WorkflowError('Department is required for student registration.', 'invalid')
@@ -642,19 +644,19 @@ def submit_student_registration(user, data):
     adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first() if adviser_id else None
     if not adviser or not adviser.user_id:
         raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
-    # Adviser must be a canonical Panel/Adviser account (stale is_faculty
-    # flags on Admin/DH/Dean accounts do not qualify), approved through
-    # panel registration, and department-matched to the registration.
+    # Adviser must be an active canonical Panel/Adviser account (stale
+    # is_faculty flags on Admin/DH/Dean accounts do not qualify).
+    # Cross-department assignments are legitimate (e.g. an IT student
+    # advised by TCM faculty): department grouping in the selector is for
+    # organisation, not a same-department restriction. Panel registration
+    # (Department Head approval to participate in defenses) is a
+    # downstream defense-participation requirement only — it must never
+    # gate Academic Registration submission or the assigned Adviser's
+    # review of it.
     if get_account_type(adviser.user) != 'panel':
         raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
-    ensure_panel_registration_approved(adviser.user)
-    departments = list(Department.objects.all())
-    adviser_depts = [
-        getattr(adviser.user, 'department', '') or '',
-        adviser.department or '',
-    ]
-    if not any(departments_match(dept, adviser_dept, departments) for adviser_dept in adviser_depts):
-        raise WorkflowError('Selected adviser does not belong to the selected department.', 'invalid')
+    if not adviser.user.is_active:
+        raise WorkflowError('Selected adviser account is inactive.', 'invalid')
     # Preserve the previous attempt's proponents in the audit record before
     # replacing the working set for the new attempt.
     previous_proponents = [
@@ -717,24 +719,16 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
     faculty = get_faculty_profile(adviser_user)
     if not faculty:
         raise WorkflowError('Only an Adviser/Panel account can review student registration.', 'forbidden')
-    ensure_panel_registration_approved(adviser_user)
+    # No panel-registration (defense participation) check here: reviewing
+    # an assigned student's Academic Registration is the first workflow
+    # stage and requires only the assigned-Adviser relationship below.
     assigned = getattr(student_user, 'registration_adviser', None)
     if assigned is None:
         raise WorkflowError('This registration has no assigned Adviser. The student must resubmit and select an Adviser.', 'invalid')
     if assigned.facultyID != faculty.facultyID:
         raise WorkflowError('Only the assigned Adviser may review this student registration.', 'forbidden')
-    departments = list(Department.objects.all())
-    adviser_depts = [
-        getattr(adviser_user, 'department', '') or '',
-        faculty.department or '',
-    ]
-    student_dept = student_user.registration_department or student_user.department
-    if (
-        any(_normalize(value) for value in adviser_depts)
-        and (student_dept or '').strip()
-        and not any(departments_match(student_dept, value, departments) for value in adviser_depts)
-    ):
-        raise WorkflowError('You cannot review registrations outside your department scope.', 'forbidden')
+    # Cross-department Advisers review their assigned students regardless
+    # of department; assignment (above), not department, is the authority.
     if decision != 'approved' and not (reason or '').strip():
         raise WorkflowError('A reason is required when returning a registration.', 'reason_required')
     student_user.registration_status = decision
@@ -1648,11 +1642,60 @@ def notify_department_heads(department, title, message, link='', metadata=None):
             notify(head, title, message, 'panel_assignment', link, metadata)
 
 
+def _sync_nomination_roster_for_assignment(app, assignment, old=None):
+    """Keep a linked Panel Nomination's roster snapshot in sync after a
+    seeded-application assignment change (replacement or adviser change)."""
+    nomination_id = getattr(app, 'nomination_id', None)
+    if not nomination_id:
+        return
+    nomination = PanelApplication.objects.filter(panelID=nomination_id).first()
+    if not nomination:
+        return
+    roster = list(nomination.faculty_roster or nomination_roster(nomination))
+    updated = False
+    for entry in roster:
+        matches_role = entry.get('role') == assignment.position
+        matches_old = old is not None and entry.get('faculty_id') == old.panelist_id
+        if matches_role and (old is None or matches_old or assignment.position != 'extra'):
+            entry['faculty_id'] = assignment.panelist_id
+            entry['name'] = assignment.panelist.name if assignment.panelist else ''
+            entry['title'] = (assignment.panelist.title or '') if assignment.panelist else ''
+            updated = True
+            break
+    if not updated and old is None:
+        roster.append({
+            'role': assignment.position,
+            'label': assignment.get_position_display(),
+            'faculty_id': assignment.panelist_id,
+            'name': assignment.panelist.name if assignment.panelist else '',
+            'title': (assignment.panelist.title or '') if assignment.panelist else '',
+        })
+        updated = True
+    if updated:
+        nomination.faculty_roster = roster
+        sync_legacy_roster_fields(nomination, roster)
+        nomination.save(update_fields=[
+            'faculty_roster', 'adviser', 'panel_chair', 'panel1', 'panel2', 'panel3',
+        ])
+
+
 @transaction.atomic
-def assign_panelist(app, faculty, position, actor, replace_assignment=None, correction=False):
-    """Assign/replace a panelist. Caller must already have checked authorization."""
-    if app.status == 'approved':
-        raise WorkflowError('Panel assignments are fixed after final approval.', 'locked')
+def assign_panelist(app, faculty, position, actor, replace_assignment=None, correction=False, reason=''):
+    """Assign/replace a panelist or the assigned Adviser.
+
+    Caller must already have checked authorization. Replacements supersede
+    (never delete) the previous assignment: the replacement starts
+    ``pending`` and must respond independently, and any endorsement given
+    for the old composition is invalidated into a new attempt with the
+    previous decisions/signatures preserved as history.
+    """
+    previous_status = app.status
+    was_approved = app.status == 'approved'
+    if was_approved and get_account_type(actor) != 'dean':
+        raise WorkflowError(
+            'Panel assignments are fixed after final approval. Only the Dean may authorize a post-approval reassignment.',
+            'locked',
+        )
     if not faculty:
         raise WorkflowError('A valid faculty member is required.', 'invalid')
     ok, msg = _panel_registration_ok_for_faculty(faculty)
@@ -1666,19 +1709,16 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             'Use the Department Head correction action before changing it.',
             'locked',
         )
-    if position == 'adviser':
-        raise WorkflowError('Adviser nominations use the existing adviser field and review flow.', 'invalid')
-
     old = None
     if replace_assignment is not None:
         old = PanelAssignment.objects.filter(
             assignmentID=replace_assignment, application=app,
             attempt=app.current_attempt, is_active=True,
-        ).first()
+        ).select_related('panelist').first()
         if not old:
             raise WorkflowError('The assignment to replace was not found.', 'invalid')
-        if old.position == 'adviser':
-            raise WorkflowError('Adviser assignments cannot be replaced here.', 'invalid')
+        if old.position != position:
+            position = old.position
 
     existing = active_assignments(app)
     considered = existing.exclude(assignmentID=old.assignmentID) if old else existing
@@ -1687,7 +1727,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         slot = max([a.slot for a in considered if a.position == 'extra'] or [0]) + 1
     if considered.filter(position=position, panelist=faculty).exists():
         raise WorkflowError('That faculty member is already assigned to this position.', 'duplicate')
-    if position != 'extra' and considered.filter(position=position).exclude(position='adviser').exists():
+    if position != 'extra' and considered.filter(position=position).exists():
         raise WorkflowError('That panel position is already filled.', 'duplicate')
     if faculty.facultyID in {a.panelist_id for a in considered}:
         raise WorkflowError('Panelists must be distinct.', 'duplicate')
@@ -1701,7 +1741,11 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             'duplicate',
         )
 
-    changed_after_endorsement = bool(app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('adviser_endorsed', 'panel_review', 'recommended'))
+    changed_after_endorsement = bool(
+        was_approved
+        or app.adviser_endorsed_at or is_endorsed_for_attempt(app)
+        or app.status in ('adviser_endorsed', 'panel_review', 'recommended')
+    )
     assignment = PanelAssignment.objects.create(
         application=app, panelist=faculty, position=position, slot=slot,
         attempt=app.current_attempt, assigned_by=actor,
@@ -1712,23 +1756,63 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         old.superseded_by = assignment
         old.save(update_fields=['is_active', 'superseded_by', 'updated_at'])
 
+    if position == 'adviser':
+        app.adviser = faculty
     app.panel_locked = False
-    app.save(update_fields=['panel_locked'])
+    app.save(update_fields=['panel_locked', 'adviser'] if position == 'adviser' else ['panel_locked'])
+    _sync_nomination_roster_for_assignment(app, assignment, old)
     if changed_after_endorsement and not correction:
-        # Panel changed after endorsement: invalidate endorsement and require renewed endorsement + panel review.
-        _invalidate_endorsement_for_reselection(app, actor=actor, reason='Panel composition changed after endorsement; renewed Adviser endorsement and panel review are required.')
+        # Panel/Adviser changed after endorsement: invalidate endorsement
+        # and require renewed endorsement + panel review. Previous
+        # decisions and signatures stay in the old attempt's history.
+        invalidation_reason = 'Panel composition changed after endorsement; renewed Adviser endorsement and panel review are required.'
+        if (reason or '').strip():
+            invalidation_reason += f' Reason: {reason.strip()}'
+        _invalidate_endorsement_for_reselection(app, actor=actor, reason=invalidation_reason)
+        if was_approved:
+            # Dean-authorized post-approval reassignment: the final
+            # approval is superseded (history preserved in approval
+            # records) and must be re-earned through the full chain.
+            app.final_approval_signature = None
+            app.save(update_fields=['final_approval_signature'])
     log_audit(
         actor,
-        'application.panel_correction' if correction else 'application.panel_assignment',
+        'application.panel_reassignment' if old else (
+            'application.panel_correction' if correction else 'application.panel_assignment'
+        ),
         target=app,
-        summary=f'Assigned {faculty.name} as {assignment.get_position_display()}.',
+        summary=(
+            f'Replaced {old.panelist.name if old and old.panelist else "previous assignee"} '
+            f'with {faculty.name} as {assignment.get_position_display()}.'
+            if old else f'Assigned {faculty.name} as {assignment.get_position_display()}.'
+        ),
         metadata={
             'assignment_id': assignment.assignmentID,
             'replaced_assignment_id': getattr(old, 'assignmentID', None),
+            'previous_faculty_id': old.panelist_id if old else None,
+            'previous_faculty_name': old.panelist.name if old and old.panelist else None,
+            'new_faculty_id': faculty.facultyID,
+            'new_faculty_name': faculty.name,
+            'position': position,
+            'reason': (reason or '').strip(),
+            'actor_role': get_account_type(actor) or '',
+            'previous_status': previous_status,
+            'new_status': app.status,
             'correction': bool(correction), 'attempt': app.current_attempt,
             'endorsement_invalidated': bool(changed_after_endorsement and not correction),
         },
     )
+    if old and old.panelist and getattr(old.panelist, 'user_id', None):
+        replaced_user = old.panelist.user
+        if replaced_user and getattr(replaced_user, 'is_active', False):
+            notify(
+                replaced_user, 'Panel reassignment',
+                f'You were replaced as {assignment.get_position_display()} for '
+                f'{app.research_title or "a defense application"}.'
+                + (f' Reason: {reason.strip()}' if (reason or '').strip() else ''),
+                'panel_assignment', '/panel',
+                {'assignment_id': old.assignmentID, 'application_id': app.applicationID},
+            )
     link_user = faculty.user
     if link_user and getattr(link_user, 'is_active', False):
         notify(
@@ -1746,31 +1830,307 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
 
 
 @transaction.atomic
-def remove_panelist(app, assignment_id, actor, correction=False):
-    if app.status == 'approved':
-        raise WorkflowError('Panel assignments are fixed after final approval.', 'locked')
+def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
+    previous_status = app.status
+    if app.status == 'approved' and get_account_type(actor) != 'dean':
+        raise WorkflowError(
+            'Panel assignments are fixed after final approval. Only the Dean may authorize a post-approval reassignment.',
+            'locked',
+        )
     if app.panel_locked and not correction:
         raise WorkflowError('The panel is locked; use the Department Head correction action.', 'locked')
     assignment = PanelAssignment.objects.filter(
         assignmentID=assignment_id, application=app,
         attempt=app.current_attempt, is_active=True,
-    ).first()
+    ).select_related('panelist', 'panelist__user').first()
     if not assignment:
         raise WorkflowError('Assignment not found.', 'invalid')
     if assignment.position == 'adviser':
-        raise WorkflowError('Adviser assignments cannot be removed here.', 'invalid')
-    changed_after_endorsement = bool(app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('adviser_endorsed', 'panel_review', 'recommended'))
+        raise WorkflowError('The Adviser assignment cannot be removed; replace it with a new Adviser instead.', 'invalid')
+    changed_after_endorsement = bool(
+        app.status == 'approved'
+        or app.adviser_endorsed_at or is_endorsed_for_attempt(app)
+        or app.status in ('adviser_endorsed', 'panel_review', 'recommended')
+    )
+    was_approved = app.status == 'approved'
     assignment.is_active = False
     assignment.save(update_fields=['is_active', 'updated_at'])
     app.panel_locked = False
     app.save(update_fields=['panel_locked'])
     if changed_after_endorsement and not correction:
-        _invalidate_endorsement_for_reselection(app, actor=actor, reason='Panel composition changed after endorsement; renewed Adviser endorsement and panel review are required.')
+        invalidation_reason = 'Panel composition changed after endorsement; renewed Adviser endorsement and panel review are required.'
+        if (reason or '').strip():
+            invalidation_reason += f' Reason: {reason.strip()}'
+        _invalidate_endorsement_for_reselection(app, actor=actor, reason=invalidation_reason)
+        if was_approved:
+            app.final_approval_signature = None
+            app.save(update_fields=['final_approval_signature'])
     log_audit(actor, 'application.panel_removed', target=app,
               summary=f'Removed {assignment.panelist} from the panel.',
-              metadata={'assignment_id': assignment_id, 'correction': bool(correction), 'endorsement_invalidated': bool(changed_after_endorsement and not correction)},
+              metadata={
+                  'assignment_id': assignment_id, 'correction': bool(correction),
+                  'previous_faculty_id': assignment.panelist_id,
+                  'previous_faculty_name': assignment.panelist.name if assignment.panelist else None,
+                  'position': assignment.position,
+                  'reason': (reason or '').strip(),
+                  'actor_role': get_account_type(actor) or '',
+                  'previous_status': previous_status,
+                  'new_status': app.status,
+                  'endorsement_invalidated': bool(changed_after_endorsement and not correction),
+              },
               )
+    removed_user = assignment.panelist.user if assignment.panelist and assignment.panelist.user_id else None
+    if removed_user and getattr(removed_user, 'is_active', False):
+        notify(
+            removed_user, 'Panel reassignment',
+            f'You were removed as {assignment.get_position_display()} for '
+            f'{app.research_title or "a defense application"}.'
+            + (f' Reason: {reason.strip()}' if (reason or '').strip() else ''),
+            'panel_assignment', '/panel',
+            {'assignment_id': assignment_id, 'application_id': app.applicationID},
+        )
     return assignment
+
+
+def reassignment_role(user, app, assignment=None):
+    """Direct-reassignment authority for an application assignment.
+
+    Dean and the application's Department Head may replace any assignment
+    (including the Adviser). The assigned Adviser may replace panelist
+    positions only — never their own Adviser assignment. Students and
+    administrators have no direct authority (admin is system-only here).
+    """
+    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
+        return None
+    if get_account_type(user) == 'dean':
+        return 'dean'
+    if can_manage_department(user, app.department):
+        return 'department_head'
+    if assignment is not None and assignment.position == 'adviser':
+        return None
+    if _can_act_as_adviser_for_app(user, app):
+        return 'adviser'
+    return None
+
+
+@transaction.atomic
+def replace_assignment(app, assignment_id, faculty, actor, reason=''):
+    """Audited, reason-required reassignment of one active assignment."""
+    if not (reason or '').strip():
+        raise WorkflowError('A reason is required for reassignment.', 'reason_required')
+    old = PanelAssignment.objects.filter(
+        assignmentID=assignment_id, application=app,
+        attempt=app.current_attempt, is_active=True,
+    ).select_related('panelist').first()
+    if not old:
+        raise WorkflowError('The assignment to replace was not found.', 'invalid')
+    role = reassignment_role(actor, app, old)
+    if not role:
+        raise WorkflowError(
+            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
+            'forbidden',
+        )
+    if app.status == 'approved' and role != 'dean':
+        raise WorkflowError(
+            'Only the Dean may authorize reassignment after final approval.',
+            'locked',
+        )
+    return assign_panelist(
+        app, faculty, old.position, actor,
+        replace_assignment=old.assignmentID, correction=False, reason=reason,
+    )
+
+
+@transaction.atomic
+def request_assignment_change(app, assignment, actor, faculty, reason=''):
+    """Student/group-member reassignment request: notify, change nothing."""
+    if not (reason or '').strip():
+        raise WorkflowError('A reason is required to request a reassignment.', 'reason_required')
+    linked_nomination = getattr(app, 'nomination', None) if getattr(app, 'nomination_id', None) else None
+    if not is_group_member(actor, app) and not (linked_nomination and is_group_member(actor, linked_nomination)):
+        raise WorkflowError('Only a member of the research group may request a reassignment.', 'forbidden')
+    notify_department_heads(
+        app.department, 'Panel reassignment requested',
+        f'A reassignment was requested for {app.research_title or "a defense application"}: '
+        f'{assignment.panelist.name if assignment.panelist else "the current assignee"} '
+        f'({assignment.get_position_display()}) may need to be replaced by {faculty.name}. Reason: {reason.strip()}',
+        '/department-head', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
+    )
+    if app.adviser_id and getattr(app.adviser, 'user_id', None):
+        notify(
+            app.adviser.user, 'Panel reassignment requested',
+            f'A reassignment was requested for {app.research_title or "a defense application"}. Reason: {reason.strip()}',
+            'workflow', '/panel', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
+        )
+    log_audit(
+        actor, 'application.reassignment_requested', target=app,
+        summary=f'Reassignment requested for {assignment.get_position_display()}.',
+        metadata={
+            'assignment_id': assignment.assignmentID,
+            'previous_faculty_id': assignment.panelist_id,
+            'requested_faculty_id': faculty.facultyID if faculty else None,
+            'requested_faculty_name': faculty.name if faculty else None,
+            'position': assignment.position,
+            'reason': reason.strip(),
+            'actor_role': get_account_type(actor) or '',
+            'previous_status': app.status, 'new_status': app.status,
+        },
+    )
+    return assignment
+
+
+@transaction.atomic
+def replace_nomination_assignment(nomination, role_position, faculty, actor, reason=''):
+    """Replace one Panel Nomination roster entry (adviser or panelist).
+
+    Delegates to the seeded application's assignment flow when an active
+    assignment exists for the role; otherwise updates the roster snapshot
+    directly. Returns ``(assignment_or_none, requested)`` — ``requested``
+    is True when a student-group request was recorded instead of a change.
+    """
+    if not (reason or '').strip():
+        raise WorkflowError('A reason is required for reassignment.', 'reason_required')
+    if not faculty:
+        raise WorkflowError('A valid faculty member is required.', 'invalid')
+    ok, msg = _panel_registration_ok_for_faculty(faculty)
+    if not ok:
+        raise WorkflowError(msg, 'panel_registration_required')
+    role_position = (role_position or '').strip()
+    roster = nomination.faculty_roster or nomination_roster(nomination)
+    entry = next((item for item in roster if item.get('role') == role_position), None)
+    if entry is None:
+        raise WorkflowError('That nomination role does not exist.', 'invalid')
+
+    # Direct authority on the nomination itself.
+    direct_role = None
+    if get_account_type(actor) == 'dean':
+        direct_role = 'dean'
+    elif can_manage_department(actor, nomination.department):
+        direct_role = 'department_head'
+    elif role_position != 'adviser' and is_nomination_adviser(actor, nomination):
+        direct_role = 'adviser'
+    if nomination.status == 'approved' and direct_role != 'dean' and not is_group_member(actor, nomination):
+        raise WorkflowError('Only the Dean may authorize reassignment after nomination approval.', 'locked')
+
+    seeded_app = seeded_nomination_application(nomination)
+    existing_assignment = None
+    if seeded_app:
+        existing_assignment = (
+            PanelAssignment.objects.filter(
+                application=seeded_app, position=role_position,
+                attempt=seeded_app.current_attempt, is_active=True,
+            ).select_related('panelist').first()
+        )
+    if existing_assignment is not None:
+        # Delegate: authorization, supersession, endorsement invalidation,
+        # roster sync, audit and notifications all happen in this path.
+        # Students/group members fall through to the request path below.
+        app_role = reassignment_role(actor, seeded_app, existing_assignment)
+        if app_role:
+            assignment = replace_assignment(
+                seeded_app, existing_assignment.assignmentID, faculty, actor, reason=reason,
+            )
+            return assignment, False
+        if is_group_member(actor, nomination) or is_group_member(actor, seeded_app):
+            request_assignment_change(seeded_app, existing_assignment, actor, faculty, reason=reason)
+            return None, True
+        raise WorkflowError(
+            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
+            'forbidden',
+        )
+
+    if not direct_role:
+        if is_group_member(actor, nomination):
+            notify_department_heads(
+                nomination.department, 'Panel reassignment requested',
+                f'A reassignment was requested for the nomination '
+                f'{nomination.research_title or "Panel Nomination"}: roster role {role_position} '
+                f'may need to be replaced by {faculty.name}. Reason: {reason.strip()}',
+                '/department-head', {'nomination_id': nomination.panelID},
+            )
+            adviser_user = _nomination_adviser_user(nomination)
+            if adviser_user:
+                notify(
+                    adviser_user, 'Panel reassignment requested',
+                    f'A reassignment was requested for {nomination.research_title or "a panel nomination"}. Reason: {reason.strip()}',
+                    'workflow', '/panel', {'nomination_id': nomination.panelID},
+                )
+            log_audit(
+                actor, 'nomination.reassignment_requested', target=nomination,
+                summary=f'Nomination reassignment requested for {role_position}.',
+                metadata={
+                    'role': role_position,
+                    'previous_faculty_id': entry.get('faculty_id'),
+                    'requested_faculty_id': faculty.facultyID,
+                    'requested_faculty_name': faculty.name,
+                    'reason': reason.strip(),
+                    'actor_role': get_account_type(actor) or '',
+                    'previous_status': nomination.status, 'new_status': nomination.status,
+                },
+            )
+            return None, True
+        raise WorkflowError(
+            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
+            'forbidden',
+        )
+
+    if faculty.facultyID in {
+        item.get('faculty_id') for item in roster if item is not entry and item.get('faculty_id')
+    }:
+        raise WorkflowError('Panelists must be distinct.', 'duplicate')
+    previous_faculty_id = entry.get('faculty_id')
+    previous_status = nomination.status
+    entry['faculty_id'] = faculty.facultyID
+    entry['name'] = faculty.name
+    entry['title'] = faculty.title or ''
+    nomination.faculty_roster = roster
+    sync_legacy_roster_fields(nomination, roster)
+    fields = ['faculty_roster', 'adviser', 'panel_chair', 'panel1', 'panel2', 'panel3']
+    if nomination.status == 'approved' and direct_role == 'dean':
+        # Post-approval roster change by the Dean: the nomination must be
+        # re-approved (previous decisions remain in review history).
+        nomination.status = 'submitted'
+        nomination.adviser_approved_at = None
+        nomination.adviser_approved_by = None
+        nomination.department_head_approved_at = None
+        nomination.department_head_approved_by = None
+        nomination.approved_at = None
+        fields += ['status', 'adviser_approved_at', 'adviser_approved_by',
+                   'department_head_approved_at', 'department_head_approved_by', 'approved_at']
+    elif role_position == 'adviser' and nomination.status not in ('draft', 'rejected', 'revision_required'):
+        # A new Adviser has not reviewed this nomination: reset to awaiting
+        # Adviser review (previous adviser decision stays in history).
+        nomination.status = 'submitted'
+        nomination.adviser_approved_at = None
+        nomination.adviser_approved_by = None
+        nomination.department_head_approved_at = None
+        nomination.department_head_approved_by = None
+        nomination.approved_at = None
+        fields += ['status', 'adviser_approved_at', 'adviser_approved_by',
+                   'department_head_approved_at', 'department_head_approved_by', 'approved_at']
+    nomination.save(update_fields=fields)
+    log_audit(
+        actor, 'nomination.reassignment', target=nomination,
+        summary=f'Replaced {role_position} with {faculty.name} on the nomination roster.',
+        metadata={
+            'role': role_position,
+            'previous_faculty_id': previous_faculty_id,
+            'new_faculty_id': faculty.facultyID,
+            'new_faculty_name': faculty.name,
+            'reason': reason.strip(),
+            'actor_role': direct_role,
+            'previous_status': previous_status,
+            'new_status': nomination.status,
+        },
+    )
+    if faculty.user_id and getattr(faculty.user, 'is_active', False):
+        notify(
+            faculty.user, 'Panel nomination assignment',
+            f'You were nominated for {role_position} on {nomination.research_title or "a panel nomination"}.',
+            'panel_assignment', '/user/panel-nomination',
+            {'nomination_id': nomination.panelID},
+        )
+    return None, False
 
 
 @transaction.atomic
