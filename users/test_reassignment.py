@@ -9,12 +9,13 @@ from django.utils import timezone
 
 from .models import (
     ApplicationDefense, AuditLog, DefenseApprovalRecord, Faculty,
-    Notification, PanelAssignment, PanelRegistration, UserAccount,
+    Notification, PanelApplication, PanelAssignment, PanelRegistration, UserAccount,
 )
 from .test_workflow import WorkflowTestBase, _body
 from .workflow_services import (
-    WorkflowError, adviser_endorse_application, respond_to_assignment,
-    review_student_registration, seed_assignments_from_roster,
+    WorkflowError, adviser_endorse_application, adviser_review_nomination,
+    respond_to_assignment, review_student_registration, revise_nomination,
+    save_nomination, seed_assignments_from_roster,
     submit_student_registration,
 )
 
@@ -263,6 +264,68 @@ class ReassignmentTests(WorkflowTestBase):
         if res.status_code == 200:
             self.assertTrue(_body(res)['requested'])
             self.assertEqual(nom.faculty_roster, before)
+
+    def _nomination_payload(self, title):
+        return {
+            'department': DEPT, 'research_title': title,
+            'lead_researcher': 'Juan Dela Cruz',
+            'proponents': [
+                {'name': 'Juan Dela Cruz'}, {'name': 'Maria Santos'}, {'name': 'Ana Reyes'},
+            ],
+            'faculty_roster': [
+                {'role': 'adviser', 'faculty_id': self.p1.facultyID},
+                {'role': 'panel_chair', 'faculty_id': self.p2.facultyID},
+                {'role': 'panel1', 'faculty_id': self.p3.facultyID},
+                {'role': 'panel2', 'faculty_id': self.p4.facultyID},
+                {'role': 'panel3', 'faculty_id': self.p5.facultyID},
+            ],
+        }
+
+    def test_duplicate_create_reuses_draft_and_rejects_after_submit(self):
+        payload = self._nomination_payload('Duplicate Draft Research')
+        first, _ = save_nomination(self.student, payload)
+        second, created_second = save_nomination(self.student, payload)
+        self.assertEqual(first.panelID, second.panelID)
+        self.assertFalse(created_second)
+        self.assertEqual(
+            PanelApplication.objects.filter(
+                user=self.student, research_title='Duplicate Draft Research',
+            ).count(),
+            1,
+        )
+        submitted, _ = save_nomination(self.student, payload, nomination=first, submit=True)
+        self.assertEqual(submitted.status, 'submitted')
+        # A fresh create for the same title cannot mint a duplicate, and
+        # cannot resubmit/reset the in-review nomination.
+        with self.assertRaises(WorkflowError) as ctx:
+            save_nomination(self.student, payload, submit=True)
+        self.assertEqual(ctx.exception.code, 'blocked')
+        with self.assertRaises(WorkflowError):
+            save_nomination(self.student, payload)
+        submitted.refresh_from_db()
+        self.assertEqual(submitted.status, 'submitted')
+
+    def test_rejected_nomination_resubmits_as_revision(self):
+        payload = self._nomination_payload('Rejected Resubmit Research')
+        nom, _ = save_nomination(self.student, payload, submit=True)
+        nom = adviser_review_nomination(nom, self.p1.user, 'rejected', comments='Fix the panel.')
+        self.assertEqual(nom.status, 'rejected')
+        self.assertEqual(nom.decision_reason, 'Fix the panel.')
+        # Creating a brand-new nomination for a returned title is refused;
+        # the existing record must be revised instead.
+        with self.assertRaises(WorkflowError) as ctx:
+            save_nomination(self.student, payload)
+        self.assertEqual(ctx.exception.code, 'blocked')
+        # Revision flow: attempt increments, resubmission succeeds, and the
+        # returned decision stays in the audit/review history.
+        nom = revise_nomination(nom, self.student)
+        self.assertEqual(nom.status, 'draft')
+        self.assertGreaterEqual(nom.current_attempt, 2)
+        resubmitted, _ = save_nomination(self.student, payload, nomination=nom, submit=True)
+        self.assertEqual(resubmitted.status, 'submitted')
+        self.assertTrue(AuditLog.objects.filter(
+            action='nomination.adviser_rejected', target_id=str(nom.panelID),
+        ).exists() or AuditLog.objects.filter(action__contains='adviser_rejected').exists())
 
     def test_cross_department_tcm_adviser_registration_flow(self):
         tcm_adviser = self._make_faculty('Dr. Tee Cee Em', 'TCM')

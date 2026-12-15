@@ -979,6 +979,31 @@ def save_nomination(user, data, nomination=None, submit=False):
         # owner's gate either. Non-student owners are not gated here.
         if nomination.user_id != getattr(user, 'userID', None):
             ensure_student_registration_approved(nomination.user)
+    if nomination is None:
+        # Duplicate prevention: creating without an explicit nomination
+        # reuses the caller's existing draft for the same title instead of
+        # minting a second record for the same active cycle. Submitted /
+        # in-review / approved nominations reject duplicate creation, and
+        # returned nominations must go through the revision flow on the
+        # existing record so history is preserved.
+        title = ((data or {}).get('research_title') or '').strip()
+        if title:
+            existing = PanelApplication.objects.filter(
+                user=user, research_title__iexact=title,
+            ).order_by('-created_at', '-panelID').first()
+            if existing:
+                if existing.status == 'draft':
+                    nomination = existing
+                elif existing.status in ('rejected', 'revision_required'):
+                    raise WorkflowError(
+                        'This nomination was returned for revision. Revise and resubmit the existing nomination instead of creating a duplicate.',
+                        'blocked',
+                    )
+                else:
+                    raise WorkflowError(
+                        'This nomination has already been submitted and is awaiting review. Duplicate submissions are not allowed.',
+                        'blocked',
+                    )
     created = nomination is None
     nomination = nomination or PanelApplication(user=user, status='draft')
     apply_nomination_data(nomination, data, user)
