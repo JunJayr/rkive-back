@@ -484,10 +484,11 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
             record_panel_decision(app, self.admin, 'approved', file_obj=self.signature())
 
     def test_registered_signature_is_affixed_on_approval(self):
+        # The centralized profile signature is now the authoritative
+        # source: approval snapshots it (panel-registration remains fallback).
         _nom, app = self._endorsed_app('Registered Signature Research')
-        reg = PanelRegistration.objects.get(user=self.p3.user)
         marker = _png((0, 128, 0))
-        reg.signature.save('registered.png', ContentFile(marker), save=True)
+        self.p3.user.signature.save('profile.png', ContentFile(marker), save=True)
         approval, _app = record_panel_decision(app, self.p3.user, 'approved')
         self.assertEqual(approval.status, 'approved')
         approval.signature.open('rb')

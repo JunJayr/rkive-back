@@ -7,6 +7,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -19,7 +20,7 @@ from .models import (
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
-    is_admin, is_dean, is_research_admin, is_superadmin, log_audit,
+    is_admin, is_dean, is_research_admin, is_superadmin, log_audit, paginate_queryset,
 )
 from .workflow_services import (
     APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError, admin_intervention,
@@ -46,7 +47,8 @@ from .workflow_services import (
     set_nomination_decision, stage_of, stage_gate,
     submission_blockers, submit_panel_registration, submit_student_registration,
     ensure_student_registration_approved, matching_department_values,
-    student_registration_gate,
+    student_registration_gate, get_panel_student_detail, list_panel_assignments,
+    list_panel_evaluations, list_panel_students,
     sync_nomination_approval_from_invitations,
     unlock_panel_for_correction, user_department,
 )
@@ -170,6 +172,23 @@ class ApplicationListCreateView(APIView):
         else:
             ids = [a.applicationID for a in qs if can_view_application(user, a)]
             qs = qs.filter(applicationID__in=ids)
+        if 'page' in request.GET:
+            # Additive server-side pagination (only when requested, so
+            # existing list-shaped clients are unaffected).
+            try:
+                page_size = min(max(int(request.GET.get('page_size') or 20), 1), 100)
+                page = max(int(request.GET.get('page') or 1), 1)
+            except (TypeError, ValueError):
+                return _error('page and page_size must be integers.')
+            total = qs.count()
+            total_pages = max(1, -(-total // page_size))
+            page = min(page, total_pages)
+            start = (page - 1) * page_size
+            return Response({
+                'results': [serialize_application(a, user, include_history=False) for a in qs[start:start + page_size]],
+                'count': total, 'page': page, 'page_size': page_size,
+                'total_pages': total_pages,
+            })
         return Response([serialize_application(a, user, include_history=False) for a in qs[:200]])
 
     def post(self, request):
@@ -472,6 +491,107 @@ class StudentRegistrationView(APIView):
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_student_registration(user), status=201)
+
+
+def _serialize_profile(user):
+    return {
+        'first_name': user.first_name or '',
+        'last_name': user.last_name or '',
+        'email': user.email or '',
+        'department': getattr(user, 'department', '') or '',
+        'account_type': get_account_type(user),
+        'role': get_account_type(user),
+        'is_active': bool(user.is_active),
+        'has_signature': bool(getattr(user, 'signature', None)),
+    }
+
+
+class ProfileView(APIView):
+    """The signed-in user's own profile (all roles).
+
+    Only basic profile fields are editable here; email and role are never
+    changed through this endpoint (role changes stay in Admin account
+    management with their existing authorization and audit trail).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(_serialize_profile(request.user))
+
+    def patch(self, request):
+        user = request.user
+        changed = []
+        for field in ('first_name', 'last_name', 'department'):
+            if field in request.data:
+                value = (request.data.get(field) or '').strip()
+                if field in ('first_name', 'last_name') and not value:
+                    continue
+                if getattr(user, field) != value:
+                    setattr(user, field, value)
+                    changed.append(field)
+        if changed:
+            user.save(update_fields=changed)
+            log_audit(user, 'user.profile_updated', target=user,
+                      summary='Updated own profile.',
+                      metadata={'fields': sorted(changed)}, request=request)
+        return Response(_serialize_profile(user))
+
+
+class ProfileSignatureView(APIView):
+    """Centralized per-user signature: upload/replace and remove.
+
+    Updating replaces only the profile signature used for *future*
+    approvals; previously recorded approval signature files are
+    independent snapshots and are never modified here.
+    """
+    permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser)
+
+    def post(self, request):
+        from .workflow_services import validate_signature_image
+        upload = request.FILES.get('signature')
+        if not upload:
+            return _error('Choose a signature image to upload.')
+        try:
+            detected, content = validate_signature_image(upload)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        except Exception as exc:  # validation errors surface as a clear 400
+            return _error(str(exc))
+        import uuid as _uuid
+        from django.core.files.base import ContentFile as _ContentFile
+        ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+        name = f'user_{request.user.userID}_{_uuid.uuid4().hex[:12]}{ext}'
+        request.user.signature.save(name, _ContentFile(content), save=True)
+        log_audit(request.user, 'user.signature_updated', target=request.user,
+                  summary='Updated own profile signature.', request=request)
+        return Response(_serialize_profile(request.user))
+
+    def delete(self, request):
+        user = request.user
+        if not getattr(user, 'signature', None):
+            return _error('No signature is saved.', 404)
+        user.signature.delete(save=False)
+        user.signature = None
+        user.save(update_fields=['signature'])
+        log_audit(user, 'user.signature_removed', target=user,
+                  summary='Removed own profile signature.', request=request)
+        return Response(_serialize_profile(user))
+
+
+class ProfileSignatureImageView(APIView):
+    """Serve the signed-in user's own profile signature (never public media)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        signature = getattr(request.user, 'signature', None)
+        if not signature:
+            raise Http404('No signature on file.')
+        return FileResponse(
+            signature.open('rb'),
+            content_type=_signature_content_type(signature.name),
+            filename=os.path.basename(signature.name),
+        )
 
 
 class StudentRegistrationReviewView(APIView):
@@ -1086,30 +1206,198 @@ class ScheduleConfirmView(APIView):
         return Response(serialize_schedule(confirmed))
 
 
+class MyGroupsView(APIView):
+    """Groups I advise vs groups where I am an accepted panelist.
+
+    Optional additive pagination/search (``q``, ``stage``,
+    ``advising_page``, ``panelist_page``, ``page_size``); each list is
+    paginated independently and reports its own totals.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .workflow_services import my_groups_for_user
+        groups = my_groups_for_user(request.user)
+        query = (request.GET.get('q') or '').strip().casefold()
+        stage = (request.GET.get('stage') or '').strip().lower()
+
+        def filtered(items):
+            result = items
+            if stage:
+                result = [item for item in result if item.get('stage') == stage]
+            if query:
+                def matches(item):
+                    haystacks = [
+                        item.get('research_title') or '',
+                        item.get('lead_researcher') or '',
+                        item.get('department') or '',
+                        ' '.join(item.get('group_members') or []),
+                    ]
+                    return any(query in value.casefold() for value in haystacks)
+                result = [item for item in result if matches(item)]
+            return result
+
+        def paginate(key, page_param):
+            items = filtered(groups[key])
+            try:
+                page_size = min(max(int(request.GET.get('page_size') or 10), 1), 50)
+            except (TypeError, ValueError):
+                page_size = 10
+            try:
+                page = max(int(request.GET.get(page_param) or 1), 1)
+            except (TypeError, ValueError):
+                page = 1
+            total = len(items)
+            total_pages = max(1, -(-total // page_size))
+            page = min(page, total_pages)
+            start = (page - 1) * page_size
+            return {
+                'results': items[start:start + page_size],
+                'total': total, 'page': page,
+                'page_size': page_size, 'total_pages': total_pages,
+            }
+
+        return Response({
+            'advising': paginate('advising', 'advising_page'),
+            'panelist': paginate('panelist', 'panelist_page'),
+        })
+
+
+class PanelStudentsView(APIView):
+    """Assigned students/research groups for the signed-in panel member.
+
+    Server-side search, filtering, sorting, and pagination. Only groups
+    where the caller is the adviser of record or an accepted panelist are
+    returned (see list_panel_students).
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            return Response(list_panel_students(request.user, request.GET))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
+
+class PanelStudentDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, application_id):
+        try:
+            return Response(get_panel_student_detail(request.user, application_id))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
+
+class PanelAssignmentsView(APIView):
+    """Panel assignments belonging to the signed-in faculty member."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            return Response(list_panel_assignments(request.user, request.GET))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
+
+class PanelEvaluationsView(APIView):
+    """Pending evaluations (?tab=pending) and completed records (?tab=completed)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            return Response(list_panel_evaluations(request.user, request.GET))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
+
 class PanelScheduleView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         if not (getattr(request.user, 'is_faculty', False) or can_administer_academics(request.user)):
             return _error('Faculty access required.', 403)
-        return Response(panelist_schedules(request.user))
+        schedules = panelist_schedules(request.user)
+        # Optional additive filters; default response shape is unchanged.
+        status = (request.GET.get('status') or '').strip().lower()
+        if status:
+            schedules = [s for s in schedules if (s.get('status') or '').lower() == status]
+        date_from = (request.GET.get('from') or request.GET.get('date_from') or '').strip()
+        date_to = (request.GET.get('to') or request.GET.get('date_to') or '').strip()
+        if date_from and len(date_from) == 10:
+            schedules = [s for s in schedules if (s.get('date') or '') >= date_from]
+        if date_to and len(date_to) == 10:
+            schedules = [s for s in schedules if (s.get('date') or '') <= date_to]
+        query = (request.GET.get('q') or '').strip().casefold()
+        if query:
+            def matches(schedule):
+                haystacks = [
+                    schedule.get('research_title') or '',
+                    schedule.get('lead_researcher') or '',
+                    schedule.get('group') or '',
+                    schedule.get('department') or '',
+                    schedule.get('adviser') or '',
+                    ' '.join(schedule.get('panelists') or []),
+                ]
+                return any(query in value.casefold() for value in haystacks)
+            schedules = [s for s in schedules if matches(s)]
+        return Response(schedules)
+
+
+def _serialize_notification(notification):
+    return {
+        'notification_id': notification.notificationID,
+        'category': notification.category,
+        'title': notification.title,
+        'message': notification.message,
+        'link': notification.link,
+        'metadata': notification.metadata,
+        'is_read': notification.is_read,
+        'created_at': notification.created_at.isoformat() if notification.created_at else None,
+    }
+
+
+def _visible_notifications(user):
+    return user.notifications.filter(is_dismissed=False)
 
 
 class NotificationListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        qs = request.user.notifications.all()[:100]
-        return Response([{
-            'notification_id': n.notificationID,
-            'category': n.category,
-            'title': n.title,
-            'message': n.message,
-            'link': n.link,
-            'metadata': n.metadata,
-            'is_read': n.is_read,
-            'created_at': n.created_at.isoformat() if n.created_at else None,
-        } for n in qs])
+        qs = _visible_notifications(request.user)
+        # Opt-in pagination (used by the dedicated notifications page);
+        # without ?page= the legacy plain-list shape is preserved.
+        if 'page' in request.GET or 'page_size' in request.GET:
+            status = (request.GET.get('status') or '').strip().lower()
+            if status == 'unread':
+                qs = qs.filter(is_read=False)
+            elif status == 'read':
+                qs = qs.filter(is_read=True)
+            category = (request.GET.get('category') or '').strip()
+            if category:
+                qs = qs.filter(category=category)
+            items, meta = paginate_queryset(
+                qs, request.GET.get('page'), request.GET.get('page_size'),
+                default_size=20, max_size=50,
+            )
+            return Response({
+                **meta,
+                'results': [_serialize_notification(n) for n in items],
+                'unread_count': _visible_notifications(request.user).filter(is_read=False).count(),
+            })
+        return Response([_serialize_notification(n) for n in qs[:100]])
+
+
+class NotificationReadAllView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        updated = _visible_notifications(request.user).filter(is_read=False).update(is_read=True)
+        return Response({'message': 'All notifications marked as read.', 'updated': updated})
 
 
 class NotificationReadView(APIView):
@@ -1117,10 +1405,35 @@ class NotificationReadView(APIView):
 
     def post(self, request, notification_id):
         notification = get_object_or_404(Notification, notificationID=notification_id,
-                                         recipient=request.user)
+                                         recipient=request.user, is_dismissed=False)
         notification.is_read = True
         notification.save(update_fields=['is_read'])
         return Response({'message': 'Notification marked as read.'})
+
+
+class NotificationDismissView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, notification_id):
+        notification = get_object_or_404(Notification, notificationID=notification_id,
+                                         recipient=request.user, is_dismissed=False)
+        notification.is_dismissed = True
+        notification.dismissed_at = timezone.now()
+        # Dismissed notifications are removed from the active list; mark read to keep counts clean.
+        notification.is_read = True
+        notification.save(update_fields=['is_dismissed', 'dismissed_at', 'is_read'])
+        return Response({'message': 'Notification dismissed.'})
+
+
+class NotificationClearAllView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        now = timezone.now()
+        updated = _visible_notifications(request.user).update(
+            is_dismissed=True, dismissed_at=now, is_read=True
+        )
+        return Response({'message': 'Notifications cleared.', 'updated': updated})
 
 
 class DepartmentListCreateView(APIView):

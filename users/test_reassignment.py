@@ -327,6 +327,56 @@ class ReassignmentTests(WorkflowTestBase):
             action='nomination.adviser_rejected', target_id=str(nom.panelID),
         ).exists() or AuditLog.objects.filter(action__contains='adviser_rejected').exists())
 
+    def test_my_groups_separates_adviser_and_panelist_relationships(self):
+        from .workflow_services import my_groups_for_user
+        app = self._seeded_app('My Groups Research')
+        # Pending invitation is not a confirmed panel assignment.
+        groups = my_groups_for_user(self.p3.user)
+        self.assertEqual(groups['panelist'], [])
+        # Adviser sees the group under advising, not panelist.
+        groups = my_groups_for_user(self.p1.user)
+        self.assertEqual([g['application_id'] for g in groups['advising']], [app.applicationID])
+        self.assertEqual(groups['panelist'], [])
+        # Accepting the invitation moves it into panelist groups only.
+        assignment = self._assignment(app, 'panel1')
+        respond_to_assignment(assignment, assignment.panelist.user, True)
+        groups = my_groups_for_user(self.p3.user)
+        self.assertEqual([g['application_id'] for g in groups['panelist']], [app.applicationID])
+        self.assertEqual(groups['panelist'][0]['position'], 'panel1')
+        self.assertEqual(groups['advising'], [])
+        # Dual role: same faculty advises one group and panel-serves another
+        # (advised by someone else, so no per-application assignment clash).
+        other = ApplicationDefense.objects.create(
+            user=self.student, defense_type='concept', status='draft',
+            department=DEPT, research_title='My Groups Dual Research',
+            lead_researcher='Juan Dela Cruz', adviser=self.p2,
+            proponents=[{'name': 'Juan Dela Cruz'}],
+        )
+        PanelAssignment.objects.create(
+            application=other, panelist=self.p1, position='panel1', slot=9,
+            attempt=other.current_attempt, assigned_by=self.head,
+            response='accepted', responded_at=timezone.now(),
+        )
+        groups = my_groups_for_user(self.p1.user)
+        self.assertIn(app.applicationID, [g['application_id'] for g in groups['advising']])
+        self.assertIn(other.applicationID, [g['application_id'] for g in groups['panelist']])
+        # Students have no faculty groups.
+        groups = my_groups_for_user(self.student)
+        self.assertEqual(groups, {'advising': [], 'panelist': []})
+
+        # Server-side pagination + search on the endpoint.
+        self.client.force_authenticate(user=self.p1.user)
+        res = self.client.get('/api/panel/my-groups/?page_size=1&advising_page=1')
+        self.assertEqual(res.status_code, 200, _body(res))
+        body = _body(res)
+        self.assertEqual(len(body['advising']['results']), 1)
+        self.assertGreaterEqual(body['advising']['total'], 1)
+        self.assertEqual(body['advising']['page_size'], 1)
+        res = self.client.get('/api/panel/my-groups/?q=nomatch-zzzz')
+        self.assertEqual(res.status_code, 200, _body(res))
+        self.assertEqual(_body(res)['advising']['total'], 0)
+        self.assertEqual(_body(res)['panelist']['total'], 0)
+
     def test_cross_department_tcm_adviser_registration_flow(self):
         tcm_adviser = self._make_faculty('Dr. Tee Cee Em', 'TCM')
         student = UserAccount.objects.create_user(

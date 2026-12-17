@@ -71,6 +71,10 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         for u in [self.adviser_user, self.chair_user, self.p1_user, self.p2_user, self.p3_user]:
             reg = submit_panel_registration(u, {'full_name': f'{u.first_name} {u.last_name}', 'email': u.email, 'department': self.dept}, sig(f'{u.userID}.png'))
             review_panel_registration(reg, self.dh, 'approved')
+        # Approvers snapshot their centralized profile signature.
+        from django.core.files.base import ContentFile as _ContentFile
+        for u in [self.adviser_user, self.chair_user, self.p1_user, self.p2_user, self.p3_user, self.dh, self.dean]:
+            u.signature.save(f'user_{u.userID}_fixture.png', _ContentFile(PNG), save=True)
 
     def nomination_payload(self):
         return {

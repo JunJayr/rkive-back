@@ -108,6 +108,12 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         self.p1_user, self.p1 = panel_user('p1@example.com', 'P1', 'One')
         self.p2_user, self.p2 = panel_user('p2@example.com', 'P2', 'Two')
         self.p3_user, self.p3 = panel_user('p3@example.com', 'P3', 'Three')
+        # Approvals snapshot the signer's profile signature.
+        from django.core.files.base import ContentFile as _ContentFile
+        for approver in (self.dh, self.dean, self.adviser_user, self.chair_user, self.p1_user, self.p2_user, self.p3_user):
+            approver.signature.save(
+                f'user_{approver.userID}_fixture.png', _ContentFile(PNG_BYTES), save=True,
+            )
         self.other_adviser_user, self.other_adviser = panel_user('other-adv@example.com', 'Other', 'Adviser')
         self.outsider = UserAccount.objects.create_user(
             email='outsider@example.com', password='pass12345',
@@ -161,6 +167,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
                 lead_researcher='Stu Dent', lead_contactno='0917',
                 datetime_defense='2026-12-20T09:00', place_defense='Room 101',
                 documenter='Doc', proponents=nom.proponents,
+                adviser=self.adviser,
                 faculty_roster=nom.faculty_roster,
             )
             seed_assignments_from_roster(app, nom.faculty_roster, self.dh)
@@ -183,13 +190,14 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
     # -- main E2E ------------------------------------------------------------
     def test_full_workflow_via_api(self):
         c = self.client
-        # 1. Student creates an account (djoser registration, as frontend does).
-        res = c.post('/api/users/', {
-            'email': 'student@example.com', 'password': 'pass12345',
-            're_password': 'pass12345', 'first_name': 'Stu', 'last_name': 'Dent',
-        }, format='json')
-        self.assertEqual(res.status_code, 201, body(res))
-        student = UserAccount.objects.get(email='student@example.com')
+        # 1. Student account exists (created directly: open Djoser
+        # self-registration is closed; new applicants use the pending
+        # registration workflow covered by test_pending_registration).
+        student = UserAccount.objects.create_user(
+            email='student@example.com', password='pass12345',
+            first_name='Stu', last_name='Dent', account_type='student',
+            is_student=True, department=self.dept,
+        )
 
         # 2. Academic registration submitted by the student.
         self.auth(student)

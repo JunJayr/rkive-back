@@ -162,6 +162,47 @@ class WorkflowTestBase(MediaIsolatedTestCase, APITestCase):
         self._media_override.enable()
         self.addCleanup(self._media_override.disable)
         self.addCleanup(shutil.rmtree, self._media_root, True)
+        self._ensure_fixture_signatures()
+
+    def _ensure_fixture_signatures(self):
+        """Give approver-role fixture accounts a real profile signature file.
+
+        Approval actions snapshot the signer's profile signature; the file
+        must exist under this test's media root, so (re)create it here
+        whenever the recorded path does not exist on disk.
+        """
+        import os as _os
+        from django.core.files.base import ContentFile as _ContentFile
+        from .services import get_account_type as _get_account_type
+        for user in UserAccount.objects.all():
+            if _get_account_type(user) not in ('panel', 'department_head', 'dean'):
+                continue
+            signature = getattr(user, 'signature', None)
+            exists = False
+            if signature:
+                try:
+                    exists = _os.path.exists(signature.path)
+                except Exception:
+                    exists = False
+            if not exists:
+                # save=False + queryset update: a normal user save would
+                # fire the faculty-profile sync signal and rename fixtures.
+                user.signature.save(
+                    f'user_{user.userID}_fixture.png',
+                    _ContentFile(_signature_bytes((0, 128, 255))),
+                    save=False,
+                )
+                UserAccount.objects.filter(pk=user.pk).update(signature=user.signature.name)
+
+    def _give_signature(self, user):
+        from django.core.files.base import ContentFile as _ContentFile
+        user.signature.save(
+            f'user_{user.userID}_fixture.png',
+            _ContentFile(_signature_bytes((0, 128, 255))),
+            save=False,
+        )
+        UserAccount.objects.filter(pk=user.pk).update(signature=user.signature.name)
+        return user
 
     def make_nomination(self, title, status='approved', user=None, department=None,
                         roster=None, proponents=None):
@@ -560,6 +601,10 @@ class ApprovalSignatureTests(WorkflowTestBase):
         self.assertEqual(approval.status_code, 403, _body(approval))
 
         self.client.force_authenticate(user=self.p1.user)
+        # Centralized profile signature is the approval source; with no
+        # profile or panel-registration signature saved, approval fails.
+        UserAccount.objects.filter(pk=self.p1.user.pk).update(signature='')
+        PanelRegistration.objects.filter(user=self.p1.user).update(signature='')
         no_signature = self.client.post(
             f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
         )
@@ -635,20 +680,24 @@ class ApprovalSignatureTests(WorkflowTestBase):
         self.assertTrue(any(a['attempt'] == 1 and a['status'] == 'rejected' and a['reason'] == 'Revise Chapter 3.' for a in approvals))
 
     def test_signed_form_embeds_each_panelists_own_signature(self):
-        blue = self.signature((0, 0, 255), 'alice.png').read()
+        # Each panelist's centralized profile signature is snapshotted on
+        # approval and embedded in the signed form.
+        from django.core.files.base import ContentFile as _CF
+        blue = _signature_bytes((0, 0, 255))
+        red = _signature_bytes((255, 0, 0))
+        green = _signature_bytes((0, 255, 0))
+        for user, marker in ((self.p1.user, blue), (self.p2.user, red), (self.p3.user, green)):
+            user.signature.save(f'user_{user.userID}.png', _CF(marker), save=False)
+            UserAccount.objects.filter(pk=user.pk).update(signature=user.signature.name)
+
         self.client.force_authenticate(user=self.p1.user)
-        self.assertEqual(self.client.post(
-            f'/api/applications/{self.app.applicationID}/signature/',
-            {'signature': self.signature((0, 0, 255), 'alice.png')}, format='multipart',
-        ).status_code, 201)
         self.assertEqual(self.client.post(
             f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
         ).status_code, 200)
 
         self.client.force_authenticate(user=self.p2.user)
         self.assertEqual(self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/',
-            {'signature': self.signature((255, 0, 0), 'ben.png')}, format='multipart',
+            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
         ).status_code, 200)
 
         # The signed form is gated until every assigned panelist approves.
@@ -658,8 +707,7 @@ class ApprovalSignatureTests(WorkflowTestBase):
 
         self.client.force_authenticate(user=self.p3.user)
         self.assertEqual(self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/',
-            {'signature': self.signature((0, 255, 0), 'cara.png')}, format='multipart',
+            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
         ).status_code, 200)
 
         # Complete chain: DH recommendation + Dean final approval required for signed form.
@@ -667,6 +715,7 @@ class ApprovalSignatureTests(WorkflowTestBase):
         rec = self.client.post(f'/api/applications/{self.app.applicationID}/recommend/', {'approved': True}, format='json')
         self.assertEqual(rec.status_code, 200, _body(rec))
         dean = UserAccount.objects.create_user(email='deansig@example.com', password='pass12345', first_name='Dean', last_name='Sig', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self._give_signature(dean)
         self.client.force_authenticate(user=dean)
         fin = self.client.post(f'/api/applications/{self.app.applicationID}/final-approve/', {'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))
@@ -677,10 +726,16 @@ class ApprovalSignatureTests(WorkflowTestBase):
         self.assertEqual(response['X-Signature-Count'], '3')
         media = self.docx_media(b''.join(response.streaming_content))
         self.assertIn(blue, media)
-        self.assertIn(_signature_bytes((255, 0, 0)), media)
+        self.assertIn(red, media)
+        self.assertIn(green, media)
 
         approval = PanelApproval.objects.get(application=self.app, panelist=self.p1, attempt=1)
-        self.assertTrue(approval.signature.name.startswith(f'signatures/{self.app.applicationID}_{self.p1.facultyID}_'))
+        self.assertTrue(approval.signature)
+        approval.signature.open('rb')
+        try:
+            self.assertEqual(approval.signature.read(), blue)
+        finally:
+            approval.signature.close()
 
 
 class PanelNominationWorkflowTests(WorkflowTestBase):
@@ -898,6 +953,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         concept.refresh_from_db()
         self.assertEqual(concept.status, 'recommended')
         dean = UserAccount.objects.create_user(email='deanstage@example.com', password='pass12345', first_name='Dean', last_name='Stage', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self._give_signature(dean)
         self.client.force_authenticate(user=dean)
         fin = self.client.post(f'/api/applications/{concept.applicationID}/final-approve/', {'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))
@@ -984,6 +1040,16 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response['X-Nomination-ID'], str(nomination_id))
         self.assertEqual(PanelApplication.objects.filter(user=self.student).count(), 1)
+
+    def test_nomination_submission_is_not_blocked_by_unregistered_panelists(self):
+        # Legacy Panel/Adviser accounts may exist without a PanelRegistration
+        # record. Participation eligibility is enforced when panelists are
+        # assigned, not when the student submits the nomination.
+        PanelRegistration.objects.filter(user__in=[
+            self.p1.user, self.p2.user, self.p3.user, self.p4.user, self.p5.user,
+        ]).delete()
+        nomination = self.create_nomination('Unregistered Panel Nomination', submit=True)
+        self.assertEqual(nomination['status'], 'submitted')
 
     def test_nomination_dynamic_rows_are_saved_and_returned(self):
         title = 'Dynamic Rows Nomination'
@@ -1099,6 +1165,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         rec = self.client.post(f'/api/applications/{app.applicationID}/recommend/', {'approved': True}, format='json')
         self.assertEqual(rec.status_code, 200, _body(rec))
         dean = UserAccount.objects.create_user(email='deanroster@example.com', password='pass12345', first_name='Dean', last_name='Roster', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self._give_signature(dean)
         self.client.force_authenticate(user=dean)
         fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))
@@ -1150,6 +1217,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertEqual(app.status, 'recommended')
 
         dean = UserAccount.objects.create_user(email='deangate@example.com', password='pass12345', first_name='Dean', last_name='Gate', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
+        self._give_signature(dean)
         self.client.force_authenticate(user=dean)
         fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))

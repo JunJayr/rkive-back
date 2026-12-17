@@ -149,6 +149,12 @@ DJOSER = {
     'USER_CREATE_PASSWORD_RETYPE': True,
     'PASSWORD_RESET_CONFIRM_RETYPE': True,
     'TOKEN_MODEL': None,
+    # Open self-registration is closed: new student/panel applicants submit
+    # a pending registration that an Adviser / Department Head must approve
+    # before any UserAccount is created (see users.pending_registration_views).
+    'PERMISSIONS': {
+        'user_create': ['users.permissions.IsAdminAccount'],
+    },
 }
 
 EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'

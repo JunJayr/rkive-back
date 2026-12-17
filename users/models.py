@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models import Q
 from django.conf import settings
 from django.utils import timezone
 from .managers import UserAccountManager
@@ -27,7 +28,7 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
 
     userID = models.AutoField(primary_key=True)
     email = models.EmailField(unique=True, max_length=255)
-    password = models.CharField(max_length=100)
+    password = models.CharField(max_length=255)
     first_name = models.CharField(max_length=255)
     last_name = models.CharField(max_length=255)
 
@@ -83,6 +84,14 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
         help_text="Grandfathered legacy student: registration gate waived for historical records.",
     )
     registration_attempts = models.PositiveIntegerField(default=0)
+
+    # Centralized per-user handwritten signature (Profile page). Approval
+    # workflows copy these bytes into immutable per-approval snapshots at
+    # signing time; updating this field never alters past approvals.
+    signature = models.FileField(
+        upload_to='profile_signatures/', blank=True, null=True,
+        help_text='Centralized digital signature maintained on the Profile page.',
+    )
 
     objects = UserAccountManager()
 
@@ -196,6 +205,83 @@ class StudentProponent(models.Model):
 
     def __str__(self):
         return f'{self.name} ({self.student_id})'
+
+
+class PendingRegistration(models.Model):
+    """Pre-account registration application (student or panel).
+
+    Submitted through the public registration pages *before* any login
+    account exists. The applicant's password is stored only as a Django
+    password hash; approval creates the real ``UserAccount`` (plus the
+    linked proponent / panel-registration records) inside one transaction.
+    The ``edit_token_hash`` is the SHA-256 hash of a random recovery token
+    shown to the applicant once at submission, letting them retrieve and
+    correct a revision-required application without an account. The raw
+    token and the password are never stored or logged.
+    """
+
+    KIND_CHOICES = [
+        ('student', 'Student'),
+        ('panel', 'Panel Member'),
+    ]
+    STATUS_CHOICES = [
+        ('draft', 'Draft'),
+        ('submitted', 'Submitted'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('revision_required', 'Revision Required'),
+    ]
+
+    pendingID = models.AutoField(primary_key=True)
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES, db_index=True)
+    first_name = models.CharField(max_length=255, blank=True, default='')
+    last_name = models.CharField(max_length=255, blank=True, default='')
+    full_name = models.CharField(max_length=255, blank=True, default='')
+    email = models.EmailField(max_length=255, db_index=True)
+    password_hash = models.CharField(max_length=255)
+    edit_token_hash = models.CharField(max_length=128, blank=True, default='')
+    department = models.CharField(max_length=255, blank=True, default='')
+    adviser = models.ForeignKey(
+        Faculty, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='pending_student_registrations',
+        help_text='Assigned Adviser for pending student applications.',
+    )
+    proponents = models.JSONField(default=list, blank=True)
+    signature = models.FileField(
+        upload_to='pending_registration_signatures/', blank=True, null=True,
+        help_text='Panel applicant e-signature, copied onto PanelRegistration on approval.',
+    )
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES, default='submitted', db_index=True,
+    )
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reviewed_pending_registrations',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    decision_reason = models.TextField(blank=True, default='')
+    created_user = models.OneToOneField(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='created_from_pending_registration',
+    )
+    attempts = models.PositiveIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at', '-pendingID']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['email'],
+                condition=Q(status__in=['submitted', 'revision_required']),
+                name='unique_active_pending_email',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.email} ({self.kind}: {self.status})'
+
 
 class Department(models.Model):
     """Departments governed by Superadmin; used to scope Department Heads."""
@@ -381,6 +467,9 @@ class ApplicationDefense(models.Model):
     class Meta:
         verbose_name = "Application Defense"
         verbose_name_plural = "Student Application Defenses"
+        indexes = [
+            models.Index(fields=['department', 'status'], name='appdefense_dept_status_idx'),
+        ]
 
     def __str__(self):
         return self.research_title or f'Application {self.applicationID}'
@@ -440,6 +529,12 @@ class PanelAssignment(models.Model):
                 fields=['application', 'panelist', 'attempt'],
                 condition=models.Q(is_active=True),
                 name='uniq_active_panelist_per_attempt',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['panelist', 'is_active', 'response', 'attempt'],
+                name='panelassign_panelist_state_idx',
             ),
         ]
 
@@ -526,6 +621,12 @@ class DefenseSchedule(models.Model):
 
     class Meta:
         ordering = ['defense_date', 'start_time']
+        indexes = [
+            models.Index(
+                fields=['status', 'defense_date', 'start_time'],
+                name='defschedule_status_date_idx',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.stage} {self.defense_date} {self.start_time}-{self.end_time}'
@@ -542,6 +643,8 @@ class Notification(models.Model):
     link = models.CharField(max_length=500, blank=True, default='')
     metadata = models.JSONField(default=dict, blank=True)
     is_read = models.BooleanField(default=False)
+    is_dismissed = models.BooleanField(default=False)
+    dismissed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

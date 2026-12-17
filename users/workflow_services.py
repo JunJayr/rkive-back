@@ -4,24 +4,30 @@ This module layers the sequential Concept -> Proposal -> Final -> Manuscript
 workflow, panel assignment/acceptance, signed approvals and schedule conflict
 checks on top of the original document-generation records.
 """
+import hashlib
+import hmac
 import os
+import secrets
 import uuid
 from datetime import date, time
 from io import BytesIO
 
 from django.conf import settings
-from django.db import transaction
-from django.db.models import Q
+from django.contrib.auth.hashers import make_password
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
+from django.db.models import F, OuterRef, Q, Subquery
 from django.utils import timezone
 
 from .models import (
     ApplicationDefense, DefenseApprovalRecord, DefenseEndorsement, DefenseSchedule, Department, Faculty, Notification,
-    OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment, PanelRegistration,
+    OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment, PanelRegistration, PendingRegistration,
     StudentProponent, SubmissionReview, SystemSetting, UserAccount,
 )
 from .services import (
     get_account_type, get_faculty_profile, is_admin, is_dean, is_research_admin, is_superadmin,
-    log_audit, record_application_review,
+    log_audit, paginate_queryset, record_application_review,
 )
 from .workflow import DEFAULT_DEFENSE_STAGES
 
@@ -497,16 +503,12 @@ def nomination_blockers(nomination):
             'At least three distinct nominated faculty members are required '
             f'(currently {len(non_adviser_ids)}).'
         )
-    # Every roster member with a linked Panel/Adviser account must hold an
-    # approved panel registration before the nomination can proceed.
-    roster_ids = {
-        entry.get('faculty_id') for entry in (nomination.faculty_roster or [])
-        if entry.get('faculty_id')
-    }
-    for faculty in Faculty.objects.filter(facultyID__in=roster_ids):
-        ok, msg = _panel_registration_ok_for_faculty(faculty)
-        if not ok:
-            reasons.append(msg)
+    # Panel registration is a defense-participation requirement enforced when
+    # panelists are assigned (assign_panelist) and when a defense application
+    # is submitted. It must not block the student from submitting the
+    # nomination itself: the student cannot register on another faculty
+    # member's behalf, and unregistered nominees are simply skipped when
+    # invitations are seeded.
     return reasons
 
 
@@ -549,6 +551,26 @@ def _assigned_adviser_approved(user):
         return bool(faculty and faculty.facultyID == adviser.facultyID)
     except Exception:
         return False
+
+
+def validate_registration_adviser(adviser_id):
+    """Resolve an eligible assigned Adviser Faculty record.
+
+    The Faculty must have a linked login account that is an active
+    canonical Panel/Adviser account (stale is_faculty flags on
+    Admin/DH/Dean accounts do not qualify). Cross-department assignments
+    are legitimate (e.g. an IT student advised by TCM faculty):
+    department grouping in the selector is for organisation, not a
+    same-department restriction.
+    """
+    adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first() if adviser_id else None
+    if not adviser or not adviser.user_id:
+        raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
+    if get_account_type(adviser.user) != 'panel':
+        raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
+    if not adviser.user.is_active:
+        raise WorkflowError('Selected adviser account is inactive.', 'invalid')
+    return adviser
 
 
 def _student_registration_approved(user):
@@ -641,22 +663,7 @@ def submit_student_registration(user, data):
         raise WorkflowError('At least one proponent is required.', 'invalid')
     # adviser selection (explicit assigned adviser; only this adviser may review)
     adviser_id = data.get('adviser_id') or data.get('faculty_id') or data.get('registration_adviser_id')
-    adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first() if adviser_id else None
-    if not adviser or not adviser.user_id:
-        raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
-    # Adviser must be an active canonical Panel/Adviser account (stale
-    # is_faculty flags on Admin/DH/Dean accounts do not qualify).
-    # Cross-department assignments are legitimate (e.g. an IT student
-    # advised by TCM faculty): department grouping in the selector is for
-    # organisation, not a same-department restriction. Panel registration
-    # (Department Head approval to participate in defenses) is a
-    # downstream defense-participation requirement only — it must never
-    # gate Academic Registration submission or the assigned Adviser's
-    # review of it.
-    if get_account_type(adviser.user) != 'panel':
-        raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
-    if not adviser.user.is_active:
-        raise WorkflowError('Selected adviser account is inactive.', 'invalid')
+    adviser = validate_registration_adviser(adviser_id)
     # Preserve the previous attempt's proponents in the audit record before
     # replacing the working set for the new attempt.
     previous_proponents = [
@@ -867,7 +874,17 @@ def submit_panel_registration(user, data, signature_file=None):
         safe_name = f'panel_{user.userID}_{uuid.uuid4().hex[:12]}{ext}'
         reg.signature.save(safe_name, ContentFile(content), save=False)
     if not reg.signature:
-        raise WorkflowError('An e-signature image is required for panel registration.', 'signature_required')
+        # Centralized profile signature is the primary source now: copy its
+        # bytes onto the registration record when no file was uploaded.
+        profile_signature = _profile_signature_content(user)
+        if profile_signature:
+            from django.core.files.base import ContentFile
+            reg.signature.save(profile_signature[0], ContentFile(profile_signature[1]), save=False)
+    if not reg.signature:
+        raise WorkflowError(
+            'No signature is saved. Add your signature on your Profile page before submitting panel registration.',
+            'signature_required',
+        )
     reg.status = 'submitted'
     reg.submitted_at = timezone.now()
     reg.reviewed_at = None
@@ -928,6 +945,560 @@ def review_panel_registration(registration, actor, decision, reason=''):
     return registration
 
 
+# ---------------------------------------------------------------------------
+# Pre-account pending registrations (public student / panel applications)
+#
+# New student and panel applicants submit through the public registration
+# pages *before* any UserAccount exists. Approval by the assigned Adviser
+# (student) or the Department Head of the selected department (panel)
+# creates the real account — with the password hash captured at submission,
+# the linked proponent / PanelRegistration records and the e-signature —
+# inside one transaction. Rejection / revision requests never create an
+# account; the applicant retrieves the application with the email + recovery
+# token issued at submission (only its SHA-256 hash is stored).
+# ---------------------------------------------------------------------------
+
+PENDING_DECISIONS = {
+    'approve': 'approved', 'approved': 'approved',
+    'reject': 'rejected', 'rejected': 'rejected',
+    'revision': 'revision_required', 'revision_required': 'revision_required',
+    'request_revision': 'revision_required', 'revise': 'revision_required',
+}
+
+
+def _normalize_pending_decision(decision):
+    normalized = PENDING_DECISIONS.get((decision or '').strip().lower())
+    if not normalized:
+        raise WorkflowError('Invalid registration decision.', 'invalid')
+    return normalized
+
+
+def _hash_edit_token(token):
+    return hashlib.sha256((token or '').encode('utf-8')).hexdigest()
+
+
+def verify_pending_edit_token(pending, token):
+    """Constant-time check of the applicant recovery token."""
+    if not token or not pending.edit_token_hash or not hmac.compare_digest(
+        _hash_edit_token(token), pending.edit_token_hash
+    ):
+        raise WorkflowError('Invalid or missing registration recovery token.', 'forbidden')
+
+
+def _validate_pending_credentials(data, require=True):
+    password = data.get('password') or ''
+    if not password:
+        if require:
+            raise WorkflowError('Password is required.', 'invalid')
+        return None
+    re_password = (
+        data.get('re_password') or data.get('password_confirm')
+        or data.get('confirm_password') or ''
+    )
+    if (re_password or '') != password:
+        raise WorkflowError('Passwords do not match.', 'invalid')
+    try:
+        validate_password(password)
+    except ValidationError as exc:
+        raise WorkflowError(' '.join(exc.messages), 'invalid')
+    return password
+
+
+def _resolve_pending_department(value):
+    value = (value or '').strip()
+    if not value:
+        raise WorkflowError('Department is required.', 'invalid')
+    departments = list(Department.objects.all())
+    for department in departments:
+        if departments_match(value, department.name, departments) or departments_match(value, department.code, departments):
+            return department
+    raise WorkflowError('Select a valid department.', 'invalid')
+
+
+def _validate_pending_email(email):
+    email = (email or '').strip().lower()
+    if not email or '@' not in email:
+        raise WorkflowError('A valid email address is required.', 'invalid')
+    return email
+
+
+def _pending_email_available(email, exclude_pending_id=None):
+    if UserAccount.objects.filter(email__iexact=email).exists():
+        raise WorkflowError(
+            'This email address is already registered. Sign in instead.', 'conflict',
+        )
+    qs = PendingRegistration.objects.filter(
+        email__iexact=email, status__in=('submitted', 'revision_required'),
+    )
+    if exclude_pending_id:
+        qs = qs.exclude(pendingID=exclude_pending_id)
+    if qs.exists():
+        raise WorkflowError(
+            'This email address is already reserved by a pending registration. '
+            'Wait for its review or continue that registration.', 'conflict',
+        )
+
+
+def _normalize_pending_proponents(value, lead_name, lead_email):
+    rows = []
+    if isinstance(value, str):
+        value = [value]
+    for item in value or []:
+        if isinstance(item, dict):
+            name = (item.get('name') or '').strip()
+            email = (item.get('email') or '').strip()
+            student_number = (item.get('student_number') or '').strip()
+            is_lead = bool(item.get('is_lead'))
+        else:
+            name, email, student_number, is_lead = str(item or '').strip(), '', '', False
+        if not name:
+            continue
+        if email and '@' not in email:
+            raise WorkflowError('A proponent email address is invalid.', 'invalid')
+        rows.append({'name': name, 'email': email, 'student_number': student_number, 'is_lead': is_lead})
+    lead_name = (lead_name or '').strip()
+    if lead_name and not any(_normalize(r['name']) == _normalize(lead_name) for r in rows):
+        rows.insert(0, {'name': lead_name, 'email': lead_email or '', 'student_number': '', 'is_lead': True})
+    if not rows:
+        raise WorkflowError('At least one proponent is required.', 'invalid')
+    # Exactly one lead: the first flagged proponent wins; otherwise the
+    # registering student (matched by name), falling back to the first row.
+    lead_index = next((i for i, r in enumerate(rows) if r['is_lead']), None)
+    if lead_index is None:
+        lead_index = next(
+            (i for i, r in enumerate(rows) if _normalize(r['name']) == _normalize(lead_name)), 0,
+        )
+    for i, row in enumerate(rows):
+        row['is_lead'] = (i == lead_index)
+    return rows
+
+
+def _split_full_name(full_name):
+    parts = (full_name or '').strip().split()
+    if not parts:
+        return '', ''
+    if len(parts) == 1:
+        return parts[0], ''
+    return parts[0], ' '.join(parts[1:])
+
+
+def serialize_pending_registration(pending):
+    if not pending:
+        return None
+    adviser = getattr(pending, 'adviser', None) if pending.adviser_id else None
+    return {
+        'pending_id': pending.pendingID,
+        'id': pending.pendingID,
+        'kind': pending.kind,
+        'status': pending.status,
+        'first_name': pending.first_name or '',
+        'last_name': pending.last_name or '',
+        'full_name': pending.full_name or f'{pending.first_name} {pending.last_name}'.strip(),
+        'email': pending.email or '',
+        'department': pending.department or '',
+        'adviser_id': adviser.facultyID if adviser else None,
+        'adviser_name': adviser.name if adviser else '',
+        'proponents': pending.proponents or [],
+        'proponent_count': len(pending.proponents or []),
+        'has_signature': bool(pending.signature),
+        'signature_url': (
+            f'/api/registration/public/panel/{pending.pendingID}/signature/'
+            if pending.kind == 'panel' and pending.signature else None
+        ),
+        'submitted_at': pending.submitted_at.isoformat() if pending.submitted_at else None,
+        'reviewed_at': pending.reviewed_at.isoformat() if pending.reviewed_at else None,
+        'reviewed_by_id': pending.reviewed_by_id,
+        'decision_reason': pending.decision_reason or '',
+        'reason': pending.decision_reason or '',
+        'attempts': int(pending.attempts or 0),
+        'created_user_id': pending.created_user_id,
+        'created_at': pending.created_at.isoformat() if pending.created_at else None,
+        'updated_at': pending.updated_at.isoformat() if pending.updated_at else None,
+    }
+
+
+@transaction.atomic
+def submit_pending_student_registration(data):
+    """Create a pending student application. Creates NO UserAccount."""
+    data = data or {}
+    first_name = (data.get('first_name') or '').strip()
+    last_name = (data.get('last_name') or '').strip()
+    if not first_name or not last_name:
+        raise WorkflowError('First and last name are required.', 'invalid')
+    email = _validate_pending_email(data.get('email'))
+    password = _validate_pending_credentials(data, require=True)
+    department = _resolve_pending_department(
+        data.get('department') or data.get('registration_department'),
+    )
+    adviser = validate_registration_adviser(
+        data.get('adviser_id') or data.get('faculty_id') or data.get('registration_adviser_id'),
+    )
+    proponents = _normalize_pending_proponents(
+        data.get('proponents') or [], f'{first_name} {last_name}', email,
+    )
+    _pending_email_available(email)
+    token = secrets.token_urlsafe(32)
+    try:
+        with transaction.atomic():
+            pending = PendingRegistration.objects.create(
+                kind='student', first_name=first_name, last_name=last_name,
+                full_name=f'{first_name} {last_name}'.strip(), email=email,
+                password_hash=make_password(password),
+                edit_token_hash=_hash_edit_token(token),
+                department=department.name, adviser=adviser, proponents=proponents,
+                status='submitted', submitted_at=timezone.now(), attempts=1,
+            )
+    except IntegrityError:
+        raise WorkflowError(
+            'This email address is already reserved by a pending registration.', 'conflict',
+        )
+    notify(adviser.user, 'Student registration submitted',
+           f'{pending.full_name or email} submitted a registration and selected you as Adviser.',
+           'registration', '/panel', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
+    log_audit(None, 'pending_registration.submitted', target=pending,
+              summary='Submitted pending student registration.',
+              metadata={'kind': 'student', 'department': department.name,
+                        'adviser_id': adviser.facultyID, 'proponent_count': len(proponents), 'attempt': 1})
+    return pending, token
+
+
+@transaction.atomic
+def submit_pending_panel_registration(data, signature_file=None):
+    """Create a pending panel application. Creates NO UserAccount."""
+    data = data or {}
+    full_name_value = (data.get('full_name') or '').strip()
+    first_name = (data.get('first_name') or '').strip()
+    last_name = (data.get('last_name') or '').strip()
+    if full_name_value and not first_name:
+        first_name, derived_last = _split_full_name(full_name_value)
+        last_name = last_name or derived_last
+    if not full_name_value:
+        full_name_value = f'{first_name} {last_name}'.strip()
+    if not full_name_value:
+        raise WorkflowError('Full name is required.', 'invalid')
+    email = _validate_pending_email(data.get('email'))
+    password = _validate_pending_credentials(data, require=True)
+    department = _resolve_pending_department(data.get('department'))
+    # Signature is required pre-account (no profile signature exists yet);
+    # validate by content before persisting anything.
+    detected, content = validate_signature_image(signature_file)
+    _pending_email_available(email)
+    token = secrets.token_urlsafe(32)
+    try:
+        with transaction.atomic():
+            pending = PendingRegistration.objects.create(
+                kind='panel', first_name=first_name, last_name=last_name,
+                full_name=full_name_value, email=email,
+                password_hash=make_password(password),
+                edit_token_hash=_hash_edit_token(token),
+                department=department.name, proponents=[],
+                status='submitted', submitted_at=timezone.now(), attempts=1,
+            )
+            from django.core.files.base import ContentFile
+            ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+            pending.signature.save(
+                f'pending_{pending.pendingID}_{uuid.uuid4().hex[:12]}{ext}',
+                ContentFile(content), save=False,
+            )
+            pending.save(update_fields=['signature'])
+    except IntegrityError:
+        raise WorkflowError(
+            'This email address is already reserved by a pending registration.', 'conflict',
+        )
+    notify_department_heads(department.name, 'Panel registration submitted',
+                            f'{full_name_value} submitted a panel registration for {department.name}.',
+                            '/department-head', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
+    log_audit(None, 'pending_registration.submitted', target=pending,
+              summary='Submitted pending panel registration.',
+              metadata={'kind': 'panel', 'department': department.name, 'attempt': 1})
+    return pending, token
+
+
+def get_pending_by_token(email, token):
+    """Token-gated retrieval for applicants who have no account yet."""
+    email = (email or '').strip().lower()
+    if not email or not token:
+        raise WorkflowError('No pending registration matches that email and recovery token.', 'forbidden')
+    candidates = PendingRegistration.objects.filter(
+        email__iexact=email, status__in=('submitted', 'rejected', 'revision_required'),
+    )
+    for candidate in candidates:
+        if candidate.edit_token_hash and hmac.compare_digest(
+            _hash_edit_token(token), candidate.edit_token_hash
+        ):
+            return candidate
+    raise WorkflowError('No pending registration matches that email and recovery token.', 'forbidden')
+
+
+@transaction.atomic
+def resubmit_pending_registration(pending, data, signature_file=None):
+    """Correct a revision-required / rejected application and resubmit it.
+
+    The pending row (and its history via audit) is preserved; the assigned
+    Adviser relationship for students is unchanged.
+    """
+    data = data or {}
+    if pending.status not in ('revision_required', 'rejected'):
+        raise WorkflowError(
+            'Only a revision-required or rejected registration can be corrected and resubmitted.',
+            'invalid',
+        )
+    previous_status = pending.status
+    if pending.kind == 'student':
+        first_name = (data.get('first_name') or pending.first_name or '').strip()
+        last_name = (data.get('last_name') or pending.last_name or '').strip()
+        if not first_name or not last_name:
+            raise WorkflowError('First and last name are required.', 'invalid')
+        email = _validate_pending_email(data.get('email') or pending.email)
+        if email != (pending.email or '').lower():
+            _pending_email_available(email, exclude_pending_id=pending.pendingID)
+        if data.get('department') or data.get('registration_department'):
+            department = _resolve_pending_department(
+                data.get('department') or data.get('registration_department'),
+            )
+            pending.department = department.name
+        if data.get('proponents'):
+            pending.proponents = _normalize_pending_proponents(
+                data.get('proponents'), f'{first_name} {last_name}', email,
+            )
+        pending.first_name, pending.last_name = first_name, last_name
+        pending.full_name = f'{first_name} {last_name}'.strip()
+        pending.email = email
+    else:
+        full_name_value = (data.get('full_name') or pending.full_name or '').strip()
+        first_name = (data.get('first_name') or pending.first_name or '').strip()
+        last_name = (data.get('last_name') or pending.last_name or '').strip()
+        if full_name_value and not (data.get('first_name') or ''):
+            first_name, derived_last = _split_full_name(full_name_value)
+            last_name = (data.get('last_name') or derived_last or '').strip()
+        if not full_name_value:
+            full_name_value = f'{first_name} {last_name}'.strip()
+        if not full_name_value:
+            raise WorkflowError('Full name is required.', 'invalid')
+        email = _validate_pending_email(data.get('email') or pending.email)
+        if email != (pending.email or '').lower():
+            _pending_email_available(email, exclude_pending_id=pending.pendingID)
+        if data.get('department'):
+            pending.department = _resolve_pending_department(data.get('department')).name
+        if signature_file is not None:
+            detected, content = validate_signature_image(signature_file)
+            from django.core.files.base import ContentFile
+            ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+            pending.signature.save(
+                f'pending_{pending.pendingID}_{uuid.uuid4().hex[:12]}{ext}',
+                ContentFile(content), save=False,
+            )
+        if not pending.signature:
+            raise WorkflowError('An e-signature image is required.', 'signature_required')
+        pending.first_name, pending.last_name = first_name, last_name
+        pending.full_name, pending.email = full_name_value, email
+    password = _validate_pending_credentials(data, require=False)
+    if password:
+        pending.password_hash = make_password(password)
+    pending.attempts = (pending.attempts or 0) + 1
+    pending.status = 'submitted'
+    pending.submitted_at = timezone.now()
+    pending.reviewed_by = None
+    pending.reviewed_at = None
+    pending.decision_reason = ''
+    pending.save()
+    if pending.kind == 'student' and pending.adviser_id and pending.adviser.user:
+        notify(pending.adviser.user, 'Student registration resubmitted',
+               f'{pending.full_name or pending.email} corrected and resubmitted their registration.',
+               'registration', '/panel', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
+    elif pending.kind == 'panel':
+        notify_department_heads(pending.department, 'Panel registration resubmitted',
+                                f'{pending.full_name or pending.email} corrected and resubmitted their panel registration.',
+                                '/department-head', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
+    log_audit(None, 'pending_registration.resubmitted', target=pending,
+              summary='Resubmitted pending registration after revision request.',
+              metadata={'kind': pending.kind, 'attempt': pending.attempts, 'previous_status': previous_status})
+    return pending
+
+
+def pending_student_queue(adviser_user):
+    """Pending student applications assigned to this Adviser only."""
+    if get_account_type(adviser_user) != 'panel':
+        raise WorkflowError('Only an assigned Adviser (Panel/Adviser account) may view student registrations.', 'forbidden')
+    faculty = get_faculty_profile(adviser_user)
+    if not faculty:
+        raise WorkflowError('Only an Adviser/Panel account can view student registrations.', 'forbidden')
+    return PendingRegistration.objects.filter(
+        kind='student', adviser=faculty,
+    ).select_related('adviser', 'reviewed_by', 'created_user')
+
+
+def pending_panel_queue(actor):
+    """Pending panel applications for the actor's Department Head scope.
+
+    Admin may monitor the full queue but cannot decide applications (see
+    ``review_pending_registration``); Department Heads see only their own
+    department's applications.
+    """
+    qs = PendingRegistration.objects.filter(kind='panel').select_related(
+        'reviewed_by', 'created_user',
+    )
+    if is_admin(actor):
+        return qs
+    if not is_department_head(actor):
+        raise WorkflowError('Department scope is restricted to Department Heads.', 'forbidden')
+    departments = list(Department.objects.all())
+    values = set()
+    for scope in [user_department(actor)] + list(getattr(actor, 'program_scope', None) or []):
+        values.update(matching_department_values(scope, departments))
+    return qs.filter(department__in=values)
+
+
+def _create_student_account_from_pending(pending, reviewer):
+    if UserAccount.objects.filter(email__iexact=pending.email).exists():
+        raise WorkflowError('An account with this email already exists.', 'conflict')
+    now = timezone.now()
+    user = UserAccount(
+        email=pending.email.lower(), password=pending.password_hash,
+        first_name=pending.first_name, last_name=pending.last_name,
+        account_type='student', is_student=True, is_faculty=False,
+        is_department_head=False, is_headdept=False, is_dean=False,
+        is_staff=False, is_superuser=False, is_active=True,
+        department=pending.department,
+        registration_status='approved',
+        registration_department=pending.department,
+        registration_submitted_at=pending.submitted_at or pending.created_at,
+        registration_approved_at=now, registration_reviewed_by=reviewer,
+        registration_reason='', registration_adviser=pending.adviser,
+        registration_attempts=pending.attempts or 1,
+    )
+    user.save()
+    for idx, proponent in enumerate(pending.proponents or []):
+        StudentProponent.objects.create(
+            student=user, name=proponent.get('name', ''),
+            email=proponent.get('email', '') or '',
+            student_number=proponent.get('student_number', '') or '',
+            is_lead=bool(proponent.get('is_lead')), order=idx,
+        )
+    return user
+
+
+def _create_panel_account_from_pending(pending, reviewer):
+    if UserAccount.objects.filter(email__iexact=pending.email).exists():
+        raise WorkflowError('An account with this email already exists.', 'conflict')
+    if not pending.signature:
+        raise WorkflowError('An e-signature image is required.', 'signature_required')
+    first_name = pending.first_name or ''
+    last_name = pending.last_name or ''
+    if not first_name or not last_name:
+        derived_first, derived_last = _split_full_name(pending.full_name)
+        first_name = first_name or derived_first
+        last_name = last_name or derived_last
+    full_name_value = pending.full_name or f'{first_name} {last_name}'.strip()
+    try:
+        pending.signature.seek(0)
+        content = pending.signature.read()
+    except Exception:
+        raise WorkflowError('The submitted signature could not be read.', 'invalid')
+    if not content:
+        raise WorkflowError('The submitted signature could not be read.', 'invalid')
+    user = UserAccount(
+        email=pending.email.lower(), password=pending.password_hash,
+        first_name=first_name, last_name=last_name,
+        account_type='panel', is_student=False, is_faculty=True,
+        is_department_head=False, is_headdept=False, is_dean=False,
+        is_staff=False, is_superuser=False, is_active=True,
+        department=pending.department,
+    )
+    user.save()
+    from django.core.files.base import ContentFile
+    ext = os.path.splitext(pending.signature.name or '')[1].lower() or '.png'
+    if ext not in ('.png', '.jpg', '.jpeg', '.gif', '.webp'):
+        ext = '.png'
+    reg = PanelRegistration(
+        user=user, full_name=full_name_value, email=pending.email.lower(),
+        department=pending.department, status='approved',
+        submitted_at=pending.submitted_at or pending.created_at,
+        reviewed_by=reviewer, reviewed_at=timezone.now(), decision_reason='',
+    )
+    reg.signature.save(
+        f'panel_{user.userID}_{uuid.uuid4().hex[:12]}{ext}',
+        ContentFile(content), save=False,
+    )
+    reg.save()
+    # Link an existing unlinked Faculty record of the same name when one
+    # exists; otherwise create/link the panel account's Faculty profile.
+    # The post_save signal already created a linked Faculty profile for this
+    # new panel account, so remove that placeholder before linking the
+    # pre-existing record (Faculty.user is OneToOne).
+    faculty = Faculty.objects.filter(name__iexact=full_name_value, user__isnull=True).first()
+    if faculty:
+        Faculty.objects.filter(user=user).delete()
+        faculty.user = user
+        faculty.department = pending.department or faculty.department
+        faculty.save(update_fields=['user', 'department'])
+    faculty = ensure_faculty_profile_for_registration(reg)
+    if faculty and reg.faculty_id != faculty.facultyID:
+        reg.faculty = faculty
+        reg.save(update_fields=['faculty'])
+    # Keep the centralized profile signature in sync so profile/approval
+    # signature snapshots use the registered e-signature.
+    user.signature.save(
+        f'profile_{user.userID}_{uuid.uuid4().hex[:12]}{ext}',
+        ContentFile(content), save=False,
+    )
+    user.save(update_fields=['signature'])
+    return user
+
+
+@transaction.atomic
+def review_pending_registration(pending, actor, decision, reason=''):
+    """Approve / reject / request revision for a pending registration.
+
+    Approval atomically creates the UserAccount (and linked records);
+    rejection and revision requests never create an account. Only the
+    assigned Adviser (student) or the Department Head of the selected
+    department (panel) may decide.
+    """
+    decision = _normalize_pending_decision(decision)
+    pending = PendingRegistration.objects.select_for_update().get(pk=pending.pk)
+    if pending.status != 'submitted':
+        raise WorkflowError('This registration is not awaiting review.', 'invalid')
+    if pending.kind == 'student':
+        if get_account_type(actor) != 'panel':
+            raise WorkflowError('Only the assigned Adviser (Panel/Adviser account) may review student registrations.', 'forbidden')
+        faculty = get_faculty_profile(actor)
+        if not faculty:
+            raise WorkflowError('Only an Adviser/Panel account can review student registrations.', 'forbidden')
+        if not pending.adviser_id or pending.adviser_id != faculty.facultyID:
+            raise WorkflowError('Only the assigned Adviser may review this student registration.', 'forbidden')
+    else:
+        if not can_manage_department(actor, pending.department):
+            raise WorkflowError('You cannot review panel registrations outside your department scope.', 'forbidden')
+    if decision != 'approved' and not (reason or '').strip():
+        raise WorkflowError('A reason is required when returning a registration.', 'reason_required')
+    created_user = None
+    if decision == 'approved':
+        if pending.kind == 'student':
+            created_user = _create_student_account_from_pending(pending, actor)
+        else:
+            created_user = _create_panel_account_from_pending(pending, actor)
+    pending.status = decision
+    pending.decision_reason = '' if decision == 'approved' else reason.strip()
+    pending.reviewed_by = actor
+    pending.reviewed_at = timezone.now()
+    if created_user is not None:
+        pending.created_user = created_user
+    pending.save(update_fields=[
+        'status', 'decision_reason', 'reviewed_by', 'reviewed_at', 'created_user',
+    ])
+    log_audit(actor, f'pending_registration.{decision}', target=pending,
+              summary=f'Pending {pending.kind} registration {decision}.',
+              metadata={'kind': pending.kind, 'reason': pending.decision_reason,
+                        'user_id': created_user.userID if created_user else None})
+    if created_user is not None:
+        link = '/user' if pending.kind == 'student' else '/panel'
+        notify(created_user, 'Registration approved',
+               f'Your RKIVE {pending.kind} registration was approved. You can now sign in.',
+               'registration', link, {'pending_registration_id': pending.pendingID, 'kind': pending.kind})
+    return pending
+
+
 def ensure_faculty_profile_for_registration(registration):
     # ensure Faculty exists and is linked for approved panel accounts
     user = registration.user
@@ -963,7 +1534,7 @@ def serialize_panel_registration(reg):
         'submitted_at': reg.submitted_at.isoformat() if reg.submitted_at else None,
         'reviewed_at': reg.reviewed_at.isoformat() if reg.reviewed_at else None,
         'decision_reason': reg.decision_reason or '',
-        'has_signature': bool(reg.signature),
+        'has_signature': bool(reg.signature) or bool(getattr(reg.user, 'signature', None)),
         'signature_url': f'/api/registration/panel/{reg.registrationID}/signature/' if reg.signature else None,
     }
 
@@ -2436,6 +3007,46 @@ def _assigned_panelist_assignment(app, user):
     return faculty, assignment
 
 
+def _profile_signature_content(user):
+    """Return (name, bytes) of the user's centralized profile signature."""
+    if user is not None and getattr(user, 'userID', None):
+        # The DB row is authoritative (a cached instance may hold a stale
+        # signature filename after the profile signature was replaced).
+        try:
+            user.refresh_from_db(fields=['signature'])
+        except Exception:
+            pass
+    signature = getattr(user, 'signature', None) if user else None
+    if not signature:
+        return None
+    try:
+        path = signature.path
+    except Exception:
+        return None
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, 'rb') as handle:
+        content = handle.read()
+    if not _signature_magic_format(content[:64]):
+        return None
+    ext = os.path.splitext(path)[1].lower() or '.png'
+    if ext not in ('.png', '.jpg', '.jpeg', '.gif', '.webp'):
+        ext = '.png'
+    return (f'profile_{user.userID}_{uuid.uuid4().hex[:12]}{ext}', content)
+
+
+def _signature_snapshot_content(user, faculty=None):
+    """Bytes to snapshot for an approval: profile signature first, then the
+    legacy panel-registration signature. Returns (name, bytes, source)."""
+    profile = _profile_signature_content(user)
+    if profile:
+        return (profile[0], profile[1], 'profile')
+    registered = _registered_signature_content(faculty) if faculty else None
+    if registered:
+        return (registered[0], registered[1], 'panel_registration')
+    return None
+
+
 def _registered_signature_content(faculty):
     """Return (name, bytes) of the panelist's registered e-signature, if usable."""
     if not faculty or not getattr(faculty, 'user_id', None):
@@ -2469,7 +3080,19 @@ def attach_signature(app, user, file_obj):
         ensure_panel_registration_approved(faculty.user)
     if app.status not in ('submitted', 'pending', 'panel_review'):
         raise WorkflowError('Signatures may only be attached during panel review.', 'locked')
-    content = save_signature(file_obj, faculty, app)
+    snapshot = _signature_snapshot_content(user, faculty)
+    if snapshot:
+        from django.core.files.base import ContentFile
+        snap_name, snap_content, signature_source = snapshot
+        content = ContentFile(snap_content, name=snap_name)
+    elif file_obj is not None:
+        content = save_signature(file_obj, faculty, app)
+        signature_source = 'uploaded'
+    else:
+        raise WorkflowError(
+            'No signature is saved. Add your signature on your Profile page before attaching one.',
+            'signature_required',
+        )
     approval, _ = PanelApproval.objects.get_or_create(
         application=app, panelist=faculty, attempt=app.current_attempt,
         defaults={'assignment': assignment, 'reviewer': user, 'status': 'pending'},
@@ -2479,7 +3102,7 @@ def attach_signature(app, user, file_obj):
     approval.signature.save(content.name, content, save=True)
     log_audit(user, 'application.signature_attached', target=app,
               summary=f'{faculty.name} attached an approval signature.',
-              metadata={'approval_id': approval.approvalID, 'attempt': app.current_attempt})
+              metadata={'approval_id': approval.approvalID, 'attempt': app.current_attempt, 'signature_source': signature_source})
     notify(app.user, 'Panel signature attached',
            f'{faculty.name} attached their signature for {app.research_title or "a defense application"}.',
            'workflow', f'/user/defense-application/{stage_of(app)}',
@@ -2514,6 +3137,623 @@ def _validated_signature_file(file_obj, prefix):
     return ContentFile(content, name=f'{prefix}_{uuid.uuid4().hex[:12]}{ext}')
 
 
+def _group_member_names(app):
+    names = []
+    seen = set()
+    members = list(app.group_members.all()) if app.pk else []
+    if app.user_id and app.user not in members:
+        members = [app.user, *members]
+    for member in members:
+        label = full_name(member) or getattr(member, 'email', '')
+        if label and label.casefold() not in seen:
+            seen.add(label.casefold())
+            names.append(label)
+    if not names:
+        for proponent in (app.proponents or []):
+            label = proponent.get('name') if isinstance(proponent, dict) else str(proponent)
+            if label and label.casefold() not in seen:
+                seen.add(label.casefold())
+                names.append(label)
+    return names
+
+
+def my_groups_for_user(user):
+    """Separate Adviser and Panelist group lists for the signed-in faculty.
+
+    Advising groups come from applications whose adviser of record is the
+    user's Faculty profile (plus pre-defense nominations naming them
+    adviser). Panelist groups come only from *accepted* active panel
+    assignments in non-adviser positions — pending invitations are never
+    treated as confirmed assignments. A faculty member with both roles
+    appears in both lists, independently.
+    """
+    faculty = get_faculty_profile(user)
+    if not faculty:
+        return {'advising': [], 'panelist': []}
+
+    advising = []
+    seen_app_ids = set()
+    apps = (
+        ApplicationDefense.objects.filter(adviser_id=faculty.facultyID)
+        .select_related('user', 'nomination')
+        .order_by('-created_at', '-applicationID')
+    )
+    for app in apps:
+        seen_app_ids.add(app.applicationID)
+        owner_registration = (
+            serialize_student_registration(app.user)['status'] if app.user_id else 'draft'
+        )
+        advising.append({
+            'kind': 'application',
+            'application_id': app.applicationID,
+            'nomination_id': app.nomination_id,
+            'research_title': app.research_title or '',
+            'lead_researcher': app.lead_researcher or '',
+            'department': app.department or '',
+            'stage': stage_of(app),
+            'status': app.status,
+            'group_members': _group_member_names(app),
+            'registration_status': owner_registration,
+            'pending_requirements': submission_blockers(app),
+        })
+    # Pre-defense nominations naming this faculty as adviser (no seeded
+    # defense application in the advising list above yet).
+    for nomination in PanelApplication.objects.filter(user__isnull=False).order_by('-created_at', '-panelID'):
+        roster = nomination.faculty_roster or nomination_roster(nomination)
+        adviser_entry = next((e for e in roster if e.get('role') == 'adviser'), None)
+        if not adviser_entry or adviser_entry.get('faculty_id') != faculty.facultyID:
+            continue
+        seeded = seeded_nomination_application(nomination)
+        if seeded and seeded.applicationID in seen_app_ids:
+            continue
+        member_names = []
+        seen = set()
+        for member in nomination.group_members.all():
+            label = full_name(member) or getattr(member, 'email', '')
+            if label and label.casefold() not in seen:
+                seen.add(label.casefold())
+                member_names.append(label)
+        for proponent in (nomination.proponents or []):
+            label = proponent.get('name') if isinstance(proponent, dict) else str(proponent)
+            if label and label.casefold() not in seen:
+                seen.add(label.casefold())
+                member_names.append(label)
+        advising.append({
+            'kind': 'nomination',
+            'application_id': seeded.applicationID if seeded else None,
+            'nomination_id': nomination.panelID,
+            'research_title': nomination.research_title or '',
+            'lead_researcher': nomination.lead_researcher or '',
+            'department': nomination.department or '',
+            'stage': 'panel_nomination',
+            'status': nomination.status,
+            'group_members': member_names,
+            'registration_status': (
+                serialize_student_registration(nomination.user)['status']
+                if nomination.user_id else 'draft'
+            ),
+            'pending_requirements': nomination_blockers(nomination),
+        })
+
+    panelist = []
+    assignments = (
+        PanelAssignment.objects.filter(
+            panelist_id=faculty.facultyID, is_active=True,
+            application__current_attempt=F('attempt'),
+        )
+        .exclude(position='adviser')
+        .filter(response='accepted')
+        .select_related('application', 'application__user', 'application__nomination')
+        .order_by('-updated_at', '-assignmentID')
+    )
+    for assignment in assignments:
+        app = assignment.application
+        pending = []
+        if app.status == 'panel_review':
+            my_approval = PanelApproval.objects.filter(
+                application=app, panelist_id=faculty.facultyID,
+                attempt=app.current_attempt, status='approved',
+            ).first()
+            if not my_approval:
+                pending.append('Panel review decision pending')
+        panelist.append({
+            'kind': 'application',
+            'application_id': app.applicationID,
+            'nomination_id': app.nomination_id,
+            'assignment_id': assignment.assignmentID,
+            'research_title': app.research_title or '',
+            'lead_researcher': app.lead_researcher or '',
+            'department': app.department or '',
+            'stage': stage_of(app),
+            'status': app.status,
+            'group_members': _group_member_names(app),
+            'position': assignment.position,
+            'position_label': assignment.get_position_display(),
+            'invitation_status': assignment.response,
+            'pending_requirements': pending,
+        })
+    return {'advising': advising, 'panelist': panelist}
+
+
+# ---------------------------------------------------------------------------
+# Panel workspace: assigned students / assignments / evaluations
+#
+# Database-level, paginated listings scoped to the signed-in panel member's
+# Faculty profile. Authorization mirrors my_groups_for_user semantics:
+# advising = applications whose adviser of record is this faculty;
+# panelist = accepted, active, current-attempt, non-adviser assignments.
+# Pending invitations are never treated as confirmed assignments here.
+# ---------------------------------------------------------------------------
+
+PANEL_DECIDED_STATUSES = ('approved', 'rejected', 'revision_required')
+_PANELIST_POSITIONS = ('panel_chair', 'panel1', 'panel2', 'panel3', 'extra')
+
+
+def _panelist_assignment_q(faculty_id, prefix='panel_assignments'):
+    return Q(
+        **{
+            f'{prefix}__panelist_id': faculty_id,
+            f'{prefix}__is_active': True,
+            f'{prefix}__attempt': F('current_attempt') if prefix == 'panel_assignments' else F('application__current_attempt'),
+            f'{prefix}__response': 'accepted',
+            f'{prefix}__position__in': _PANELIST_POSITIONS,
+        }
+    )
+
+
+def _next_schedule_subquery(ref_field='pk', output='scheduleID'):
+    today = timezone.localdate()
+    return Subquery(
+        DefenseSchedule.objects.filter(
+            application=OuterRef(ref_field), is_active=True,
+            status__in=('proposed', 'confirmed'), defense_date__gte=today,
+        ).order_by('defense_date', 'start_time').values(output)[:1]
+    )
+
+
+def _schedule_brief(schedule):
+    if not schedule:
+        return None
+    return {
+        'schedule_id': schedule.scheduleID,
+        'date': schedule.defense_date.isoformat() if schedule.defense_date else None,
+        'start_time': schedule.start_time.strftime('%H:%M') if schedule.start_time else None,
+        'end_time': schedule.end_time.strftime('%H:%M') if schedule.end_time else None,
+        'venue_or_link': schedule.venue_or_link or '',
+        'status': schedule.status,
+        'stage': schedule.stage or '',
+    }
+
+
+def _lead_student_number(app):
+    owner = getattr(app, 'user', None)
+    if owner and owner.pk:
+        try:
+            props = list(owner.registration_proponents.all())
+        except Exception:
+            props = []
+        lead = next((p for p in props if p.is_lead), props[0] if props else None)
+        if lead and (lead.student_number or '').strip():
+            return lead.student_number
+    for proponent in (app.proponents or []):
+        if isinstance(proponent, dict) and (proponent.get('student_number') or '').strip():
+            return proponent['student_number']
+    return ''
+
+
+def _my_panelist_assignment(app, faculty):
+    if not faculty:
+        return None
+    return next((
+        a for a in app.panel_assignments.all()
+        if a.panelist_id == faculty.facultyID and a.is_active
+        and a.attempt == app.current_attempt and a.response == 'accepted'
+        and a.position in _PANELIST_POSITIONS
+    ), None)
+
+
+def _panel_role(app, faculty):
+    is_adviser = bool(faculty and app.adviser_id == faculty.facultyID)
+    mine = _my_panelist_assignment(app, faculty)
+    if is_adviser and mine:
+        return 'adviser_and_panelist', 'Adviser & Panelist', mine
+    if is_adviser:
+        return 'adviser', 'Research Adviser', None
+    if mine:
+        return 'panelist', mine.get_position_display(), mine
+    return '', '', mine
+
+
+def _empty_page(params):
+    _items, meta = paginate_queryset(
+        ApplicationDefense.objects.none(), params.get('page'), params.get('page_size'),
+        default_size=10, max_size=50,
+    )
+    return {**meta, 'results': []}
+
+
+def _apply_panel_filters(qs, params, prefix=''):
+    """Shared q/department/stage filtering for application-based listings."""
+    p = prefix
+    q = (params.get('q') or params.get('search') or '').strip()
+    if q:
+        qs = qs.filter(Q(
+            **{f'{p}research_title__icontains': q},
+        ) | Q(**{f'{p}lead_researcher__icontains': q}) | Q(**{f'{p}department__icontains': q}) | Q(**{
+            f'{p}user__first_name__icontains': q,
+        }) | Q(**{f'{p}user__last_name__icontains': q}) | Q(**{f'{p}user__email__icontains': q}) | Q(**{
+            f'{p}group_members__first_name__icontains': q,
+        }) | Q(**{f'{p}group_members__last_name__icontains': q}) | Q(**{f'{p}group_members__email__icontains': q}) | Q(**{
+            f'{p}user__registration_proponents__student_number__icontains': q,
+        }))
+    department = (params.get('department') or '').strip()
+    if department:
+        values = matching_department_values(department, list(Department.objects.all()))
+        qs = qs.filter(**{f'{p}department__in': values})
+    stage = (params.get('stage') or params.get('defense_type') or '').strip().lower()
+    if stage and stage != 'panel_nomination':
+        qs = qs.filter(**{f'{p}defense_type': stage})
+    return qs
+
+
+def _apply_panel_sort(qs, params, default_order):
+    sort = (params.get('sort') or params.get('ordering') or '').strip().lower()
+    if sort in ('title', 'research_title'):
+        return qs.order_by('research_title', '-created_at', '-applicationID')
+    if sort in ('lead', 'student', 'student_name'):
+        return qs.order_by('lead_researcher', '-created_at', '-applicationID')
+    if sort in ('defense_date', 'next_defense'):
+        return qs.order_by(F('_next_date').asc(nulls_last=True), '-created_at', '-applicationID')
+    if sort in ('oldest',):
+        return qs.order_by('created_at', 'applicationID')
+    return qs.order_by(*default_order)
+
+
+def _schedule_map_for(ids):
+    ids = {i for i in ids if i}
+    if not ids:
+        return {}
+    return {s.scheduleID: s for s in DefenseSchedule.objects.filter(scheduleID__in=ids)}
+
+
+def list_panel_students(user, params):
+    """Paginated assigned-students listing for the panel workspace."""
+    params = params or {}
+    faculty = get_faculty_profile(user)
+    if not faculty:
+        result = _empty_page(params)
+        result['stats'] = {
+            'total_students': 0, 'active_research_groups': 0,
+            'students_with_upcoming_defenses': 0, 'completed_defenses': 0,
+        }
+        return result
+    base = ApplicationDefense.objects.filter(
+        Q(adviser_id=faculty.facultyID) | _panelist_assignment_q(faculty.facultyID)
+    ).distinct()
+    role = (params.get('role') or '').strip().lower()
+    if role == 'adviser':
+        base = base.filter(adviser_id=faculty.facultyID)
+    elif role == 'panelist':
+        base = base.filter(_panelist_assignment_q(faculty.facultyID))
+    today = timezone.localdate()
+    upcoming_q = Q(
+        schedules__is_active=True, schedules__status__in=('proposed', 'confirmed'),
+        schedules__defense_date__gte=today,
+    )
+    stats = {
+        'total_students': base.values('user_id').distinct().count(),
+        'active_research_groups': base.count(),
+        'students_with_upcoming_defenses': base.filter(upcoming_q).values('user_id').distinct().count(),
+        'completed_defenses': base.filter(status='approved').count(),
+    }
+    qs = _apply_panel_filters(base, params)
+    status = (params.get('status') or '').strip().lower()
+    if status:
+        qs = qs.filter(status=status)
+    qs = qs.annotate(
+        _next_schedule_id=_next_schedule_subquery('pk', 'scheduleID'),
+        _next_date=_next_schedule_subquery('pk', 'defense_date'),
+    )
+    qs = _apply_panel_sort(
+        qs, params,
+        (F('submitted_at').desc(nulls_last=True), '-created_at', '-applicationID'),
+    )
+    qs = qs.select_related('user', 'adviser', 'nomination').prefetch_related(
+        'panel_assignments', 'group_members', 'user__registration_proponents',
+    )
+    items, meta = paginate_queryset(qs, params.get('page'), params.get('page_size'), default_size=10, max_size=50)
+    schedule_map = _schedule_map_for([getattr(a, '_next_schedule_id', None) for a in items])
+    results = []
+    for app in items:
+        owner = app.user
+        role_key, role_label, mine = _panel_role(app, faculty)
+        stage = stage_of(app)
+        results.append({
+            'application_id': app.applicationID,
+            'id': app.applicationID,
+            'nomination_id': app.nomination_id,
+            'research_title': app.research_title or '',
+            'lead_researcher': app.lead_researcher or '',
+            'student': {
+                'user_id': owner.userID if owner else None,
+                'name': full_name(owner) if owner else (app.lead_researcher or ''),
+                'email': (owner.email if owner else '') or '',
+                'student_number': _lead_student_number(app),
+                'department': (owner.department if owner else '') or app.department or '',
+            },
+            'department': app.department or '',
+            'stage': stage,
+            'stage_label': STAGE_LABELS.get(stage, stage),
+            'status': app.status,
+            'group_members': _group_member_names(app),
+            'proponent_count': len(app.proponents or []),
+            'my_role': role_key,
+            'my_role_label': role_label,
+            'position': mine.position if mine else ('adviser' if app.adviser_id == faculty.facultyID else ''),
+            'position_label': mine.get_position_display() if mine else ('Research Adviser' if app.adviser_id == faculty.facultyID else ''),
+            'next_defense': _schedule_brief(schedule_map.get(getattr(app, '_next_schedule_id', None))),
+            'submitted_at': app.submitted_at.isoformat() if app.submitted_at else None,
+            'created_at': app.created_at.isoformat() if app.created_at else None,
+            'registration_status': (getattr(owner, 'registration_status', '') or 'draft') if owner else 'draft',
+        })
+    return {**meta, 'results': results, 'stats': stats}
+
+
+def panel_faculty_can_view_student(app, faculty):
+    """Panel-side visibility mirroring can_view_application's assignment rules."""
+    if not faculty or not app:
+        return False
+    if app.adviser_id == faculty.facultyID:
+        return True
+    if _my_panelist_assignment(app, faculty):
+        return True
+    assignments = list(app.panel_assignments.all())
+    if any(
+        a.panelist_id == faculty.facultyID and a.is_active
+        and a.attempt == app.current_attempt and a.response == 'accepted'
+        for a in assignments
+    ):
+        return True
+    if not assignments:
+        legacy_ids = {app.adviser_id, app.panel_chair_id, app.panel1_id, app.panel2_id, app.panel3_id}
+        return faculty.facultyID in legacy_ids
+    return False
+
+
+def get_panel_student_detail(user, application_id):
+    faculty = get_faculty_profile(user)
+    if not faculty:
+        raise WorkflowError('Panel/Faculty access required.', 'forbidden')
+    app = (
+        ApplicationDefense.objects.select_related(
+            'user', 'adviser', 'panel_chair', 'panel1', 'panel2', 'panel3', 'nomination',
+        ).prefetch_related(
+            'panel_assignments', 'group_members', 'user__registration_proponents',
+            'schedules', 'panel_approvals',
+        ).filter(pk=application_id).first()
+    )
+    if not app:
+        raise WorkflowError('Student record not found.', 'not_found')
+    if not panel_faculty_can_view_student(app, faculty):
+        raise WorkflowError('You are not assigned to this student record.', 'forbidden')
+    owner = app.user
+    role_key, role_label, mine = _panel_role(app, faculty)
+    stage = stage_of(app)
+    proponents = []
+    for proponent in (app.proponents or []):
+        if isinstance(proponent, dict):
+            proponents.append({
+                'name': proponent.get('name') or '',
+                'email': proponent.get('email') or '',
+                'student_number': proponent.get('student_number') or '',
+                'is_lead': bool(proponent.get('is_lead')),
+                'user_id': proponent.get('user'),
+            })
+        elif proponent:
+            proponents.append({'name': str(proponent), 'email': '', 'student_number': '', 'is_lead': False, 'user_id': None})
+    documents = []
+    if app.pdf_file:
+        documents.append({'label': 'Defense application PDF', 'file_name': app.pdf_file.name, 'has_file': True})
+    if app.final_approval_signature:
+        documents.append({'label': 'Final approval signature', 'file_name': app.final_approval_signature.name, 'has_file': True})
+    nomination = app.nomination
+    if nomination:
+        if nomination.docx_file:
+            documents.append({'label': 'Panel nomination form (DOCX)', 'file_name': nomination.docx_file.name, 'has_file': True})
+        if nomination.pdf_file:
+            documents.append({'label': 'Panel nomination form (PDF)', 'file_name': nomination.pdf_file.name, 'has_file': True})
+    schedules = [
+        serialize_schedule(schedule)
+        for schedule in app.schedules.filter(is_active=True).order_by('defense_date', 'start_time')
+    ]
+    return {
+        'application': serialize_application(app, user),
+        'student': {
+            'user_id': owner.userID if owner else None,
+            'name': full_name(owner) if owner else (app.lead_researcher or ''),
+            'first_name': (owner.first_name if owner else '') or '',
+            'last_name': (owner.last_name if owner else '') or '',
+            'email': (owner.email if owner else '') or '',
+            'student_number': _lead_student_number(app),
+            'department': (owner.department if owner else '') or app.department or '',
+            'registration_status': (getattr(owner, 'registration_status', '') or 'draft') if owner else 'draft',
+            'registration_department': (getattr(owner, 'registration_department', '') or '') if owner else '',
+            'registered_at': owner.registration_submitted_at.isoformat() if owner and getattr(owner, 'registration_submitted_at', None) else None,
+        },
+        'research': {
+            'research_title': app.research_title or '',
+            'lead_researcher': app.lead_researcher or '',
+            'lead_contactno': app.lead_contactno or '',
+            'department': app.department or '',
+            'stage': stage,
+            'stage_label': STAGE_LABELS.get(stage, stage),
+            'status': app.status,
+            'attempt': app.current_attempt,
+            'submitted_at': app.submitted_at.isoformat() if app.submitted_at else None,
+            'approved_at': app.approved_at.isoformat() if app.approved_at else None,
+            'decision_reason': app.decision_reason or '',
+            'datetime_defense': app.datetime_defense or '',
+            'place_defense': app.place_defense or '',
+            'documenter': app.documenter or '',
+        },
+        'proponents': proponents,
+        'group_members': [
+            {
+                'user_id': member.userID,
+                'name': full_name(member) or member.email,
+                'email': member.email,
+            }
+            for member in app.group_members.all()
+        ],
+        'my_role': role_key,
+        'my_role_label': role_label,
+        'position_label': mine.get_position_display() if mine else role_label,
+        'schedules': schedules,
+        'documents': documents,
+        'nomination_id': app.nomination_id,
+    }
+
+
+def list_panel_assignments(user, params):
+    """Paginated panel assignments for the signed-in faculty member only."""
+    params = params or {}
+    faculty = get_faculty_profile(user)
+    if not faculty:
+        return _empty_page(params)
+    qs = PanelAssignment.objects.filter(panelist_id=faculty.facultyID)
+    is_active_param = (params.get('is_active') or '').strip().lower()
+    if is_active_param in ('true', '1', 'false', '0'):
+        qs = qs.filter(is_active=is_active_param in ('true', '1'))
+    else:
+        qs = qs.filter(is_active=True)
+    qs = _apply_panel_filters(qs, params, prefix='application__')
+    position = (params.get('position') or '').strip().lower()
+    if position:
+        qs = qs.filter(position=position)
+    response = (params.get('response') or params.get('status') or '').strip().lower()
+    if response:
+        qs = qs.filter(response=response)
+    qs = qs.annotate(
+        _next_schedule_id=_next_schedule_subquery('application', 'scheduleID'),
+        _next_date=_next_schedule_subquery('application', 'defense_date'),
+    )
+    sort = (params.get('sort') or params.get('ordering') or '').strip().lower()
+    if sort in ('title', 'research_title'):
+        qs = qs.order_by('application__research_title', '-updated_at', '-assignmentID')
+    elif sort in ('defense_date', 'next_defense'):
+        qs = qs.order_by(F('_next_date').asc(nulls_last=True), '-updated_at', '-assignmentID')
+    elif sort in ('oldest',):
+        qs = qs.order_by('updated_at', 'assignmentID')
+    else:
+        qs = qs.order_by('-updated_at', '-assignmentID')
+    qs = qs.select_related('application', 'application__user', 'panelist').prefetch_related('application__group_members')
+    items, meta = paginate_queryset(qs, params.get('page'), params.get('page_size'), default_size=10, max_size=50)
+    schedule_map = _schedule_map_for([getattr(a, '_next_schedule_id', None) for a in items])
+    results = []
+    for assignment in items:
+        app = assignment.application
+        stage = stage_of(app)
+        results.append({
+            'assignment_id': assignment.assignmentID,
+            'application_id': app.applicationID if app else None,
+            'research_title': (app.research_title or '') if app else '',
+            'lead_researcher': (app.lead_researcher or '') if app else '',
+            'group_members': _group_member_names(app) if app else [],
+            'department': (app.department or '') if app else '',
+            'stage': stage,
+            'stage_label': STAGE_LABELS.get(stage, stage),
+            'position': assignment.position,
+            'position_label': assignment.get_position_display(),
+            'slot': assignment.slot,
+            'response': assignment.response,
+            'response_reason': assignment.response_reason or '',
+            'responded_at': assignment.responded_at.isoformat() if assignment.responded_at else None,
+            'is_active': assignment.is_active,
+            'attempt': assignment.attempt,
+            'application_status': app.status if app else '',
+            'next_defense': _schedule_brief(schedule_map.get(getattr(assignment, '_next_schedule_id', None))),
+            'updated_at': assignment.updated_at.isoformat() if assignment.updated_at else None,
+        })
+    return {**meta, 'results': results}
+
+
+def list_panel_evaluations(user, params):
+    """Pending panel-review evaluations and completed evaluation records."""
+    params = params or {}
+    faculty = get_faculty_profile(user)
+    tab = (params.get('tab') or 'pending').strip().lower()
+    if not faculty:
+        result = _empty_page(params)
+        result['tab'] = tab
+        return result
+    if tab == 'completed':
+        qs = PanelApproval.objects.filter(
+            panelist_id=faculty.facultyID, status__in=PANEL_DECIDED_STATUSES,
+        ).select_related('application', 'application__user')
+        qs = _apply_panel_filters(qs, params, prefix='application__')
+        qs = qs.order_by(F('decided_at').desc(nulls_last=True), '-created_at', '-approvalID')
+        items, meta = paginate_queryset(qs, params.get('page'), params.get('page_size'), default_size=10, max_size=50)
+        results = []
+        for approval in items:
+            app = approval.application
+            stage = stage_of(app)
+            results.append({
+                'evaluation_id': approval.approvalID,
+                'application_id': app.applicationID if app else None,
+                'research_title': (app.research_title or '') if app else '',
+                'lead_researcher': (app.lead_researcher or '') if app else '',
+                'department': (app.department or '') if app else '',
+                'stage': stage,
+                'stage_label': STAGE_LABELS.get(stage, stage),
+                'decision': approval.status,
+                'reason': approval.reason or '',
+                'comments': approval.comments or '',
+                'has_signature': bool(approval.signature),
+                'attempt': approval.attempt,
+                'decided_at': approval.decided_at.isoformat() if approval.decided_at else None,
+                'created_at': approval.created_at.isoformat() if approval.created_at else None,
+            })
+        return {**meta, 'results': results, 'tab': 'completed'}
+    # Pending: adviser-endorsed applications awaiting this panelist's decision.
+    qs = ApplicationDefense.objects.filter(
+        _panelist_assignment_q(faculty.facultyID), status='panel_review',
+    ).exclude(
+        panel_approvals__panelist_id=faculty.facultyID,
+        panel_approvals__attempt=F('current_attempt'),
+        panel_approvals__status__in=PANEL_DECIDED_STATUSES,
+    ).distinct()
+    qs = _apply_panel_filters(qs, params)
+    qs = qs.annotate(
+        _next_schedule_id=_next_schedule_subquery('pk', 'scheduleID'),
+        _next_date=_next_schedule_subquery('pk', 'defense_date'),
+    )
+    qs = _apply_panel_sort(
+        qs, params,
+        (F('submitted_at').desc(nulls_last=True), '-created_at', '-applicationID'),
+    )
+    qs = qs.select_related('user').prefetch_related('panel_assignments')
+    items, meta = paginate_queryset(qs, params.get('page'), params.get('page_size'), default_size=10, max_size=50)
+    schedule_map = _schedule_map_for([getattr(a, '_next_schedule_id', None) for a in items])
+    results = []
+    for app in items:
+        _role_key, _role_label, mine = _panel_role(app, faculty)
+        stage = stage_of(app)
+        results.append({
+            'application_id': app.applicationID,
+            'research_title': app.research_title or '',
+            'lead_researcher': app.lead_researcher or '',
+            'department': app.department or '',
+            'stage': stage,
+            'stage_label': STAGE_LABELS.get(stage, stage),
+            'status': app.status,
+            'attempt': app.current_attempt,
+            'position_label': mine.get_position_display() if mine else '',
+            'next_defense': _schedule_brief(schedule_map.get(getattr(app, '_next_schedule_id', None))),
+            'submitted_at': app.submitted_at.isoformat() if app.submitted_at else None,
+        })
+    return {**meta, 'results': results, 'tab': 'pending'}
+
+
 def _can_act_as_adviser_for_app(user, app):
     if get_account_type(user) == 'admin':
         return False
@@ -2538,6 +3778,14 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
         raise WorkflowError('All assigned panelists (including adviser) must accept before endorsement.', 'blocked')
     if reg_reasons:
         raise WorkflowError(' '.join(reg_reasons), 'panel_registration_required')
+    # Positive endorsement snapshots the adviser's signature at this moment.
+    signature_snapshot = _signature_snapshot_content(actor, app.adviser) if endorsed else None
+    signature_upload = _validated_signature_file(signature_file, f'adviser_{app.applicationID}') if endorsed else None
+    if endorsed and not signature_snapshot and signature_upload is None:
+        raise WorkflowError(
+            'No signature is saved. Add your signature on your Profile page before endorsing.',
+            'signature_required',
+        )
     endorsement, _ = DefenseEndorsement.objects.get_or_create(application=app, defaults={'adviser': app.adviser})
     endorsement.adviser = app.adviser
     endorsement.reviewer = actor
@@ -2550,9 +3798,12 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
         action='adviser_endorsed' if endorsed else 'adviser_returned',
         comments=comments or '',
     )
-    adviser_signature = _validated_signature_file(signature_file, f'adviser_{app.applicationID}')
-    if adviser_signature is not None:
-        record.signature.save(adviser_signature.name, adviser_signature, save=True)
+    if signature_snapshot:
+        from django.core.files.base import ContentFile as _SnapshotContentFile
+        snap_name, snap_content, _source = signature_snapshot
+        record.signature.save(snap_name, _SnapshotContentFile(snap_content), save=True)
+    elif signature_upload is not None:
+        record.signature.save(signature_upload.name, signature_upload, save=True)
     if endorsed:
         app.status = 'panel_review'
         app.adviser_endorsed_at = timezone.now()
@@ -2601,17 +3852,17 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
 
     signature_source = None
     if decision == 'approved':
-        # The registered e-signature is the authoritative signature source:
-        # formal approval affixes it to this attempt's approval record
-        # (and thus to the official defense form). A per-application upload
-        # is used only when no usable registered signature exists; a
-        # previously attached signature for this attempt is preserved.
-        registered = _registered_signature_content(faculty)
-        if registered:
-            reg_name, reg_content = registered
+        # The centralized profile signature is the authoritative source:
+        # formal approval snapshots its bytes onto this attempt's approval
+        # record (and thus the official defense form), so later profile
+        # updates never alter this approval. Legacy panel-registration
+        # signatures and per-application uploads are fallbacks only; a
+        # previously attached snapshot for this attempt is preserved.
+        snapshot = _signature_snapshot_content(user, faculty)
+        if snapshot:
+            snap_name, snap_content, signature_source = snapshot
             from django.core.files.base import ContentFile
-            approval.signature.save(reg_name, ContentFile(reg_content), save=False)
-            signature_source = 'registered'
+            approval.signature.save(snap_name, ContentFile(snap_content), save=False)
         elif file_obj is not None:
             content = save_signature(file_obj, faculty, app)
             approval.signature.save(content.name, content, save=False)
@@ -2674,12 +3925,22 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
         raise WorkflowError('Department Head recommendation requires completed panel approvals.', 'invalid')
     if not approved and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning an application.', 'reason_required')
+    dh_snapshot = _signature_snapshot_content(actor) if approved else None
+    dh_signature = _validated_signature_file(signature_file, f'dh_{app.applicationID}')
+    if approved and not dh_snapshot and dh_signature is None:
+        raise WorkflowError(
+            'No signature is saved. Add your signature on your Profile page before recommending.',
+            'signature_required',
+        )
     record = DefenseApprovalRecord.objects.create(
         application=app, actor=actor, role='department_head', attempt=app.current_attempt,
         action='dh_recommended' if approved else 'dh_returned', comments=comments or '',
     )
-    dh_signature = _validated_signature_file(signature_file, f'dh_{app.applicationID}')
-    if dh_signature is not None:
+    if dh_snapshot:
+        from django.core.files.base import ContentFile as _DhContentFile
+        snap_name, snap_content, _source = dh_snapshot
+        record.signature.save(snap_name, _DhContentFile(snap_content), save=True)
+    elif dh_signature is not None:
         record.signature.save(dh_signature.name, dh_signature, save=True)
     if approved:
         app.status = 'recommended'
@@ -2718,16 +3979,28 @@ def dean_final_approve_application(app, actor, approved=True, comments='', signa
         raise WorkflowError('Dean final approval requires Department Head recommendation.', 'invalid')
     if not approved and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning an application.', 'reason_required')
+    dean_snapshot = _signature_snapshot_content(actor) if approved else None
+    dean_uploaded = None
+    if signature_file is not None:
+        _detected, dean_uploaded = validate_signature_image(signature_file)
+    if approved and not dean_snapshot and dean_uploaded is None:
+        raise WorkflowError(
+            'No signature is saved. Add your signature on your Profile page before final approval.',
+            'signature_required',
+        )
     rec = DefenseApprovalRecord.objects.create(
         application=app, actor=actor, role='dean', attempt=app.current_attempt,
         action='dean_approved' if approved else 'dean_returned', comments=comments or '',
     )
     dean_signature_name = None
     dean_signature_bytes = None
-    if signature_file is not None:
-        detected, dean_signature_bytes = validate_signature_image(signature_file)
-        ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
+    if dean_snapshot:
+        dean_signature_name, dean_signature_bytes, _source = dean_snapshot
+    elif dean_uploaded is not None:
+        dean_signature_bytes = dean_uploaded
+        ext = '.jpg' if _detected == 'jpeg' else f'.{_detected}'
         dean_signature_name = f'dean_{app.applicationID}_{uuid.uuid4().hex[:12]}{ext}'
+    if dean_signature_bytes is not None:
         from django.core.files.base import ContentFile
         rec.signature.save(dean_signature_name, ContentFile(dean_signature_bytes), save=True)
     if approved:
