@@ -12,25 +12,48 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / '.env')
 
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
+def env(name: str, default: str | None = None) -> str | None:
+    """Return a trimmed environment value, falling back to ``default``."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-yj1k^we8(%#o^ba2y58$#o(m4=0bx&_^gpt*o(qna-5guz0w2$'
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.environ.get('DJANGO_DEBUG', '1') == '1'
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', SECRET_KEY) if DEBUG else os.environ['DJANGO_SECRET_KEY']
+def required_env(name: str) -> str:
+    value = env(name)
+    if not value:
+        raise RuntimeError(f'Missing required environment variable: {name}')
+    return value
 
-ALLOWED_HOSTS = [
-    '127.0.0.1',
-    'localhost',
-    'rkive.pythonanywhere.com',
-]
+
+def env_list(name: str, default: str = '') -> list[str]:
+    return [item.strip() for item in env(name, default).split(',') if item.strip()]
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    value = env(name)
+    if value is None:
+        return default
+    return value.lower() in ('1', 'true', 'yes', 'on')
+
+
+DEBUG = env_flag('DJANGO_DEBUG', False)
+SECRET_KEY = required_env('DJANGO_SECRET_KEY') if not DEBUG else env(
+    'DJANGO_SECRET_KEY', 'django-insecure-local-development-only',
+)
+
+ALLOWED_HOSTS = env_list(
+    'ALLOWED_HOSTS', '127.0.0.1,localhost' if DEBUG else '',
+)
 
 # Application definition
 
@@ -86,7 +109,7 @@ WSGI_APPLICATION = 'rkive.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'NAME': BASE_DIR / env('DB_NAME', 'db.sqlite3'),
     }
 }
 
@@ -160,18 +183,18 @@ DJOSER = {
     },
 }
 
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-DEFAULT_FROM_EMAIL = 'info.rkiveofficial@gmail.com'
+EMAIL_BACKEND = env('EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend')
+DEFAULT_FROM_EMAIL = env('DEFAULT_FROM_EMAIL', 'no-reply@localhost')
 
-EMAIL_HOST = 'smtp.gmail.com'
-EMAIL_PORT = '587'
-EMAIL_USE_TLS = 'True'
-EMAIL_HOST_USER = 'info.rkiveofficial@gmail.com'
-EMAIL_HOST_PASSWORD = 'szwy hazu lrln aomc'
-
-EMAIL_HOST_PASSWORD = (os.environ.get('EMAIL_HOST_PASSWORD', EMAIL_HOST_PASSWORD)
-                       if DEBUG else os.environ['EMAIL_HOST_PASSWORD'])
-DOMAIN = os.environ.get('RKIVE_FRONTEND_DOMAIN', 'localhost:3000')
+EMAIL_HOST = env('EMAIL_HOST', 'localhost')
+EMAIL_PORT = env('EMAIL_PORT', '587')
+EMAIL_USE_TLS = env_flag('EMAIL_USE_TLS', True)
+EMAIL_HOST_USER = env('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD', '')
+if EMAIL_BACKEND == 'django.core.mail.backends.smtp.EmailBackend' and not DEBUG:
+    EMAIL_HOST_USER = required_env('EMAIL_HOST_USER')
+    EMAIL_HOST_PASSWORD = required_env('EMAIL_HOST_PASSWORD')
+DOMAIN = env('RKIVE_FRONTEND_DOMAIN', 'localhost:3000')
 SITE_NAME = 'Rkive'
 
 AUTH_COOKIE = 'access'
@@ -181,15 +204,16 @@ AUTH_COOKIE_HTTP_ONLY = True
 AUTH_COOKIE_PATH = '/'
 AUTH_COOKIE_SAMESITE = 'None' 
 
-CORS_ALLOWED_ORIGINS = [
-    'http://localhost:3000', 
-    'http://127.0.0.1:3000',
-    'https://rkiveofficial.pythonanywhere.com',
-]
-
-CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOWED_ORIGINS = env_list(
+    'CORS_ALLOWED_ORIGINS',
+    'http://localhost:3000,http://127.0.0.1:3000' if DEBUG else f'https://{DOMAIN}',
+)
+CSRF_TRUSTED_ORIGINS = env_list(
+    'CSRF_TRUSTED_ORIGINS',
+    ','.join(CORS_ALLOWED_ORIGINS),
+)
+CORS_ALLOW_CREDENTIALS = env_flag('CORS_ALLOW_CREDENTIALS', True)
 if not DEBUG:
-    CORS_ALLOWED_ORIGINS = [f'https://{DOMAIN}']
     DJOSER['EMAIL_FRONTEND_PROTOCOL'] = 'https'
 
 # Default primary key field type
