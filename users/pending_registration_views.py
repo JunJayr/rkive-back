@@ -3,11 +3,12 @@
 Student and panel applicants submit here *before* any UserAccount exists;
 accounts are created only when the assigned Adviser / the Department Head
 of the selected department approves (see
-``workflow_services.review_pending_registration``). The edit/recovery token
-is returned exactly once, in the submission response.
+``workflow_services.review_pending_registration``).
 """
 import os
 
+from django.db import IntegrityError, transaction
+from django.contrib.auth.hashers import check_password
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -15,13 +16,16 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .applicant_access import (
+    AuthThrottle, StatusThrottle, TrustedOrigin, clear_application, current_application,
+)
 from .models import Department, Faculty, PendingRegistration
 from .services import get_account_type, is_admin
 from .workflow_services import (
-    WorkflowError, can_manage_department, get_pending_by_token, pending_panel_queue,
-    pending_student_queue, resubmit_pending_registration, review_pending_registration,
+    WorkflowError, can_manage_department, pending_panel_queue,
+    pending_student_queue, registration_heads, resubmit_pending_registration, review_pending_registration,
     serialize_pending_registration, submit_pending_panel_registration,
-    submit_pending_student_registration, verify_pending_edit_token,
+    submit_pending_student_registration,
 )
 from .workflow_views import _error, _signature_content_type, _workflow_error_response
 
@@ -33,12 +37,30 @@ def _decision_reason(request):
     return decision, reason
 
 
-def _token_from_request(request):
-    header_token = request.headers.get('X-Registration-Token') if hasattr(request, 'headers') else None
-    if header_token:
-        return header_token
-    data = request.data if isinstance(request.data, dict) else {}
-    return data.get('edit_token') or data.get('token') or ''
+def _valid_application_fields(data):
+    if not isinstance(data, dict):
+        return False
+    for key in ('first_name', 'last_name', 'full_name', 'email', 'department', 'registration_department'):
+        value = data.get(key, '')
+        if not isinstance(value, str) or len(value.strip()) > 255 or '\0' in value:
+            return False
+    if len(f"{data.get('first_name', '')} {data.get('last_name', '')}".strip()) > 255:
+        return False
+    proponents = data.get('proponents', [])
+    if isinstance(proponents, str):
+        proponents = [proponents]
+    if not isinstance(proponents, list):
+        return False
+    for row in proponents:
+        if isinstance(row, str):
+            row = {'name': row}
+        if not isinstance(row, dict):
+            return False
+        for key, limit in (('name', 255), ('email', 255), ('student_number', 100)):
+            value = row.get(key, '')
+            if not isinstance(value, str) or len(value.strip()) > limit or '\0' in value:
+                return False
+    return True
 
 
 class PublicDepartmentsView(APIView):
@@ -68,7 +90,7 @@ class PublicAdvisersView(APIView):
         faculty_qs = Faculty.objects.select_related('user').filter(user__isnull=False).order_by('name')
         for faculty in faculty_qs:
             user = faculty.user
-            if not user.is_active or get_account_type(user) != 'panel':
+            if not user.is_active or get_account_type(user) != 'panel' or is_admin(user):
                 continue
             result.append({
                 'faculty_id': faculty.facultyID,
@@ -79,81 +101,105 @@ class PublicAdvisersView(APIView):
         return Response(result)
 
 
-class PublicStudentRegistrationView(APIView):
-    permission_classes = [AllowAny]
+class _PublicRegistrationView(APIView):
+    permission_classes = [TrustedOrigin]
     authentication_classes = []
+    throttle_classes = [AuthThrottle]
     parser_classes = (JSONParser, FormParser, MultiPartParser)
 
     def post(self, request):
+        if not _valid_application_fields(request.data):
+            return _error('Check the format and length of your registration details.')
         try:
-            pending, token = submit_pending_student_registration(request.data)
+            self.submit(request)
         except WorkflowError as exc:
-            return _workflow_error_response(exc, request)
-        payload = serialize_pending_registration(pending)
-        payload['edit_token'] = token
-        return Response(payload, status=201)
+            if exc.code != 'conflict':
+                return _workflow_error_response(exc, request)
+        # Same acknowledgement for duplicate and new submissions. No status,
+        # personal data or access cookie until credentials have been verified.
+        return clear_application(request, Response({'received': True}, status=202))
 
 
-class PublicPanelRegistrationView(APIView):
-    permission_classes = [AllowAny]
+class PublicStudentRegistrationView(_PublicRegistrationView):
+    def submit(self, request):
+        submit_pending_student_registration(request.data)
+
+
+class PublicPanelRegistrationView(_PublicRegistrationView):
+    def submit(self, request):
+        submit_pending_panel_registration(request.data, request.FILES.get('signature'))
+
+
+class ApplicantStatusView(APIView):
+    """A registration session can only read its own summary and returned form."""
+
+    permission_classes = [TrustedOrigin]
     authentication_classes = []
-    parser_classes = (MultiPartParser, FormParser, JSONParser)
+    throttle_classes = [StatusThrottle]
 
-    def post(self, request):
-        try:
-            pending, token = submit_pending_panel_registration(
-                request.data, request.FILES.get('signature'),
+    def get_throttles(self):
+        # A rate-limited applicant must still be able to end their session.
+        return [] if self.request.method == 'DELETE' else super().get_throttles()
+
+    def get(self, request):
+        row = current_application(request)
+        editable = row.status in ('revision_required', 'rejected')
+        if row.kind == 'student':
+            authority = row.adviser.name if row.adviser else 'Assigned Adviser'
+        elif row.reviewed_by:
+            authority = f'{row.reviewed_by.first_name} {row.reviewed_by.last_name}'.strip()
+        else:
+            authority = ', '.join(
+                f'{head.first_name} {head.last_name}'.strip() for head in registration_heads(row.department)
             )
-        except WorkflowError as exc:
-            return _workflow_error_response(exc, request)
-        payload = serialize_pending_registration(pending)
-        payload['edit_token'] = token
-        return Response(payload, status=201)
+        summary = {
+            'kind': row.kind, 'status': row.status, 'full_name': row.full_name,
+            'email': row.email, 'department': row.department,
+            'authority': authority or 'Department Head', 'submitted_at': row.submitted_at,
+            'reason': row.decision_reason if editable else '',
+        }
+        if editable and request.query_params.get('edit') == '1':
+            summary['form'] = {
+                'first_name': row.first_name, 'last_name': row.last_name,
+                'proponents': row.proponents, 'has_signature': bool(row.signature),
+            }
+        return Response(summary, headers={'Cache-Control': 'private, no-store'})
+
+    def delete(self, request):
+        return clear_application(request, Response(status=204))
 
 
-class PendingRegistrationLookupView(APIView):
-    """Token-gated retrieval so applicants without accounts can continue a
-    revision-required (or rejected) registration. Never exposes credentials."""
-
-    permission_classes = [AllowAny]
+class ApplicantResubmitView(APIView):
+    permission_classes = [TrustedOrigin]
     authentication_classes = []
-    parser_classes = (JSONParser, FormParser)
-
-    def post(self, request):
-        data = request.data if isinstance(request.data, dict) else {}
-        try:
-            pending = get_pending_by_token(
-                data.get('email') or '',
-                data.get('edit_token') or data.get('token') or '',
-            )
-        except WorkflowError as exc:
-            return _workflow_error_response(exc, request)
-        return Response(serialize_pending_registration(pending))
-
-
-class _PendingResubmitView(APIView):
-    permission_classes = [AllowAny]
-    authentication_classes = []
-    kind = None
+    throttle_classes = [AuthThrottle]
     parser_classes = (JSONParser, FormParser, MultiPartParser)
 
-    def post(self, request, pending_id):
-        pending = get_object_or_404(PendingRegistration, pendingID=pending_id, kind=self.kind)
+    @transaction.atomic
+    def post(self, request):
+        # Multipart requests (signature replacement) must also require CORS
+        # preflight. Never accept an ordinary cross-site HTML form.
+        if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+            return _error('Sign in again to edit your registration.', 403)
+        pending = current_application(request, lock=True)
+        if not _valid_application_fields(request.data):
+            return _error('Check the format and length of your registration details.')
+        # An old form in a second tab must never overwrite a different application.
+        email = str(request.data.get('email') or pending.email).strip().lower()
+        if request.data.get('original_email', email) != pending.email:
+            return _error('Sign in again to edit your registration.', 403)
+        if request.data.get('password') or email != pending.email:
+            password = request.data.get('current_password')
+            if not isinstance(password, str) or not check_password(password, pending.password_hash):
+                return _error('Enter your current password to change your credentials.')
         try:
-            verify_pending_edit_token(pending, _token_from_request(request))
-            signature_file = request.FILES.get('signature') if self.kind == 'panel' else None
-            pending = resubmit_pending_registration(pending, request.data, signature_file)
+            signature = request.FILES.get('signature') if pending.kind == 'panel' else None
+            resubmit_pending_registration(pending, request.data, signature)
+        except IntegrityError:
+            return _error('Unable to use this email address.', 409)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
-        return Response(serialize_pending_registration(pending))
-
-
-class PendingStudentResubmitView(_PendingResubmitView):
-    kind = 'student'
-
-
-class PendingPanelResubmitView(_PendingResubmitView):
-    kind = 'panel'
+        return clear_application(request, Response({'received': True}))
 
 
 class PendingStudentQueueView(APIView):

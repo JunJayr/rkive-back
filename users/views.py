@@ -22,12 +22,14 @@ try:
 except Exception:  # pragma: no cover
     convert = None
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.db.models import F, Q
 from django.http import HttpResponse, JsonResponse, FileResponse, Http404
 from djoser.social.views import ProviderAuthView
 from rest_framework import viewsets
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.permissions import IsAdminUser
 from rest_framework import status
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -40,6 +42,10 @@ from rest_framework_simplejwt.views import (
     TokenVerifyView,
 )
 from . import accounts_admin
+from .applicant_access import (
+    AuthThrottle, CredentialThrottle, TrustedOrigin, clear_application, clear_login,
+    start_application,
+)
 from .models import *
 from .serializers import *  # noqa: F401,F403
 from .serializers import AuditLogSerializer
@@ -86,10 +92,13 @@ User = get_user_model()
 
 # Authentication Views
 class CustomProviderAuthView(ProviderAuthView):
+    throttle_classes = [AuthThrottle]
+
     def post(self, request, *args, **kwargs):
         response = super().post(request, *args, **kwargs)
         if response.status_code == 201:
             self._set_auth_cookies(response)
+            clear_application(request, response)
         return response
 
     def _set_auth_cookies(self, response):
@@ -107,10 +116,43 @@ class CustomProviderAuthView(ProviderAuthView):
 
 
 class CustomTokenObtainPairView(TokenObtainPairView):
+    permission_classes = [TrustedOrigin]
+    throttle_classes = [AuthThrottle, CredentialThrottle]
+    parser_classes = [JSONParser]
+
     def post(self, request, *args, **kwargs):
-        response = super().post(request, *args, **kwargs)
-        if response.status_code == 200:
-            self._set_auth_cookies(response)
+        response = Response({'detail': 'Incorrect email address or password.'}, status=401)
+        clear_application(request, response)
+        data = request.data if isinstance(request.data, dict) else {}
+        email, password = data.get('email'), data.get('password')
+        if not isinstance(email, str) or not isinstance(password, str) or not 0 < len(password) <= 4096:
+            return clear_login(response)
+        email = email.strip().lower()
+        account = User.objects.filter(email__iexact=email).order_by('userID').first()
+        if not account:
+            pending = PendingRegistration.for_sign_in(email)
+            if pending and check_password(password, pending.password_hash):
+                return start_application(Response({'registration': True}, status=202), pending)
+            if not pending:
+                # Match Django's unknown-user password hashing cost.
+                User().set_password(password)
+            return clear_login(response)
+        if not account.is_active:
+            if check_password(password, account.password):
+                response.status_code = 403
+                response.data = {'detail': 'Your account is inactive. Contact your administrator.'}
+            return clear_login(response)
+        serializer = self.get_serializer(data={'email': account.email, 'password': password})
+        serializer.fields['password'].trim_whitespace = False
+        try:
+            serializer.is_valid(raise_exception=True)
+        except AuthenticationFailed:
+            return clear_login(response)
+        response.status_code = 200
+        response.data = serializer.validated_data
+        self._set_auth_cookies(response)
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            response.data = {'authenticated': True}
         return response
 
     def _set_auth_cookies(self, response):
@@ -176,12 +218,18 @@ class UserRoleView(APIView):
 
 
 class CustomTokenRefreshView(TokenRefreshView):
+    permission_classes = [TrustedOrigin]
+    throttle_classes = [AuthThrottle]
+
     def post(self, request, *args, **kwargs):
         refresh_token = request.COOKIES.get('refresh')
         if refresh_token:
             request.data['refresh'] = refresh_token
         
-        response = super().post(request, *args, **kwargs)
+        try:
+            response = super().post(request, *args, **kwargs)
+        except User.DoesNotExist:
+            return clear_login(Response({'detail': 'Session expired.'}, status=401))
         if response.status_code == 200:
             access_token = response.data.get('access')
             response.set_cookie(
@@ -197,6 +245,8 @@ class CustomTokenRefreshView(TokenRefreshView):
 
 
 class CustomTokenVerifyView(TokenVerifyView):
+    throttle_classes = [AuthThrottle]
+
     def post(self, request, *args, **kwargs):
         access_token = request.COOKIES.get('access')
         if access_token:
@@ -205,11 +255,11 @@ class CustomTokenVerifyView(TokenVerifyView):
 
 
 class LogoutView(APIView):
+    authentication_classes = []
+    permission_classes = [TrustedOrigin]
+
     def post(self, request, *args, **kwargs):
-        response = Response(status=status.HTTP_204_NO_CONTENT)
-        response.delete_cookie('access')
-        response.delete_cookie('refresh')
-        return response
+        return clear_application(request, clear_login(Response(status=status.HTTP_204_NO_CONTENT)))
 
 class FacultyListView(APIView):
     permission_classes = [IsAuthenticated]
@@ -1711,6 +1761,8 @@ class ListUsersView(APIView):
             return JsonResponse({'error': 'Email is required.'}, status=400)
         if User.objects.filter(email__iexact=email).exists():
             return JsonResponse({'error': 'Email already exists.'}, status=400)
+        if PendingRegistration.open_applications().filter(email__iexact=email).exists():
+            return JsonResponse({'error': 'This email is awaiting academic approval.'}, status=400)
         activation_required = bool(data.get('activation_required'))
         password = (data.get('password') or '').strip() or None
         repassword = (data.get('repassword') or '').strip() or None
@@ -1884,6 +1936,8 @@ class ListUsersView(APIView):
         email = (data.get('email') or user.email).strip()
         if User.objects.filter(email__iexact=email).exclude(userID=user.userID).exists():
             return JsonResponse({'error': 'Email already exists.'}, status=400)
+        if email.lower() != user.email.lower() and PendingRegistration.open_applications().filter(email__iexact=email).exists():
+            return JsonResponse({'error': 'This email is awaiting academic approval.'}, status=400)
         user.email = email
         user.first_name = (data.get('first_name') or '').strip() or user.first_name
         user.last_name = (data.get('last_name') or '').strip() or user.last_name

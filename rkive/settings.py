@@ -23,7 +23,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = 'django-insecure-yj1k^we8(%#o^ba2y58$#o(m4=0bx&_^gpt*o(qna-5guz0w2$'
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DJANGO_DEBUG', '1') == '1'
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', SECRET_KEY) if DEBUG else os.environ['DJANGO_SECRET_KEY']
 
 ALLOWED_HOSTS = [
     '127.0.0.1',
@@ -140,6 +141,8 @@ REST_FRAMEWORK = {
 
 SIMPLE_JWT = {
     "USER_ID_FIELD": "userID",  # Ensure it's set to a valid field
+    # Account IDs can be reused. Bind JWTs to the current password hash.
+    "CHECK_REVOKE_TOKEN": True,
 }
 
 DJOSER = {
@@ -166,7 +169,9 @@ EMAIL_USE_TLS = 'True'
 EMAIL_HOST_USER = 'info.rkiveofficial@gmail.com'
 EMAIL_HOST_PASSWORD = 'szwy hazu lrln aomc'
 
-DOMAIN = 'localhost:3000'
+EMAIL_HOST_PASSWORD = (os.environ.get('EMAIL_HOST_PASSWORD', EMAIL_HOST_PASSWORD)
+                       if DEBUG else os.environ['EMAIL_HOST_PASSWORD'])
+DOMAIN = os.environ.get('RKIVE_FRONTEND_DOMAIN', 'localhost:3000')
 SITE_NAME = 'Rkive'
 
 AUTH_COOKIE = 'access'
@@ -183,6 +188,9 @@ CORS_ALLOWED_ORIGINS = [
 ]
 
 CORS_ALLOW_CREDENTIALS = True
+if not DEBUG:
+    CORS_ALLOWED_ORIGINS = [f'https://{DOMAIN}']
+    DJOSER['EMAIL_FRONTEND_PROTOCOL'] = 'https'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.1/ref/settings/#default-auto-field

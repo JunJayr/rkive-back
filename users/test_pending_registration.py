@@ -4,8 +4,11 @@ Covers the public pre-account student/panel registration workflow:
 submission creates a PendingRegistration (never a UserAccount), only the
 assigned Adviser / the Department Head of the selected department may
 approve, approval atomically creates a loginable account, and
-rejection/revision + token-gated resubmission never create accounts.
+rejection/revision + credential-gated resubmission never create accounts.
 """
+import re
+from django.core import mail
+from django.core.cache import cache
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -30,6 +33,8 @@ def body(res):
 
 class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
     def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
         self.client = APIClient()
         Department.objects.create(name=DEPT, code='BSIT')
         Department.objects.create(name=DEPT2, code='BSCS')
@@ -116,6 +121,16 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         res = client.post('/api/jwt/create/', {'email': email, 'password': password}, format='json')
         return res.status_code
 
+    def applicant(self, email='newstudent@example.com', password=PASSWORD):
+        client = APIClient()
+        res = client.post('/api/jwt/create/', {'email': email, 'password': password}, format='json')
+        self.assertEqual(res.status_code, 202, body(res))
+        self.assertEqual(body(res), {'registration': True})
+        self.assertTrue(res.cookies['rkive_application']['httponly'])
+        self.assertTrue(res.cookies['rkive_application']['secure'])
+        self.assertFalse(res.cookies['access'].value or res.cookies['refresh'].value)
+        return client
+
     # -- public option endpoints ---------------------------------------------
     def test_public_option_endpoints_are_anonymous_and_eligible_only(self):
         res = self.client.get('/api/registration/public/departments/')
@@ -140,27 +155,31 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
     # -- student submission ---------------------------------------------------
     def test_student_submission_creates_pending_not_account(self):
         res = self.submit_student()
-        self.assertEqual(res.status_code, 201, body(res))
+        self.assertEqual(res.status_code, 202, body(res))
         data = body(res)
-        self.assertEqual(data['status'], 'submitted')
-        self.assertTrue(data['edit_token'])
+        self.assertEqual(data, {'received': True})
+        pending = PendingRegistration.objects.get()
+        self.assertEqual(pending.status, 'submitted')
+        self.assertFalse(pending.edit_token_hash)
         self.assertNotIn('password', data)
         self.assertNotIn('password_hash', data)
         # No login account exists yet, and the applicant cannot log in.
         self.assertFalse(UserAccount.objects.filter(email='newstudent@example.com').exists())
         self.assertNotEqual(self.login_status('newstudent@example.com'), 200)
         # Lead proponent (the applicant) auto-included, flagged lead.
-        lead = [p for p in data['proponents'] if p['is_lead']]
+        lead = [p for p in pending.proponents if p['is_lead']]
         self.assertEqual(len(lead), 1)
         self.assertEqual(lead[0]['name'], 'New Student')
         # Adviser notified; audit recorded without credentials.
         self.assertTrue(Notification.objects.filter(recipient=self.adviser_user).exists())
-        pending = PendingRegistration.objects.get(pk=data['pending_id'])
         self.assertTrue(AuditLog.objects.filter(action='pending_registration.submitted', target_id=str(pending.pk)).exists())
         self.assertNotIn(PASSWORD, str(pending.password_hash))
         self.assertTrue(pending.password_hash.startswith('pbkdf2_sha256$'))
 
     def test_student_submission_validation_and_duplicates(self):
+        for malformed in ({'first_name': 123}, {'email': ['invalid']}, {'proponents': 123},
+                          {'proponents': [{'student_number': '0' * 101}]}):
+            self.assertEqual(self.submit_student(**malformed).status_code, 400)
         # Password mismatch
         res = self.submit_student(re_password='Different!Pass99')
         self.assertEqual(res.status_code, 400, body(res))
@@ -175,18 +194,24 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(res.status_code, 400, body(res))
         # Email of an existing account
         res = self.submit_student(email='legacy@example.com')
-        self.assertEqual(res.status_code, 409, body(res))
-        # Happy path, then duplicate pending email conflicts
+        self.assertEqual(res.status_code, 202, body(res))
+        duplicate = body(res)
+        self.assertFalse(PendingRegistration.objects.exists())
+        # Duplicate requests are indistinguishable without valid credentials.
         res = self.submit_student()
-        self.assertEqual(res.status_code, 201, body(res))
+        self.assertEqual(res.status_code, 202, body(res))
+        self.assertEqual(body(res), duplicate)
         res = self.submit_student()
-        self.assertEqual(res.status_code, 409, body(res))
+        self.assertEqual(res.status_code, 202, body(res))
+        self.assertEqual(body(res), duplicate)
+        self.assertEqual(PendingRegistration.objects.count(), 1)
         self.assertEqual(UserAccount.objects.filter(email='newstudent@example.com').count(), 0)
 
     # -- student approval -----------------------------------------------------
     def test_only_assigned_adviser_can_approve_student(self):
         res = self.submit_student()
-        pending_id = body(res)['pending_id']
+        pending_id = PendingRegistration.objects.get().pk
+        client = self.applicant()
         review_url = f'/api/registration/public/student/{pending_id}/review/'
 
         # Another adviser cannot approve.
@@ -213,6 +238,9 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(student.account_type, 'student')
         self.assertTrue(student.is_student)
         self.assertEqual(student.registration_status, 'approved')
+        self.assertFalse(student.registration_legacy_exempt)
+        self.assertEqual(body(client.get('/api/registration/public/status/'))['status'], 'approved')
+        self.assertEqual(client.get('/api/user-role/').status_code, 401)
         self.assertEqual(student.registration_adviser_id, self.adviser.facultyID)
         self.assertEqual(student.registration_reviewed_by_id, self.adviser_user.userID)
         self.assertEqual(student.department, DEPT)
@@ -247,8 +275,7 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
 
     def test_student_rejection_and_revision_resubmission(self):
         res = self.submit_student()
-        data = body(res)
-        pending_id, token = data['pending_id'], data['edit_token']
+        pending_id = PendingRegistration.objects.get().pk
         review_url = f'/api/registration/public/student/{pending_id}/review/'
 
         # Reason required for revision.
@@ -263,34 +290,35 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertFalse(UserAccount.objects.filter(email='newstudent@example.com').exists())
         self.assertNotEqual(self.login_status('newstudent@example.com'), 200)
 
-        # Lookup requires the correct token; no credentials exposed.
-        self.client.force_authenticate(user=None)
-        res = self.client.post('/api/registration/public/lookup/', {
-            'email': 'newstudent@example.com', 'edit_token': 'wrong-token',
-        }, format='json')
-        self.assertEqual(res.status_code, 403, body(res))
-        res = self.client.post('/api/registration/public/lookup/', {
-            'email': 'newstudent@example.com', 'edit_token': token,
-        }, format='json')
+        client = self.applicant()
+        res = client.get('/api/registration/public/status/?edit=1')
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'revision_required')
         self.assertNotIn('password_hash', body(res))
+        self.assertEqual(body(res)['reason'], 'Fix proponent email.')
+        self.assertEqual(len(body(res)['form']['proponents']), 2)
 
         # Resubmit corrected application with a new password.
-        resubmit_url = f'/api/registration/public/student/{pending_id}/resubmit/'
+        resubmit_url = '/api/registration/public/resubmit/'
         new_password = 'Fr3sh!Passw0rd'
-        res = self.client.post(resubmit_url, {
-            'edit_token': token, 'first_name': 'New', 'last_name': 'Student',
-            'email': 'newstudent@example.com', 'department': DEPT,
+        denied = client.post(resubmit_url, {
             'password': new_password, 're_password': new_password,
+        }, format='json', HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(denied.status_code, 400)
+        res = client.post(resubmit_url, {
+            'first_name': 'New', 'last_name': 'Student',
+            'email': 'newstudent@example.com', 'department': DEPT,
+            'password': new_password, 're_password': new_password, 'current_password': PASSWORD,
             'proponents': [
                 {'name': 'New Student', 'email': 'newstudent@example.com', 'student_number': '2024-777', 'is_lead': True},
                 {'name': 'Peer One', 'email': 'peer-fixed@example.com', 'student_number': '2024-001'},
             ],
-        }, format='json')
+        }, format='json', HTTP_X_REQUESTED_WITH='XMLHttpRequest')
         self.assertEqual(res.status_code, 200, body(res))
-        self.assertEqual(body(res)['status'], 'submitted')
-        self.assertEqual(body(res)['attempts'], 2)
+        pending = PendingRegistration.objects.get()
+        self.assertEqual(pending.status, 'submitted')
+        self.assertEqual(pending.attempts, 2)
+        self.assertEqual(client.get('/api/registration/public/status/').status_code, 403)
         self.assertFalse(UserAccount.objects.filter(email='newstudent@example.com').exists())
 
         # Adviser approves the resubmission; new password works, old does not.
@@ -305,7 +333,7 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
 
     def test_student_rejection_creates_no_account(self):
         res = self.submit_student()
-        pending_id = body(res)['pending_id']
+        pending_id = PendingRegistration.objects.get().pk
         self.auth(self.adviser_user)
         res = self.client.post(
             f'/api/registration/public/student/{pending_id}/review/',
@@ -314,22 +342,37 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'rejected')
         self.assertFalse(UserAccount.objects.filter(email='newstudent@example.com').exists())
-        self.assertNotEqual(self.login_status('newstudent@example.com'), 200)
+        self.auth(None)
+        replacement = 'Fr3sh!Passw0rd'
+        duplicate = self.submit_student(password=replacement, re_password=replacement,
+                                        adviser_id=self.other_adviser.pk)
+        self.assertEqual(body(duplicate), {'received': True})
+        self.assertEqual(PendingRegistration.objects.count(), 1)
+        self.assertEqual(self.login_status('newstudent@example.com', replacement), 401)
+        client = self.applicant()
+        res = client.post('/api/registration/public/resubmit/', {'first_name': 'Corrected'},
+                          format='json', HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(res.status_code, 200, body(res))
+        row = PendingRegistration.objects.get(pk=pending_id)
+        self.assertEqual(row.adviser_id, self.adviser.pk)
+        self.assertEqual(row.status, 'submitted')
 
     # -- panel lifecycle --------------------------------------------------------
     def test_panel_submission_and_department_head_approval(self):
         res = self.submit_panel()
-        self.assertEqual(res.status_code, 201, body(res))
-        data = body(res)
-        self.assertEqual(data['status'], 'submitted')
-        self.assertTrue(data['edit_token'])
-        self.assertTrue(data['has_signature'])
+        self.assertEqual(res.status_code, 202, body(res))
+        self.assertEqual(body(res), {'received': True})
+        pending = PendingRegistration.objects.get()
+        self.assertEqual(pending.status, 'submitted')
+        self.assertTrue(pending.signature)
+        client = self.applicant('newpanel@example.com')
+        self.assertEqual(body(client.get('/api/registration/public/status/'))['authority'], 'Dept Head')
         self.assertFalse(UserAccount.objects.filter(email='newpanel@example.com').exists())
         self.assertNotEqual(self.login_status('newpanel@example.com'), 200)
         # Department Head of the selected department notified.
         self.assertTrue(Notification.objects.filter(recipient=self.dh).exists())
 
-        pending_id = data['pending_id']
+        pending_id = pending.pk
         review_url = f'/api/registration/public/panel/{pending_id}/review/'
 
         # Signature viewable by the DH (and admin), not by the other DH.
@@ -408,15 +451,15 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(res.status_code, 400, body(res))
         # Duplicate active email
         res = self.submit_panel()
-        self.assertEqual(res.status_code, 201, body(res))
+        self.assertEqual(res.status_code, 202, body(res))
         res = self.submit_panel()
-        self.assertEqual(res.status_code, 409, body(res))
+        self.assertEqual(res.status_code, 202, body(res))
+        self.assertEqual(PendingRegistration.objects.count(), 1)
         self.assertFalse(UserAccount.objects.filter(email='newpanel@example.com').exists())
 
     def test_panel_revision_and_resubmission(self):
         res = self.submit_panel()
-        data = body(res)
-        pending_id, token = data['pending_id'], data['edit_token']
+        pending_id = PendingRegistration.objects.get().pk
         review_url = f'/api/registration/public/panel/{pending_id}/review/'
 
         self.auth(self.dh)
@@ -428,19 +471,20 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertNotEqual(self.login_status('newpanel@example.com'), 200)
 
         # Applicant retrieves and resubmits (existing signature preserved).
-        self.client.force_authenticate(user=None)
-        res = self.client.post(
-            f'/api/registration/public/panel/{pending_id}/resubmit/',
+        client = self.applicant('newpanel@example.com')
+        res = client.post(
+            '/api/registration/public/resubmit/',
             {
-                'edit_token': token, 'first_name': 'New', 'last_name': 'Panel',
+                'first_name': 'New', 'last_name': 'Panel',
                 'full_name': 'New Full Panel', 'email': 'newpanel@example.com',
                 'department': DEPT,
-            }, format='multipart',
+            }, format='multipart', HTTP_X_REQUESTED_WITH='XMLHttpRequest',
         )
         self.assertEqual(res.status_code, 200, body(res))
-        self.assertEqual(body(res)['status'], 'submitted')
-        self.assertEqual(body(res)['attempts'], 2)
-        self.assertTrue(body(res)['has_signature'])
+        pending = PendingRegistration.objects.get()
+        self.assertEqual(pending.status, 'submitted')
+        self.assertEqual(pending.attempts, 2)
+        self.assertTrue(pending.signature)
 
         self.auth(self.other_dh)
         res = self.client.post(review_url, {'decision': 'approved'}, format='json')
@@ -455,7 +499,7 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
 
     def test_panel_rejection_creates_no_account(self):
         res = self.submit_panel()
-        pending_id = body(res)['pending_id']
+        pending_id = PendingRegistration.objects.get().pk
         self.auth(self.dh)
         res = self.client.post(
             f'/api/registration/public/panel/{pending_id}/review/',
@@ -465,6 +509,118 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertFalse(UserAccount.objects.filter(email='newpanel@example.com').exists())
         self.assertNotEqual(self.login_status('newpanel@example.com'), 200)
         self.assertFalse(PanelRegistration.objects.filter(email='newpanel@example.com').exists())
+        data = body(self.applicant('newpanel@example.com').get('/api/registration/public/status/'))
+        self.assertEqual(data['status'], 'rejected')
+        self.assertEqual(data['reason'], 'Not eligible.')
+
+    def test_old_registration_uses_password_only_and_has_no_workspace_access(self):
+        self.submit_student(adviser_id=self.other_adviser.pk)
+        PendingRegistration.objects.update(edit_token_hash='a' * 64)
+        status = '/api/registration/public/status/'
+        self.assertEqual(self.client.get(status).status_code, 403)
+        self.assertEqual(self.client.post('/api/registration/public/lookup/').status_code, 404)
+        client = self.applicant('NewStudent@Example.com')
+        data = body(client.get(status + '?edit=1'))
+        self.assertEqual(set(data), {'kind', 'status', 'full_name', 'email', 'department',
+                                     'authority', 'reason', 'submitted_at'})
+        self.assertEqual(data['authority'], self.other_adviser.name)
+        for path in ('user-role', 'applications', 'panel-nominations', 'profile', 'users/me',
+                     'workflow/status', 'list-files', 'repository/manuscripts', 'registration/public/student/queue'):
+            self.assertIn(client.get(f'/api/{path}/').status_code, (401, 403), path)
+        url = '/api/registration/public/resubmit/'
+        self.assertEqual(client.post(url, {}).status_code, 403)
+        self.assertEqual(client.post(url, {}, HTTP_X_REQUESTED_WITH='XMLHttpRequest').status_code, 400)
+        cookie = client.cookies['rkive_application'].value
+        self.assertEqual(client.post('/api/logout/').status_code, 204)
+        client.cookies['rkive_application'] = cookie
+        self.assertEqual(client.get(status).status_code, 403)
+
+    def test_invalid_credentials_and_inactive_account(self):
+        self.submit_student()
+        self.legacy_student.is_active = False
+        self.legacy_student.save()
+        for email in ('missing@example.com', 'newstudent@example.com', self.admin.email, self.legacy_student.email):
+            res = self.client.post('/api/jwt/create/', {'email': email, 'password': 'wrong'}, format='json')
+            self.assertEqual(res.status_code, 401)
+            self.assertEqual(body(res), {'detail': 'Incorrect email address or password.'})
+        self.assertEqual(self.login_status(self.legacy_student.email, 'pass12345'), 403)
+
+    def test_admin_provisioning_cannot_override_pending(self):
+        self.submit_student()
+        self.auth(self.admin)
+        for url in ('/api/list-users/', '/api/users/'):
+            res = self.client.post(url, self.student_payload(), format='json')
+            self.assertEqual(res.status_code, 400, body(res))
+        self.assertFalse(UserAccount.objects.filter(email='newstudent@example.com').exists())
+
+    def test_password_reset_before_and_after_approval(self):
+        self.submit_student()
+        client = self.applicant()
+        for email in ('newstudent@example.com', self.legacy_student.email):
+            res = self.client.post('/api/users/reset_password/', {'email': email}, format='json')
+            self.assertEqual(res.status_code, 204, body(res))
+            uid, token = re.search(r'password-reset/([\w-]+)/([\w-]+)', mail.outbox[-1].body).groups()
+            payload = {'uid': uid, 'token': token, 'new_password': 'Fr3sh!Passw0rd',
+                       're_new_password': 'Fr3sh!Passw0rd'}
+            url = '/api/users/reset_password_confirm/'
+            res = self.client.post(url, payload, format='json')
+            self.assertEqual(res.status_code, 204, body(res))
+            self.assertEqual(self.client.post(url, payload, format='json').status_code, 400)
+        self.assertEqual(client.get('/api/registration/public/status/').status_code, 403)
+        self.assertEqual(self.login_status('newstudent@example.com'), 401)
+        self.assertEqual(self.login_status('newstudent@example.com', 'Fr3sh!Passw0rd'), 202)
+        self.assertEqual(self.login_status(self.legacy_student.email, 'Fr3sh!Passw0rd'), 200)
+        self.assertFalse(UserAccount.objects.filter(email='newstudent@example.com').exists())
+
+    def test_auth_and_status_rate_limits(self):
+        for _ in range(8):
+            self.client.post('/api/jwt/create/', {'email': 'me@example.com'}, format='json')
+        self.assertEqual(self.login_status('me@example.com'), 429)
+        for _ in range(60):
+            self.client.get('/api/registration/public/status/')
+        self.assertEqual(self.client.get('/api/registration/public/status/').status_code, 429)
+        self.assertEqual(self.client.delete('/api/registration/public/status/').status_code, 204)
+
+    def test_switching_sessions_clears_cookies_and_revokes_status(self):
+        self.submit_student()
+        client = self.applicant()
+        old_session = client.cookies['rkive_application'].value
+        login = client.post('/api/jwt/create/', {
+            'email': self.admin.email, 'password': 'pass12345',
+        }, format='json', HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(body(login), {'authenticated': True})
+        self.assertTrue(client.cookies['access']['httponly'])
+        self.assertEqual(body(client.get('/api/user-role/'))['role'], 'admin')
+        replay = APIClient()
+        replay.cookies['rkive_application'] = old_session
+        self.assertEqual(replay.get('/api/registration/public/status/').status_code, 403)
+        res = client.post('/api/jwt/create/', {
+            'email': 'newstudent@example.com', 'password': PASSWORD,
+        }, format='json')
+        self.assertEqual(res.status_code, 202)
+        self.assertEqual(client.get('/api/user-role/').status_code, 401)
+        self.assertNotEqual(client.post('/api/jwt/refresh/', {}, format='json').status_code, 200)
+
+    def test_expired_and_untrusted_application_sessions(self):
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+        self.submit_student()
+        client = self.applicant()
+        url = '/api/registration/public/status/'
+        self.assertEqual(client.get(url, HTTP_ORIGIN='https://other.example.com').status_code, 403)
+        Session.objects.filter(session_key=client.cookies['rkive_application'].value).update(expire_date=timezone.now())
+        self.assertEqual(client.get(url).status_code, 403)
+
+    def test_unapproved_application_cannot_be_reviewed_by_superuser(self):
+        self.submit_student()
+        self.adviser_user.is_superuser = True
+        self.adviser_user.save()
+        self.auth(self.adviser_user)
+        pk = PendingRegistration.objects.get().pk
+        res = self.client.post(f'/api/registration/public/student/{pk}/review/',
+                               {'decision': 'approved'}, format='json')
+        self.assertEqual(res.status_code, 403)
+        self.assertFalse(UserAccount.objects.filter(email='newstudent@example.com').exists())
 
     # -- regression: legacy accounts unchanged -----------------------------------
     def test_legacy_exempt_student_gate_unchanged(self):

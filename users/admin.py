@@ -1,13 +1,24 @@
 from django.contrib import admin
+from django import forms
 
 from .models import (
     UserAccount, Faculty, Manuscript, ApplicationDefense, PanelApplication,
-    SubmissionReview, ManuscriptBookmark,
+    SubmissionReview, ManuscriptBookmark, PendingRegistration,
 )
 from .services import record_manuscript_review
 
 
+class AccountForm(forms.ModelForm):
+    def clean_email(self):
+        email = self.cleaned_data['email']
+        if (self.instance.email.lower() != email.lower()
+                and PendingRegistration.open_applications().filter(email__iexact=email).exists()):
+            raise forms.ValidationError('This application needs academic approval.')
+        return email
+
+
 class UserAccountAdmin(admin.ModelAdmin):
+    form = AccountForm
     # 3-account UI model: Student/User, Admin, Adviser/Panel. Underlying role flags
     # remain for compatibility but are not shown in Django admin.
     list_display = ('userID', 'email', 'first_name', 'last_name', 'account_type_display', 'is_active')

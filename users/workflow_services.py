@@ -4,10 +4,7 @@ This module layers the sequential Concept -> Proposal -> Final -> Manuscript
 workflow, panel assignment/acceptance, signed approvals and schedule conflict
 checks on top of the original document-generation records.
 """
-import hashlib
-import hmac
 import os
-import secrets
 import uuid
 from datetime import date, time
 from io import BytesIO
@@ -16,6 +13,7 @@ from django.conf import settings
 from django.contrib.auth.hashers import make_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import F, OuterRef, Q, Subquery
 from django.utils import timezone
@@ -563,10 +561,12 @@ def validate_registration_adviser(adviser_id):
     department grouping in the selector is for organisation, not a
     same-department restriction.
     """
-    adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first() if adviser_id else None
+    if not str(adviser_id).isascii() or not str(adviser_id).isdigit() or len(str(adviser_id)) > 10:
+        raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
+    adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first()
     if not adviser or not adviser.user_id:
         raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
-    if get_account_type(adviser.user) != 'panel':
+    if get_account_type(adviser.user) != 'panel' or is_admin(adviser.user):
         raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
     if not adviser.user.is_active:
         raise WorkflowError('Selected adviser account is inactive.', 'invalid')
@@ -721,7 +721,7 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
     # student's assigned adviser may decide. Department Head, Dean, and
     # Admin accounts are never an additional approval stage here, even if
     # stale faculty flags are present.
-    if get_account_type(adviser_user) != 'panel':
+    if get_account_type(adviser_user) != 'panel' or is_admin(adviser_user):
         raise WorkflowError('Only the assigned Adviser (Panel/Adviser account) may review student registration.', 'forbidden')
     faculty = get_faculty_profile(adviser_user)
     if not faculty:
@@ -919,7 +919,7 @@ def ensure_panel_registration_approved(user):
 def review_panel_registration(registration, actor, decision, reason=''):
     if decision not in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('Invalid decision.', 'invalid')
-    if not can_manage_department(actor, registration.department):
+    if is_admin(actor) or not can_manage_department(actor, registration.department):
         raise WorkflowError('You cannot review panel registrations outside your department scope.', 'forbidden')
     if registration.status not in ('submitted', 'pending', 'draft'):
         # allow re-review of submitted records only
@@ -954,8 +954,7 @@ def review_panel_registration(registration, actor, decision, reason=''):
 # creates the real account — with the password hash captured at submission,
 # the linked proponent / PanelRegistration records and the e-signature —
 # inside one transaction. Rejection / revision requests never create an
-# account; the applicant retrieves the application with the email + recovery
-# token issued at submission (only its SHA-256 hash is stored).
+# account. Applicants use their original credentials for restricted access.
 # ---------------------------------------------------------------------------
 
 PENDING_DECISIONS = {
@@ -973,20 +972,10 @@ def _normalize_pending_decision(decision):
     return normalized
 
 
-def _hash_edit_token(token):
-    return hashlib.sha256((token or '').encode('utf-8')).hexdigest()
-
-
-def verify_pending_edit_token(pending, token):
-    """Constant-time check of the applicant recovery token."""
-    if not token or not pending.edit_token_hash or not hmac.compare_digest(
-        _hash_edit_token(token), pending.edit_token_hash
-    ):
-        raise WorkflowError('Invalid or missing registration recovery token.', 'forbidden')
-
-
 def _validate_pending_credentials(data, require=True):
     password = data.get('password') or ''
+    if not isinstance(password, str) or len(password) > 4096:
+        raise WorkflowError('Enter a valid password.', 'invalid')
     if not password:
         if require:
             raise WorkflowError('Password is required.', 'invalid')
@@ -1017,26 +1006,19 @@ def _resolve_pending_department(value):
 
 def _validate_pending_email(email):
     email = (email or '').strip().lower()
-    if not email or '@' not in email:
+    try:
+        validate_email(email)
+    except ValidationError:
         raise WorkflowError('A valid email address is required.', 'invalid')
     return email
 
 
 def _pending_email_available(email, exclude_pending_id=None):
-    if UserAccount.objects.filter(email__iexact=email).exists():
-        raise WorkflowError(
-            'This email address is already registered. Sign in instead.', 'conflict',
-        )
-    qs = PendingRegistration.objects.filter(
-        email__iexact=email, status__in=('submitted', 'revision_required'),
-    )
-    if exclude_pending_id:
-        qs = qs.exclude(pendingID=exclude_pending_id)
-    if qs.exists():
-        raise WorkflowError(
-            'This email address is already reserved by a pending registration. '
-            'Wait for its review or continue that registration.', 'conflict',
-        )
+    # Historical declines for the same email must not block the current
+    # application's own resubmission, or allow an anonymous replacement.
+    current = PendingRegistration.for_sign_in(email)
+    if (current and current.pk != exclude_pending_id) or UserAccount.objects.filter(email__iexact=email).exists():
+        raise WorkflowError('Unable to use this email address.', 'conflict')
 
 
 def _normalize_pending_proponents(value, lead_name, lead_email):
@@ -1136,15 +1118,14 @@ def submit_pending_student_registration(data):
     proponents = _normalize_pending_proponents(
         data.get('proponents') or [], f'{first_name} {last_name}', email,
     )
+    password_hash = make_password(password)
     _pending_email_available(email)
-    token = secrets.token_urlsafe(32)
     try:
         with transaction.atomic():
             pending = PendingRegistration.objects.create(
                 kind='student', first_name=first_name, last_name=last_name,
                 full_name=f'{first_name} {last_name}'.strip(), email=email,
-                password_hash=make_password(password),
-                edit_token_hash=_hash_edit_token(token),
+                password_hash=password_hash,
                 department=department.name, adviser=adviser, proponents=proponents,
                 status='submitted', submitted_at=timezone.now(), attempts=1,
             )
@@ -1159,7 +1140,7 @@ def submit_pending_student_registration(data):
               summary='Submitted pending student registration.',
               metadata={'kind': 'student', 'department': department.name,
                         'adviser_id': adviser.facultyID, 'proponent_count': len(proponents), 'attempt': 1})
-    return pending, token
+    return pending
 
 
 @transaction.atomic
@@ -1182,15 +1163,14 @@ def submit_pending_panel_registration(data, signature_file=None):
     # Signature is required pre-account (no profile signature exists yet);
     # validate by content before persisting anything.
     detected, content = validate_signature_image(signature_file)
+    password_hash = make_password(password)
     _pending_email_available(email)
-    token = secrets.token_urlsafe(32)
     try:
         with transaction.atomic():
             pending = PendingRegistration.objects.create(
                 kind='panel', first_name=first_name, last_name=last_name,
                 full_name=full_name_value, email=email,
-                password_hash=make_password(password),
-                edit_token_hash=_hash_edit_token(token),
+                password_hash=password_hash,
                 department=department.name, proponents=[],
                 status='submitted', submitted_at=timezone.now(), attempts=1,
             )
@@ -1205,29 +1185,13 @@ def submit_pending_panel_registration(data, signature_file=None):
         raise WorkflowError(
             'This email address is already reserved by a pending registration.', 'conflict',
         )
-    notify_department_heads(department.name, 'Panel registration submitted',
+    notify_registration_heads(department.name, 'Panel registration submitted',
                             f'{full_name_value} submitted a panel registration for {department.name}.',
                             '/department-head', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
     log_audit(None, 'pending_registration.submitted', target=pending,
               summary='Submitted pending panel registration.',
               metadata={'kind': 'panel', 'department': department.name, 'attempt': 1})
-    return pending, token
-
-
-def get_pending_by_token(email, token):
-    """Token-gated retrieval for applicants who have no account yet."""
-    email = (email or '').strip().lower()
-    if not email or not token:
-        raise WorkflowError('No pending registration matches that email and recovery token.', 'forbidden')
-    candidates = PendingRegistration.objects.filter(
-        email__iexact=email, status__in=('submitted', 'rejected', 'revision_required'),
-    )
-    for candidate in candidates:
-        if candidate.edit_token_hash and hmac.compare_digest(
-            _hash_edit_token(token), candidate.edit_token_hash
-        ):
-            return candidate
-    raise WorkflowError('No pending registration matches that email and recovery token.', 'forbidden')
+    return pending
 
 
 @transaction.atomic
@@ -1244,14 +1208,14 @@ def resubmit_pending_registration(pending, data, signature_file=None):
             'invalid',
         )
     previous_status = pending.status
+    email = _validate_pending_email(data.get('email') or pending.email)
+    password = _validate_pending_credentials(data, require=False)
+    _pending_email_available(email, exclude_pending_id=pending.pk)
     if pending.kind == 'student':
         first_name = (data.get('first_name') or pending.first_name or '').strip()
         last_name = (data.get('last_name') or pending.last_name or '').strip()
         if not first_name or not last_name:
             raise WorkflowError('First and last name are required.', 'invalid')
-        email = _validate_pending_email(data.get('email') or pending.email)
-        if email != (pending.email or '').lower():
-            _pending_email_available(email, exclude_pending_id=pending.pendingID)
         if data.get('department') or data.get('registration_department'):
             department = _resolve_pending_department(
                 data.get('department') or data.get('registration_department'),
@@ -1275,9 +1239,6 @@ def resubmit_pending_registration(pending, data, signature_file=None):
             full_name_value = f'{first_name} {last_name}'.strip()
         if not full_name_value:
             raise WorkflowError('Full name is required.', 'invalid')
-        email = _validate_pending_email(data.get('email') or pending.email)
-        if email != (pending.email or '').lower():
-            _pending_email_available(email, exclude_pending_id=pending.pendingID)
         if data.get('department'):
             pending.department = _resolve_pending_department(data.get('department')).name
         if signature_file is not None:
@@ -1292,7 +1253,6 @@ def resubmit_pending_registration(pending, data, signature_file=None):
             raise WorkflowError('An e-signature image is required.', 'signature_required')
         pending.first_name, pending.last_name = first_name, last_name
         pending.full_name, pending.email = full_name_value, email
-    password = _validate_pending_credentials(data, require=False)
     if password:
         pending.password_hash = make_password(password)
     pending.attempts = (pending.attempts or 0) + 1
@@ -1307,7 +1267,7 @@ def resubmit_pending_registration(pending, data, signature_file=None):
                f'{pending.full_name or pending.email} corrected and resubmitted their registration.',
                'registration', '/panel', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
     elif pending.kind == 'panel':
-        notify_department_heads(pending.department, 'Panel registration resubmitted',
+        notify_registration_heads(pending.department, 'Panel registration resubmitted',
                                 f'{pending.full_name or pending.email} corrected and resubmitted their panel registration.',
                                 '/department-head', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
     log_audit(None, 'pending_registration.resubmitted', target=pending,
@@ -1326,6 +1286,19 @@ def pending_student_queue(adviser_user):
     return PendingRegistration.objects.filter(
         kind='student', adviser=faculty,
     ).select_related('adviser', 'reviewed_by', 'created_user')
+
+
+def registration_heads(department):
+    """Use the same department aliases and program scope as the review check."""
+    heads = UserAccount.objects.filter(is_active=True).filter(
+        Q(account_type='department_head') | Q(is_headdept=True) | Q(is_department_head=True)
+    )
+    return [head for head in heads if not is_admin(head) and can_manage_department(head, department)]
+
+
+def notify_registration_heads(department, title, message, link, metadata):
+    for head in registration_heads(department):
+        notify(head, title, message, 'registration', link, metadata)
 
 
 def pending_panel_queue(actor):
@@ -1361,6 +1334,7 @@ def _create_student_account_from_pending(pending, reviewer):
         is_staff=False, is_superuser=False, is_active=True,
         department=pending.department,
         registration_status='approved',
+        registration_legacy_exempt=False,
         registration_department=pending.department,
         registration_submitted_at=pending.submitted_at or pending.created_at,
         registration_approved_at=now, registration_reviewed_by=reviewer,
@@ -1457,6 +1431,8 @@ def review_pending_registration(pending, actor, decision, reason=''):
     """
     decision = _normalize_pending_decision(decision)
     pending = PendingRegistration.objects.select_for_update().get(pk=pending.pk)
+    if is_admin(actor) or not actor.is_active:
+        raise WorkflowError('Only the assigned academic reviewer may decide.', 'forbidden')
     if pending.status != 'submitted':
         raise WorkflowError('This registration is not awaiting review.', 'invalid')
     if pending.kind == 'student':

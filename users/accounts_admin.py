@@ -9,7 +9,7 @@ from io import StringIO
 
 from django.db import IntegrityError, transaction
 
-from .models import Department, UserAccount
+from .models import Department, PendingRegistration, UserAccount
 from .services import (
     ACCOUNT_TYPE_LABELS, ACCOUNT_TYPES, ensure_faculty_profile, is_admin,
     log_audit, normalize_account_type,
@@ -91,6 +91,8 @@ def validate_rows(rows, actor):
     db_emails = {
         email.casefold() for email in UserAccount.objects.values_list('email', flat=True)
     }
+    db_emails.update(email.casefold() for email in
+                     PendingRegistration.open_applications().values_list('email', flat=True))
     actor_is_root = is_admin(actor)
     actor_is_head = is_department_head(actor)
     own_department = _clean(getattr(actor, 'department', ''))
@@ -138,7 +140,7 @@ def validate_rows(rows, actor):
             if key in seen:
                 errors.append(f'Duplicate email in row {seen[key]}.')
             elif key in db_emails:
-                errors.append('An account with this email already exists.')
+                errors.append('An account or application already uses this email.')
             else:
                 seen[key] = row.get('_row')
 

@@ -214,10 +214,8 @@ class PendingRegistration(models.Model):
     account exists. The applicant's password is stored only as a Django
     password hash; approval creates the real ``UserAccount`` (plus the
     linked proponent / panel-registration records) inside one transaction.
-    The ``edit_token_hash`` is the SHA-256 hash of a random recovery token
-    shown to the applicant once at submission, letting them retrieve and
-    correct a revision-required application without an account. The raw
-    token and the password are never stored or logged.
+    ``edit_token_hash`` is retained for history only. Both existing and new
+    applicants verify against ``password_hash`` until approval.
     """
 
     KIND_CHOICES = [
@@ -281,6 +279,20 @@ class PendingRegistration(models.Model):
 
     def __str__(self):
         return f'{self.email} ({self.kind}: {self.status})'
+
+    @classmethod
+    def open_applications(cls):
+        # A declined applicant can still sign in and correct the same record.
+        return cls.objects.filter(status__in=('submitted', 'revision_required', 'rejected'),
+                                  created_user__isnull=True)
+
+    @classmethod
+    def for_sign_in(cls, email):
+        # Older versions allowed fresh submissions after a decline.
+        # Never authenticate an older record in place of the current one.
+        rows = cls.objects.filter(email__iexact=email, created_user__isnull=True)
+        return (rows.filter(status__in=('submitted', 'revision_required')).first()
+                or rows.filter(status='rejected').first())
 
 
 class Department(models.Model):
