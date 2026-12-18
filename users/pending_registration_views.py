@@ -22,6 +22,7 @@ from .applicant_access import (
 from .models import Department, Faculty, PendingRegistration
 from .services import get_account_type, is_admin
 from .workflow_services import (
+    with_review_history,
     WorkflowError, can_manage_department, pending_panel_queue,
     pending_student_queue, registration_heads, resubmit_pending_registration, review_pending_registration,
     serialize_pending_registration, submit_pending_panel_registration,
@@ -212,7 +213,10 @@ class PendingStudentQueueView(APIView):
             queue = pending_student_queue(request.user)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
-        return Response([serialize_pending_registration(p) for p in queue[:200]])
+        rows = [dict(serialize_pending_registration(p),
+                     my_review=p.reviewed_by_id in (None, request.user.pk)) for p in queue]
+        return Response(with_review_history(rows, request.user, PendingRegistration,
+                                            'pending_id', 'pending_registration.'))
 
 
 class PendingStudentReviewView(APIView):
@@ -238,7 +242,7 @@ class PendingPanelQueueView(APIView):
             queue = pending_panel_queue(request.user)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
-        return Response([serialize_pending_registration(p) for p in queue[:200]])
+        return Response([serialize_pending_registration(p) for p in queue])
 
 
 class PendingPanelReviewView(APIView):

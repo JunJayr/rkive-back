@@ -123,9 +123,14 @@ class ProfileSignatureTests(WorkflowTestBase):
         self.assertEqual(self._read_file_field(stored.signature), marker_a)
 
     def test_panel_registration_reuses_profile_signature_without_upload(self):
-        # p1 fixture user has a profile signature (ensured in base setUp)
-        # and an existing approved registration; resubmitting without a
-        # file copies the profile signature onto the registration record.
+        # p1 fixture user has a profile signature (ensured in base setUp).
+        # An approved registration is final, so reopen it for revision before
+        # exercising submission without an uploaded file: the profile
+        # signature must be copied onto the registration record.
+        from .models import PanelRegistration
+        PanelRegistration.objects.filter(user=self.p1.user).update(
+            status='revision_required', signature=None,
+        )
         reg = submit_panel_registration(self.p1.user, {
             'full_name': 'Dr Alice Reyes', 'email': self.p1.user.email,
             'department': self.p1.user.department,

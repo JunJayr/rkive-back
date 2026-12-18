@@ -3,8 +3,9 @@ import os
 from datetime import datetime
 
 from django.conf import settings
+from django.core import signing
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -14,9 +15,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import (
-    ApplicationDefense, DefenseApprovalRecord, DefenseEndorsement, DefenseSchedule, Department, Faculty,
-    Notification, OfficialTemplate, PanelApplication, PanelApproval,
-    PanelAssignment, PanelRegistration, SystemSetting, UserAccount,
+    ApplicationDefense, AuditLog, DefenseApprovalRecord, DefenseEndorsement, DefenseSchedule, Department, Faculty,
+    Notification, OfficialTemplate, PanelApplication, PanelApproval, ReviewQueueClear,
+    PanelAssignment, PanelRegistration, PendingRegistration, SystemSetting, UserAccount,
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
@@ -41,7 +42,7 @@ from .workflow_services import (
     request_assignment_change,
     render_signed_form, respond_to_assignment, revise_application,
     review_panel_registration, review_student_registration, signed_download_gate,
-    revise_nomination, save_nomination, seed_assignments_from_roster,
+    revise_nomination, resubmit_replacements, save_nomination, seed_assignments_from_roster,
     serialize_application, serialize_assignment, serialize_nomination,
     serialize_panel_registration, serialize_schedule, serialize_student_registration,
     set_nomination_decision, stage_of, stage_gate,
@@ -51,6 +52,9 @@ from .workflow_services import (
     list_panel_evaluations, list_panel_students,
     sync_nomination_approval_from_invitations,
     unlock_panel_for_correction, user_department,
+    panel_registration_eligibility, review_counts, assigned_registrations,
+    adviser_applications, adviser_nominations, open_invitations, with_review_history, review_token,
+    reconcile_admin_created_panel_registrations, STAGE_LABELS,
 )
 
 
@@ -160,7 +164,14 @@ class ApplicationListCreateView(APIView):
         scope = (request.GET.get('scope') or 'mine').strip()
         # Default-deny: unknown scopes fall back to the caller's own
         # visible applications instead of leaking every application.
-        if scope == 'department':
+        if scope == 'endorsements':
+            faculty = get_faculty_profile(user)
+            if not faculty or is_admin(user):
+                return Response([])
+            # Adviser queue: everything submitted on an application this
+            # adviser owns (pending endorsement plus reviewed history).
+            qs = adviser_applications(qs, faculty)
+        elif scope == 'department':
             if not is_department_head(user):
                 return _error('Department scope is restricted to Department Heads.', 403)
             qs = qs.filter(department__iexact=user_department(user))
@@ -189,7 +200,24 @@ class ApplicationListCreateView(APIView):
                 'count': total, 'page': page, 'page_size': page_size,
                 'total_pages': total_pages,
             })
-        return Response([serialize_application(a, user, include_history=False) for a in qs[:200]])
+        rows = [serialize_application(a, user, include_history=False) for a in qs]
+        if scope == 'endorsements':
+            by_id = {row['application_id']: row for row in rows}
+            for app in qs:
+                by_id[app.pk]['student_email'] = app.user.email if app.user_id else ''
+            records = DefenseApprovalRecord.objects.filter(
+                application_id__in=by_id.keys(), actor=user, role='panel',
+                action__in=('adviser_endorsed', 'adviser_returned'),
+            ).order_by('-created_at', '-pk')
+            for rec in records:
+                row = by_id[rec.application_id]
+                if rec.attempt == row['attempt'] and 'review_token' not in row and row['action'] != 'adviser_endorse':
+                    row['review_token'] = review_token(user, f"{row['stage']}_defense", f'endorsement:{rec.pk}')
+                by_id[rec.application_id].setdefault('my_reviews', []).append({
+                    'decision': 'approved' if rec.action == 'adviser_endorsed' else 'revision_required',
+                    'reason': rec.comments, 'attempt': rec.attempt, 'date': rec.created_at.isoformat(),
+                })
+        return Response(rows)
 
     def post(self, request):
         data = request.data
@@ -325,10 +353,10 @@ class ApplicationSubmitView(APIView):
                   summary=f'Submitted {stage_of(app)} defense application.',
                   metadata={'attempt': app.current_attempt}, request=request)
         for assignment in app.panel_assignments.filter(is_active=True, attempt=app.current_attempt):
-            if assignment.panelist and assignment.panelist.user:
+            if assignment.position == 'adviser' and assignment.panelist and assignment.panelist.user:
                 notify(assignment.panelist.user, 'Defense application for review',
                        f'{app.research_title or "A defense application"} is ready for your review.',
-                       'application_review', '/panel',
+                       'application_review', f'/panel/reviews?queue={stage_of(app)}',
                        {'application_id': app.applicationID})
         return Response(serialize_application(app, request.user))
 
@@ -361,15 +389,32 @@ def _nomination_editable(user, nomination):
     )
 
 
+def _nomination_queue(nominations, user, role):
+    rows = []
+    for nomination in nominations:
+        row = serialize_nomination(nomination, user, include_history=False)
+        row['student_email'] = nomination.user.email if nomination.user_id else ''
+        reviewer = getattr(nomination, role + '_approved_by_id')
+        row['my_approval'] = reviewer == user.pk if reviewer else None
+        rows.append(row)
+    return with_review_history(rows, user, PanelApplication, 'nomination_id', f'nomination.{role}_')
+
+
 class PanelNominationListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         qs = PanelApplication.objects.select_related('user').order_by('-created_at', '-panelID')
         scope = (request.GET.get('scope') or 'mine').strip()
+        if scope == 'adviser':
+            faculty = get_faculty_profile(request.user)
+            if not faculty or is_admin(request.user):
+                return Response([])
+            nominations = adviser_nominations(qs, faculty)
+            return Response(_nomination_queue(nominations, request.user, 'adviser'))
         if scope == 'mine':
-            qs = [n for n in qs if _nomination_visible(request.user, n)]
-            return Response([serialize_nomination(n, request.user, include_history=False) for n in qs[:200]])
+            visible = [n for n in qs if _nomination_visible(request.user, n)]
+            return Response([serialize_nomination(n, request.user, include_history=n.current_attempt > 1) for n in visible])
         if not (is_department_head(request.user) or is_admin(request.user)):
             return _error('Department scope is restricted to Department Heads.', 403)
         department = user_department(request.user)
@@ -377,8 +422,11 @@ class PanelNominationListCreateView(APIView):
             # Department labels may hold the canonical name, its code, or a
             # legacy program code (e.g. BSIT vs Information Technology).
             values = matching_department_values(department, list(Department.objects.all()))
-            qs = qs.filter(department__in=values)
-        return Response([serialize_nomination(n, request.user, include_history=False) for n in qs[:200]])
+            scope_filter = Q(pk__in=[])
+            for value in values:
+                scope_filter |= Q(department__iexact=value)
+            qs = qs.filter(scope_filter)
+        return Response(_nomination_queue(qs, request.user, 'department_head'))
 
     def post(self, request):
         # Panel Nomination creation is a student/team-leader action.
@@ -440,6 +488,14 @@ class PanelNominationSubmitView(APIView):
         if not is_group_member(request.user, nomination):
             return _error('Only a member of the research group may submit this nomination.', 403,
                           code='forbidden')
+        if 'replacements' in request.data:
+            if set(request.data) != {'replacements'}:
+                return _error('Only declined positions may be changed.', 400)
+            try:
+                nomination = resubmit_replacements(nomination, request.user, request.data['replacements'])
+            except WorkflowError as exc:
+                return _workflow_error_response(exc, request)
+            return Response(serialize_nomination(nomination, request.user))
         if nomination.status in ('submitted', 'pending', 'approved'):
             payload = serialize_nomination(nomination, request.user)
             payload['already_submitted'] = True
@@ -475,14 +531,18 @@ class StudentRegistrationView(APIView):
 
     def get(self, request):
         if (request.GET.get('scope') or '').strip() == 'assigned':
-            # Adviser queue: registrations submitted to this adviser only.
+            # Adviser queue: every registration submitted to this adviser
+            # (pending review plus reviewed history). Accounts provisioned
+            # from an approved pre-account application are represented by
+            # that pending application record, so exclude them here to avoid
+            # double-listing the same decision.
             faculty = get_faculty_profile(request.user)
-            if not faculty:
+            if not faculty or is_admin(request.user):
                 return Response([])
-            qs = UserAccount.objects.filter(
-                registration_status='submitted', registration_adviser=faculty,
-            ).order_by('-registration_submitted_at', '-userID')
-            return Response([serialize_student_registration(u) for u in qs[:200]])
+            qs = assigned_registrations(faculty).order_by('-registration_submitted_at', '-userID')
+            rows = [dict(serialize_student_registration(u),
+                         my_review=u.registration_reviewed_by_id in (None, request.user.pk)) for u in qs]
+            return Response(with_review_history(rows, request.user, UserAccount, 'user_id', 'registration.'))
         return Response(serialize_student_registration(request.user))
 
     def post(self, request):
@@ -503,6 +563,7 @@ def _serialize_profile(user):
         'role': get_account_type(user),
         'is_active': bool(user.is_active),
         'has_signature': bool(getattr(user, 'signature', None)),
+        'panel_registration_eligibility': panel_registration_eligibility(user),
     }
 
 
@@ -620,8 +681,9 @@ class PanelRegistrationView(APIView):
                 return _error('Department scope is restricted to Department Heads.', 403)
             qs = PanelRegistration.objects.select_related('user').order_by('-updated_at', '-registrationID')
             if is_department_head(request.user) and not is_admin(request.user):
-                qs = qs.filter(department__iexact=user_department(request.user))
-            return Response([serialize_panel_registration(r) for r in qs[:200]])
+                values = matching_department_values(user_department(request.user), list(Department.objects.all()))
+                qs = qs.filter(department__in=values)
+            return Response([serialize_panel_registration(r) for r in qs])
         reg = PanelRegistration.objects.filter(user=request.user).first()
         return Response(serialize_panel_registration(reg))
 
@@ -668,6 +730,37 @@ class PanelRegistrationReviewView(APIView):
         return Response(serialize_panel_registration(reg))
 
 
+class PanelRegistrationReconciliationView(APIView):
+    """Admin-only reconciliation of legacy Admin-created panel accounts.
+
+    GET returns the dry-run report; POST with ``apply`` creates only the
+    registrations backed by reliable audit evidence. Never an academic
+    approval and never available to Department Heads.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not is_admin(request.user):
+            return _error('Only an Admin may reconcile panel registrations.', 403)
+        return Response(reconcile_admin_created_panel_registrations(actor=request.user, apply=False))
+
+    def post(self, request):
+        if not is_admin(request.user):
+            return _error('Only an Admin may reconcile panel registrations.', 403)
+        apply = bool(request.data.get('apply'))
+        user_ids = request.data.get('user_ids')
+        if user_ids is not None and not isinstance(user_ids, list):
+            return _error('user_ids must be a list of account IDs.')
+        try:
+            report = reconcile_admin_created_panel_registrations(
+                actor=request.user, apply=apply, user_ids=user_ids,
+            )
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        return Response(report)
+
+
 class AdviserNominationReviewView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -676,7 +769,8 @@ class AdviserNominationReviewView(APIView):
         decision = (request.data.get('decision') or request.data.get('status') or '').strip().lower()
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
-            nomination = adviser_review_nomination(nomination, request.user, decision, comments)
+            nomination = adviser_review_nomination(nomination, request.user, decision, comments,
+                                                  attempt=request.data.get('attempt'))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
@@ -690,7 +784,8 @@ class DepartmentHeadNominationReviewView(APIView):
         decision = (request.data.get('decision') or request.data.get('status') or '').strip().lower()
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
-            nomination = department_head_review_nomination(nomination, request.user, decision, comments)
+            nomination = department_head_review_nomination(nomination, request.user, decision, comments,
+                                                          attempt=request.data.get('attempt'))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
@@ -941,32 +1036,77 @@ class PanelInvitationListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        faculty = get_faculty_profile(request.user)
-        user_name = f'{getattr(request.user, "first_name", "") or ""} {getattr(request.user, "last_name", "") or ""}'.strip()
-        query = Q(panelist__user=request.user)
-        if faculty:
-            query |= Q(panelist=faculty)
-            if (faculty.name or '').strip():
-                query |= Q(panelist__user__isnull=True, panelist__name__iexact=faculty.name.strip())
-        elif user_name:
-            query |= Q(panelist__user__isnull=True, panelist__name__iexact=user_name)
-        qs = PanelAssignment.objects.filter(
-            is_active=True, response='pending',
-        ).filter(query).select_related('application', 'panelist', 'panelist__user').order_by('-created_at').distinct()
+        include_history = str(
+            request.GET.get('include_history') or request.GET.get('history') or ''
+        ).strip().lower() in ('1', 'true', 'yes')
+        qs = open_invitations(request.user)
+        snapshots = {}
+        if include_history:
+            qs = qs | PanelAssignment.objects.filter(
+                panelist__user=request.user, response__in=('accepted', 'declined'),
+            )
+            snapshots = {
+                data.get('assignment_id'): data['invitation']
+                for data in AuditLog.objects.filter(
+                    actor=request.user, action='application.panel_response',
+                ).values_list('metadata', flat=True) if 'invitation' in data
+            }
+        qs = qs.select_related(
+            'application__nomination', 'application__user', 'application__adviser',
+            'panelist', 'panelist__user',
+        ).order_by('-attempt', '-updated_at', '-assignmentID')
+        eligibility = panel_registration_eligibility(request.user)
         result = []
-        for assignment in qs:
+        seen = set()
+        for assignment in qs.distinct():
             app = assignment.application
+            is_pending = assignment.response == 'pending'
+            # A carried-forward acceptance retains the original response time.
+            if assignment.responded_at:
+                key = (app.pk, assignment.position, assignment.response, assignment.responded_at)
+                if key in seen:
+                    continue
+                seen.add(key)
+            can_respond = bool(
+                is_pending and assignment.is_active and app.status != 'approved'
+            )
+            queue = 'panel_nominations' if app.nomination_id and stage_of(app) == 'concept' else f'{stage_of(app)}_defense'
+            response_key = f'invite:{app.pk}:{assignment.position}:{assignment.responded_at or assignment.pk}'
             result.append({
                 **serialize_assignment(assignment),
-                'can_respond': True,
+                'review_token': None if is_pending else review_token(request.user, queue, response_key),
+                'nomination_id': app.nomination_id if app.nomination_id and stage_of(app) == 'concept' else None,
+                'nomination_status': (
+                    app.nomination.status if app.nomination_id and stage_of(app) == 'concept'
+                    and assignment.is_active and assignment.attempt == app.current_attempt else None
+                ),
+                'can_respond': can_respond,
+                'can_accept': bool(can_respond and eligibility['eligible']),
+                'can_decline': can_respond,
+                'panel_eligibility': eligibility,
+                'registration_approved': bool(eligibility['eligible']),
+                'is_history': not is_pending,
+                'previous_attempt': not assignment.is_active or assignment.attempt != app.current_attempt,
+                'created_at': assignment.created_at.isoformat() if assignment.created_at else None,
                 'application': {
                     'application_id': app.applicationID,
                     'stage': stage_of(app),
-                    'research_title': app.research_title,
-                    'lead_researcher': app.lead_researcher,
-                    'department': app.department,
-                    'status': app.status,
-                    'attempt': app.current_attempt,
+                    'stage_label': STAGE_LABELS.get(stage_of(app), stage_of(app)),
+                    'attempt': assignment.attempt,
+                    **({
+                        'research_title': app.research_title,
+                        'lead_researcher': app.lead_researcher,
+                        'student_email': app.user.email if app.user_id else '',
+                        'proponents': app.proponents or [],
+                        'department': app.department,
+                        'adviser_name': app.adviser.name if app.adviser else '',
+                        'status': app.status,
+                        'submitted_at': app.submitted_at.isoformat() if app.submitted_at else None,
+                    } if assignment.is_active and assignment.attempt == app.current_attempt else {
+                        # A former invitee has no access to the new attempt.
+                        'research_title': 'Previous panel invitation', 'lead_researcher': '',
+                        'department': '', 'status': '', **snapshots.get(assignment.pk, {}),
+                    }),
                 },
             })
         return Response(result)
@@ -992,6 +1132,80 @@ class PanelAssignmentRespondView(APIView):
             'assignment': serialize_assignment(assignment),
             'application': serialize_application(assignment.application, request.user),
         })
+
+
+class ReviewVisibilityView(APIView):
+    """Keep personal archive/delete markers separate from pre-redesign clear keys."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        rows = ReviewQueueClear.objects.filter(user=request.user).filter(
+            Q(item_key__startswith='archive:') | Q(item_key__startswith='delete:')
+        ).values_list('item_key', flat=True)
+        return Response({key.split(':', 1)[1]: key.split(':', 1)[0] for key in rows})
+
+    @transaction.atomic
+    def post(self, request):
+        token, action = request.data.get('token'), request.data.get('action')
+        if not isinstance(token, str) or len(token) > 245 or action not in ('archive', 'delete', 'restore'):
+            return _error('Invalid review preference.')
+        try:
+            value = signing.Signer(salt=f'reviews:{request.user.pk}').unsign(token)
+        except signing.BadSignature:
+            return _error('This decision is not in your review queue.', 403)
+        queue = value.split(':', 1)[0]
+        rows = ReviewQueueClear.objects.filter(user=request.user, queue=queue)
+        rows.filter(item_key=f'archive:{token}').delete()
+        if action != 'restore':
+            ReviewQueueClear.objects.get_or_create(user=request.user, queue=queue, item_key=f'{action}:{token}')
+        return self.get(request)
+
+
+class ReviewDocumentView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, kind, pk, attempt):
+        if kind == 'nomination':
+            item = get_object_or_404(PanelApplication, pk=pk)
+            allowed = _nomination_visible(request.user, item)
+            document = item.pdf_file or item.docx_file
+        elif kind == 'application':
+            item = get_object_or_404(ApplicationDefense, pk=pk)
+            allowed = can_view_application(request.user, item)
+            document = item.pdf_file
+        else:
+            raise Http404
+        if not allowed or item.current_attempt != attempt or not document:
+            raise Http404
+        ext = os.path.splitext(document.name)[1].lower()
+        if ext not in ('.docx', '.pdf') or not document.storage.exists(document.name):
+            raise Http404
+        if ext == '.docx' and request.GET.get('preview'):
+            from docx import Document
+            from zipfile import BadZipFile
+            try:
+                with document.open('rb') as source:
+                    doc = Document(source)
+                    lines = [p.text for p in doc.paragraphs]
+                    for table in doc.tables:
+                        for row in table.rows:
+                            lines.append(' · '.join(dict.fromkeys(c.text for c in row.cells if c.text)))
+                response = Response({'text': '\n'.join(line for line in lines if line.strip())})
+            except (BadZipFile, ValueError, KeyError):
+                return _error('This document cannot be previewed.', 422)
+        else:
+            response = FileResponse(document.open('rb'), as_attachment=ext == '.docx',
+                                    filename=f'{kind}-{pk}{ext}')
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
+
+class ReviewQueueCountsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(review_counts(request.user))
+
 
 
 class ApplicationSignatureView(APIView):
@@ -1604,6 +1818,8 @@ class WorkflowStatusView(APIView):
                 'requires': item['requires'],
                 'available': available,
                 'status': latest.status if latest else None,
+                'status_label': ('Pending Adviser Endorsement' if key == 'panel_nomination' and latest
+                                 and latest.status in ('submitted', 'pending') else None),
                 'reason': reason if not available else '',
                 'application_id': getattr(latest, 'applicationID', None),
                 'nomination_id': getattr(latest, 'panelID', None),

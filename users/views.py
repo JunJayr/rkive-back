@@ -176,7 +176,7 @@ class UserRoleView(APIView):
         user = request.user
         from .workflow_services import (
             can_create_department_accounts, can_manage_settings,
-            is_department_head, user_department,
+            is_department_head, user_department, panel_registration_eligibility,
         )
         from .services import can_import_accounts, can_manage_accounts
         account_type = get_account_type(user) or 'student'
@@ -185,6 +185,7 @@ class UserRoleView(APIView):
         # `account_type`/`role` and uses exactly the five supported values.
         is_panel = account_type == 'panel'
         is_admin_role = account_type == 'admin'
+        panel_eligibility = panel_registration_eligibility(user)
         return Response({
             'account_type': account_type,
             'role': account_type,
@@ -214,6 +215,9 @@ class UserRoleView(APIView):
             'can_manage_accounts': can_manage_accounts(user),
             'can_import_accounts': can_import_accounts(user),
             'can_assign_panels': bool(is_department_head(user)),
+            'panel_registration_eligibility': panel_eligibility,
+            'panel_registration_approved': bool(panel_eligibility['eligible']),
+            'can_accept_panel_invitations': bool(panel_eligibility['eligible']),
         })
 
 
@@ -1653,6 +1657,7 @@ class ListUsersView(APIView):
         )
 
     def _serialize(self, user):
+        from .workflow_services import panel_registration_eligibility
         return {
             'userID': user.userID,
             'first_name': user.first_name,
@@ -1677,6 +1682,7 @@ class ListUsersView(APIView):
             # activation (is_active) status in the account directory.
             'registration_status': getattr(user, 'registration_status', '') or 'draft',
             'registration_legacy_exempt': bool(getattr(user, 'registration_legacy_exempt', False)),
+            'panel_registration_eligibility': panel_registration_eligibility(user),
         }
 
     def _apply_account_type(self, user, account_type):
@@ -1818,8 +1824,17 @@ class ListUsersView(APIView):
             user.set_unusable_password()
         if activation_required:
             user.is_active = False
-        user.save()
-        faculty = ensure_faculty_profile(user)
+        with transaction.atomic():
+            user.save()
+            faculty = ensure_faculty_profile(user)
+            # Admin-provisioned panel accounts receive their approved
+            # ADMIN_CREATED registration in the same transaction. Department
+            # Head-created panel accounts still go through self-registration
+            # and Department Head approval.
+            panel_registration = (
+                accounts_admin.provision_admin_panel_registration(user, actor, request=request)
+                if root and account_type == 'panel' else None
+            )
         if activation_required:
             from djoser.email import ActivationEmail
             try:
@@ -1832,6 +1847,9 @@ class ListUsersView(APIView):
                       'account_type': account_type, 'department': department,
                       'program_scope': programs, 'activation_required': activation_required,
                       'faculty_roster_id': faculty.facultyID if faculty else None,
+                      'panel_registration_id': panel_registration.registrationID if panel_registration else None,
+                      'registration_source': 'ADMIN_CREATED' if panel_registration else None,
+                      'approval_method': 'admin_account_creation' if panel_registration else None,
                   }, request=request)
         return JsonResponse({'message': 'User created successfully', **self._serialize(user)}, status=201)
 
@@ -1885,6 +1903,7 @@ class ListUsersView(APIView):
             if 'is_active' in data and not bool(data.get('is_active')):
                 return JsonResponse({'error': 'You cannot deactivate your own account.'}, status=403)
 
+        requested_panel = False
         if 'account_type' in data:
             raw_account_type = (data.get('account_type') or '').strip().lower()
             if raw_account_type == 'superadmin':
@@ -1898,6 +1917,7 @@ class ListUsersView(APIView):
                 return JsonResponse({'error': 'You cannot grant Admin, Department Head or Dean access.'}, status=403)
             if head and account_type not in self.DEPARTMENT_TYPES:
                 return JsonResponse({'error': 'Department Heads may only manage student and faculty accounts.'}, status=403)
+            requested_panel = account_type == 'panel'
             self._apply_account_type(user, account_type)
         elif root:
             # Legacy boolean payloads remain supported for Admin only.
@@ -1944,13 +1964,27 @@ class ListUsersView(APIView):
         if 'is_active' in data:
             user.is_active = bool(data.get('is_active'))
 
-        user.save()
-        faculty = ensure_faculty_profile(user)
+        with transaction.atomic():
+            user.save()
+            faculty = ensure_faculty_profile(user)
+            # Explicit Admin assignment of the Panel/Adviser role provisions
+            # the approved ADMIN_CREATED registration, exactly like Admin
+            # account creation. Never overrides an existing (including
+            # rejected/declined) registration or a public application.
+            panel_registration = None
+            if (
+                requested_panel and root and user.is_active
+                and not PendingRegistration.objects.filter(email__iexact=user.email).exists()
+            ):
+                panel_registration = accounts_admin.provision_admin_panel_registration(
+                    user, actor, request=request, method='admin_role_assignment',
+                )
         log_audit(actor, 'user.update', target=user, summary=f'Updated account {user.email}.',
                   metadata={
                       'account_type': get_account_type(user),
                       'is_active': user.is_active,
                       'faculty_roster_id': faculty.facultyID if faculty else None,
+                      'panel_registration_id': panel_registration.registrationID if panel_registration else None,
                   }, request=request)
         return JsonResponse({'message': 'User updated successfully', **self._serialize(user)}, status=200)
 

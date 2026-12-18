@@ -152,6 +152,11 @@ class PanelRegistration(models.Model):
         ('revision_required', 'Revision Required'),
     ]
 
+    SOURCE_CHOICES = [
+        ('SELF_REGISTERED', 'Self-registered (public application approved by Department Head)'),
+        ('ADMIN_CREATED', 'Admin-created account'),
+    ]
+
     registrationID = models.AutoField(primary_key=True)
     user = models.OneToOneField(
         UserAccount, on_delete=models.CASCADE, related_name='panel_registration',
@@ -165,6 +170,9 @@ class PanelRegistration(models.Model):
     department = models.CharField(max_length=255, blank=True, default='')
     signature = models.FileField(upload_to='panel_registration_signatures/', blank=True, null=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='draft', db_index=True)
+    registration_source = models.CharField(
+        max_length=32, choices=SOURCE_CHOICES, default='SELF_REGISTERED', db_index=True,
+    )
     submitted_at = models.DateTimeField(null=True, blank=True)
     reviewed_by = models.ForeignKey(
         UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
@@ -743,6 +751,7 @@ class PanelApplication(models.Model):
         ('pending', 'Pending Review'),
         ('adviser_approved', 'Adviser Approved'),
         ('panel_invited', 'Panel Invitations Sent'),
+        ('replacement_required', 'Replacement Required'),
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
         ('revision_required', 'Revision Required'),
@@ -779,6 +788,30 @@ class PanelApplication(models.Model):
 
     def __str__(self):
         return self.research_title
+
+
+class NominationDecision(models.Model):
+    """Append-only decision history. Signature bytes never reference a mutable profile."""
+    nomination = models.ForeignKey(PanelApplication, on_delete=models.CASCADE, related_name='decisions')
+    attempt = models.PositiveIntegerField()
+    role = models.CharField(max_length=32)
+    actor_id = models.PositiveBigIntegerField()
+    reviewer = models.CharField(max_length=255)
+    decision = models.CharField(max_length=32)
+    comments = models.TextField(blank=True)
+    decided_at = models.DateTimeField()
+    signature = models.BinaryField(null=True, editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['nomination', 'attempt', 'role', 'actor_id'],
+                                    name='unique_nomination_decision'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValueError('Nomination decisions are immutable.')
+        super().save(*args, **kwargs)
 
 
 class SubmissionReview(models.Model):
@@ -1091,3 +1124,40 @@ class DepartmentalClearance(models.Model):
 
     def __str__(self):
         return f'Clearance for {self.application} ({self.final_grade or "pending"})'
+
+
+class ReviewQueueClear(models.Model):
+    """Per-reviewer, per-queue cleared state persisted in the database.
+
+    Only reviewed/decided items may be cleared; validation is server-side so a
+    client can never clear pending or actionable work. Clearing never alters
+    academic records, approvals, signatures or history.
+    """
+
+    QUEUE_CHOICES = [
+        ('student_registrations', 'Student Registrations'),
+        ('panel_nominations', 'Panel Nominations'),
+        ('concept_defense', 'Concept Defense'),
+        ('proposal_defense', 'Proposal Defense'),
+        ('final_defense', 'Final Defense'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    user = models.ForeignKey(
+        UserAccount, on_delete=models.CASCADE, related_name='review_queue_clears',
+    )
+    queue = models.CharField(max_length=32, choices=QUEUE_CHOICES)
+    item_key = models.CharField(max_length=255)
+    cleared_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-cleared_at', '-id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user', 'queue', 'item_key'],
+                name='uniq_review_queue_clear_user_queue_key',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.user_id} {self.queue} {self.item_key}'

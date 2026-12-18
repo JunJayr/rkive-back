@@ -8,8 +8,9 @@ import csv
 from io import StringIO
 
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 
-from .models import Department, PendingRegistration, UserAccount
+from .models import Department, PanelRegistration, PendingRegistration, UserAccount
 from .services import (
     ACCOUNT_TYPE_LABELS, ACCOUNT_TYPES, ensure_faculty_profile, is_admin,
     log_audit, normalize_account_type,
@@ -183,6 +184,62 @@ def _send_activation(user):
         return False
 
 
+def provision_admin_panel_registration(user, actor, request=None, method='admin_account_creation'):
+    """Create the approved ADMIN_CREATED registration for an Admin-provisioned panel account.
+
+    This is account administration, not an academic approval: Admin never
+    approves nominations, invitations, defenses, Department Head
+    recommendations or Dean final approvals. The caller is responsible for
+    the surrounding transaction.
+    """
+    if user is None or getattr(user, 'account_type', '') != 'panel':
+        return None
+    existing = PanelRegistration.objects.filter(user=user).first()
+    if existing is not None:
+        return existing
+    faculty = ensure_faculty_profile(user)
+    full_name_value = f'{user.first_name} {user.last_name}'.strip() or user.email
+    now = timezone.now()
+    panel_registration = PanelRegistration.objects.create(
+        user=user,
+        faculty=faculty,
+        full_name=full_name_value,
+        email=user.email,
+        department=user.department or getattr(faculty, 'department', '') or '',
+        status='approved',
+        registration_source='ADMIN_CREATED',
+        submitted_at=now,
+        reviewed_by=actor,
+        reviewed_at=now,
+        decision_reason='',
+    )
+    log_audit(
+        actor, 'panel_registration.admin_created', target=panel_registration,
+        summary=f'Admin-created panel account provisioned approved PanelRegistration for {user.email}.',
+        metadata={
+            'user_id': user.userID,
+            'registration_id': panel_registration.registrationID,
+            'registration_source': 'ADMIN_CREATED',
+            'method': method,
+            'initiated_by_id': getattr(actor, 'userID', None),
+        },
+        request=request,
+    )
+    log_audit(
+        actor, 'panel_registration.approved', target=panel_registration,
+        summary=f'PanelRegistration approved via account provisioning for {user.email}.',
+        metadata={
+            'user_id': user.userID,
+            'registration_id': panel_registration.registrationID,
+            'registration_source': 'ADMIN_CREATED',
+            'approval_method': method,
+            'academic_approval': False,
+        },
+        request=request,
+    )
+    return panel_registration
+
+
 @transaction.atomic
 def create_account(row, actor, request=None):
     """Create one validated account. Caller revalidates to prevent tampering."""
@@ -211,6 +268,12 @@ def create_account(row, actor, request=None):
         return None, 'An account with this email already exists.'
 
     faculty = ensure_faculty_profile(user)
+    # Admin-created Panel / Adviser accounts are provisioned accounts: the
+    # account creation and its approved PanelRegistration are written in one
+    # transaction with explicit ADMIN_CREATED source evidence. This is
+    # strictly account administration; Admin still never performs academic
+    # approvals of nominations, invitations, defenses or recommendations.
+    panel_registration = provision_admin_panel_registration(user, actor, request=request)
     activation_sent = _send_activation(user) if activation_required else False
     log_audit(
         actor, 'user.create', target=user,
@@ -222,6 +285,9 @@ def create_account(row, actor, request=None):
             'activation_required': activation_required,
             'activation_sent': activation_sent,
             'faculty_roster_id': faculty.facultyID if faculty else None,
+            'panel_registration_id': panel_registration.registrationID if panel_registration else None,
+            'registration_source': 'ADMIN_CREATED' if panel_registration else None,
+            'approval_method': 'admin_account_creation' if panel_registration else None,
         },
         request=request,
     )

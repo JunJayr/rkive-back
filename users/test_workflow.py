@@ -1061,13 +1061,47 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
     def test_nomination_submission_is_not_blocked_by_unregistered_panelists(self):
         # Legacy Panel/Adviser accounts may exist without a PanelRegistration
-        # record. Participation eligibility is enforced when panelists are
-        # assigned, not when the student submits the nomination.
+        # record. They may receive invitations but must qualify to accept.
         PanelRegistration.objects.filter(user__in=[
             self.p1.user, self.p2.user, self.p3.user, self.p4.user, self.p5.user,
         ]).delete()
         nomination = self.create_nomination('Unregistered Panel Nomination', submit=True)
         self.assertEqual(nomination['status'], 'submitted')
+        key = nomination['nomination_id']
+        self.client.force_authenticate(user=self.p1.user)
+        queue = '/api/panel-nominations/?scope=adviser'
+        self.assertEqual([n['nomination_id'] for n in _body(self.client.get(queue))], [key])
+        url = f'/api/panel-nominations/{key}/adviser-review/'
+        result = self.client.post(url, {'decision': 'approved'}, format='json')
+        self.assertEqual(result.status_code, 200, _body(result))
+        rows = _body(self.client.get(queue))
+        # The decided nomination remains in the adviser's reviewed history
+        # (needed by the unified queue) but nothing is pending their action.
+        self.assertEqual([n for n in rows if n['status'] in ('submitted', 'pending')], [])
+        self.assertTrue(all(n['review_key'] for n in rows))
+        self.assertNotEqual(self.client.post(url, {'decision': 'approved'}, format='json').status_code, 200)
+        for member in (self.p1, self.p2, self.p3, self.p4, self.p5):
+            self.client.force_authenticate(user=member.user)
+            invitations = _body(self.client.get('/api/panel/invitations/'))
+            self.assertEqual([i['nomination_id'] for i in invitations], [key])
+            self.assertEqual(Notification.objects.filter(
+                recipient=member.user, link='/panel/reviews?queue=nominations',
+                category='panel_assignment').count(), 1)
+            respond = f"/api/panel/assignments/{invitations[0]['assignment_id']}/respond/"
+            blocked = self.client.post(respond, {'decision': 'accept'}, format='json')
+            self.assertEqual(_body(blocked)['code'], 'panel_registration_required')
+
+    def test_unreachable_nominee_rolls_back_approval_and_invitations(self):
+        key = self.create_nomination('Unavailable faculty', submit=True)['nomination_id']
+        self.p5.user.is_active = False
+        self.p5.user.save(update_fields=['is_active'])
+        self.client.force_authenticate(user=self.p1.user)
+        result = self.client.post(f'/api/panel-nominations/{key}/adviser-review/',
+                                  {'decision': 'approved'}, format='json')
+        self.assertEqual(_body(result)['code'], 'blocked')
+        self.assertEqual(PanelApplication.objects.get(pk=key).status, 'submitted')
+        self.assertFalse(ApplicationDefense.objects.filter(nomination_id=key).exists())
+        self.assertFalse(Notification.objects.filter(category='panel_assignment').exists())
 
     def test_nomination_dynamic_rows_are_saved_and_returned(self):
         title = 'Dynamic Rows Nomination'

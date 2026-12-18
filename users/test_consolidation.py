@@ -543,8 +543,13 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         # Old panelist approvals from the prior attempt cannot be reused.
         with self.assertRaises(WorkflowError):
             record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
-        # The spare panelist declines with a recorded reason.
-        respond_to_assignment(extra if extra.is_active else app.panel_assignments.get(panelist=spare, is_active=True), spare_user, False, 'Unavailable this term.')
+        # The spare panelist declines with a recorded reason. Panel changes
+        # clone active assignments into the new attempt, so respond on the
+        # current-attempt row (the in-memory `extra` row is stale history).
+        current_assignment = app.panel_assignments.get(
+            panelist=spare, is_active=True, attempt=app.current_attempt,
+        )
+        respond_to_assignment(current_assignment, spare_user, False, 'Unavailable this term.')
         app.refresh_from_db()
         self.assertFalse(is_endorsed_for_attempt(app))
 
