@@ -788,6 +788,24 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         )
         self.assertEqual(approved.status_code, 200, _body(approved))
 
+    def test_solo_research_keeps_panel_and_proponent_requirements(self):
+        from .workflow_services import nomination_blockers, submission_blockers
+        solo = [{'name': 'Juan Dela Cruz'}]
+        result = self.create_nomination('Solo research', proponents=solo)
+        self.assertEqual(result['status'], 'submitted')
+        self.assertEqual(len(result['proponents']), 1)
+        nomination = PanelApplication.objects.get(pk=result['nomination_id'])
+        nomination.status = 'draft'
+        nomination.faculty_roster = nomination.faculty_roster[:3]
+        self.assertTrue(any('three distinct' in item for item in nomination_blockers(nomination)))
+        nomination.proponents = []
+        self.assertIn('At least one research proponent is required.', nomination_blockers(nomination))
+        for stage in ('concept', 'proposal', 'final'):
+            app = self.make_app(stage=stage, proponents=solo)
+            self.assertFalse(any('proponent' in item for item in submission_blockers(app)))
+            app.proponents = [{'name': '  '}]
+            self.assertIn('At least one research proponent is required.', submission_blockers(app))
+
     def test_nomination_gate_blocks_concept_when_pending_or_rejected(self):
         title = 'Nomination Gate Research'
         nomination = self.create_nomination(title, submit=True)

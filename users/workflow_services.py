@@ -486,8 +486,8 @@ def nomination_blockers(nomination):
         ).strip())
     if not (nomination.research_title or '').strip():
         reasons.append('Research title is required.')
-    if len(nomination.proponents or []) < 3:
-        reasons.append('At least three research proponents are required.')
+    if not normalize_proponents(nomination.proponents):
+        reasons.append('At least one research proponent is required.')
     roles = {entry.get('role') for entry in (nomination.faculty_roster or [])}
     for role in ('adviser', 'panel_chair', 'panel1'):
         if role not in roles:
@@ -2161,8 +2161,8 @@ def submission_blockers(app):
         reasons.append('Research title is required.')
     if not (app.lead_researcher or '').strip():
         reasons.append('Lead researcher is required.')
-    if len(app.proponents or []) < 3:
-        reasons.append('At least three research proponents are required.')
+    if not normalize_proponents(app.proponents):
+        reasons.append('At least one research proponent is required.')
     if not (app.department or '').strip():
         reasons.append('Department is required.')
     if not (app.datetime_defense or '').strip():
