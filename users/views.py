@@ -25,6 +25,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import check_password
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
+from django.utils import timezone
 from django.db.models import F, Q
 from django.http import HttpResponse, JsonResponse, FileResponse, Http404
 from djoser.social.views import ProviderAuthView
@@ -54,6 +55,7 @@ from .workflow_services import (
     approved_stages, can_create_department_accounts, departments_match,
     is_department_head, stage_of, user_department,
 )
+from .rbac import has_role
 from .services import (
     REVIEW_DECISIONS,
     apply_repository_filters,
@@ -173,48 +175,48 @@ class UserRoleView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        user = request.user
+        from . import rbac
         from .workflow_services import (
             can_create_department_accounts, can_manage_settings,
             is_department_head, user_department, panel_registration_eligibility,
         )
         from .services import can_import_accounts, can_manage_accounts
-        account_type = get_account_type(user) or 'student'
-        faculty_profile = getattr(user, 'faculty_profile', None)
-        # Legacy aliases are exposed for older clients; canonical role is
-        # `account_type`/`role` and uses exactly the five supported values.
-        is_panel = account_type == 'panel'
-        is_admin_role = account_type == 'admin'
-        panel_eligibility = panel_registration_eligibility(user)
+        roles = sorted(rbac.get_active_roles(user=request.user))
+        account_type = get_account_type(request.user) or ''
+        faculty_profile = getattr(request.user, 'faculty_profile', None)
+        is_panel = rbac.has_role(request.user, 'panel')
+        is_admin_role = rbac.has_role(request.user, 'admin')
+        panel_eligibility = panel_registration_eligibility(request.user)
         return Response({
             'account_type': account_type,
             'role': account_type,
-            # Deprecated alias retained for older clients; the Superadmin
-            # role no longer exists and this never grants academic powers.
-            'is_superadmin': is_admin(user),
-            'is_research_admin': is_research_admin(user),
+            'roles': roles,
+            'account_types': roles,
+            'permissions': sorted(rbac.get_permissions(request.user)),
+            'role_assignments': rbac.serialize_role_assignments(request.user),
+            'is_superadmin': is_admin(request.user),
+            'is_research_admin': is_research_admin(request.user),
             'is_admin': is_admin_role,
             'is_panel': is_panel,
-            'is_faculty': is_panel,  # legacy alias
-            'is_active': bool(user.is_active),
+            'is_faculty': is_panel,
+            'is_active': bool(request.user.is_active),
             'faculty_id': getattr(faculty_profile, 'facultyID', None),
-            # Legacy-compatible flags retained.
-            'is_staff': bool(user.is_staff),
-            'is_superuser': bool(user.is_superuser),
-            'is_dean': bool(getattr(user, 'is_dean', False)),
-            'is_headdept': bool(getattr(user, 'is_headdept', False)),
-            'is_student': account_type == 'student',
-            'program_scope': getattr(user, 'program_scope', None) or [],
-            'can_manage_system': can_manage_system(user),
-            'can_administer_academics': can_administer_academics(user),
-            'is_department_head': is_department_head(user),
-            'department': getattr(user, 'department', '') or '',
-            'department_normalized': user_department(user),
-            'can_manage_settings': can_manage_settings(user),
-            'can_create_accounts': can_create_department_accounts(user),
-            'can_manage_accounts': can_manage_accounts(user),
-            'can_import_accounts': can_import_accounts(user),
-            'can_assign_panels': bool(is_department_head(user)),
+            'is_staff': bool(request.user.is_staff),
+            'is_superuser': bool(request.user.is_superuser),
+            'is_dean': rbac.has_role(request.user, 'dean'),
+            'is_headdept': rbac.has_role(request.user, 'department_head'),
+            'is_student': rbac.has_role(request.user, 'student'),
+            'program_scope': getattr(request.user, 'program_scope', None) or [],
+            'can_manage_system': can_manage_system(request.user),
+            'can_administer_academics': can_administer_academics(request.user),
+            'is_department_head': is_department_head(request.user),
+            'department': getattr(request.user, 'department', '') or '',
+            'department_normalized': user_department(request.user),
+            'can_manage_settings': can_manage_settings(request.user),
+            'can_create_accounts': can_create_department_accounts(request.user),
+            'can_manage_accounts': can_manage_accounts(request.user),
+            'can_import_accounts': can_import_accounts(request.user),
+            'can_assign_panels': bool(is_department_head(request.user)),
             'panel_registration_eligibility': panel_eligibility,
             'panel_registration_approved': bool(panel_eligibility['eligible']),
             'can_accept_panel_invitations': bool(panel_eligibility['eligible']),
@@ -1297,7 +1299,7 @@ class FacultyQueueView(APIView):
 
     def get(self, request, *args, **kwargs):
         user = request.user
-        if not (getattr(user, 'is_faculty', False) or can_administer_academics(user)):
+        if not (has_role(user, 'panel') or can_administer_academics(user)):
             return JsonResponse({'error': 'Faculty or academic administrator access required.'}, status=403)
         return Response(get_faculty_queue(user), status=200)
 
@@ -1649,15 +1651,18 @@ class ListUsersView(APIView):
 
     @staticmethod
     def _is_privileged(target):
+        from . import rbac
         return bool(
             getattr(target, 'is_staff', False)
             or getattr(target, 'is_superuser', False)
+            or rbac.has_any_role(target, 'department_head', 'dean')
             or getattr(target, 'is_dean', False)
-            or get_account_type(target) in ('department_head', 'dean')
         )
 
     def _serialize(self, user):
+        from . import rbac
         from .workflow_services import panel_registration_eligibility
+        roles = sorted(rbac.get_assigned_roles(user))
         return {
             'userID': user.userID,
             'first_name': user.first_name,
@@ -1666,20 +1671,21 @@ class ListUsersView(APIView):
             'is_active': user.is_active,
             'is_staff': user.is_staff,
             'is_superuser': user.is_superuser,
-            'is_dean': user.is_dean,
-            'is_headdept': user.is_headdept,
-            'is_department_head': user.is_department_head,
+            'is_dean': 'dean' in roles,
+            'is_headdept': 'department_head' in roles,
+            'is_department_head': 'department_head' in roles,
             'department': user.department,
             'department_normalized': user_department(user),
-            'is_faculty': user.is_faculty,
-            'is_student': user.is_student,
-            'is_panel': get_account_type(user) == 'panel',
+            'is_faculty': 'panel' in roles,
+            'is_student': 'student' in roles,
+            'is_panel': 'panel' in roles,
             'account_type': get_account_type(user),
             'role': get_account_type(user),
+            'roles': roles,
+            'role_details': rbac.serialize_role_assignments(user),
+            'permissions': sorted(rbac.get_permissions(user)),
             'program_scope': getattr(user, 'program_scope', None) or [],
             'role_needs_review': bool(getattr(user, 'role_needs_review', False)),
-            # Academic registration state, shown separately from the
-            # activation (is_active) status in the account directory.
             'registration_status': getattr(user, 'registration_status', '') or 'draft',
             'registration_legacy_exempt': bool(getattr(user, 'registration_legacy_exempt', False)),
             'panel_registration_eligibility': panel_registration_eligibility(user),
@@ -1689,18 +1695,43 @@ class ListUsersView(APIView):
         account_type = normalize_account_type(account_type)
         user.account_type = account_type
         user.is_staff = account_type == 'admin'
-        # The removed Superadmin role is never granted; no account created
-        # here receives Django superuser status.
         user.is_superuser = False
         is_head = account_type == 'department_head'
         user.is_department_head = is_head
         user.is_headdept = is_head
         user.is_faculty = account_type == 'panel'
         user.is_student = account_type == 'student'
-        # Dean is a canonical final-approver role: keep the legacy flag in
-        # sync so both account_type='dean' and is_dean=True checks pass.
-        # (Callers must already have restricted this to Admins.)
         user.is_dean = account_type == 'dean'
+
+    @staticmethod
+    def _normalize_role_specs(raw_roles):
+        from . import rbac
+        specs = []
+        if isinstance(raw_roles, str):
+            raw_roles = [part.strip() for part in raw_roles.replace(';', ',').split(',') if part.strip()]
+        if not isinstance(raw_roles, list):
+            raise ValueError('roles must be a list.')
+        seen = set()
+        for item in raw_roles:
+            if isinstance(item, str):
+                role = normalize_account_type(item)
+                expires_at = None
+            elif isinstance(item, dict):
+                role = normalize_account_type(item.get('role') or item.get('account_type'))
+                expires_at = item.get('expires_at', item.get('expiration'))
+                if expires_at not in (None, ''):
+                    expires_at = rbac.parse_expires_at(expires_at)
+                    if expires_at <= timezone.now():
+                        raise ValueError('Expiration must be in the future.')
+            else:
+                raise ValueError('Invalid role entry.')
+            if role not in rbac.FACULTY_ROLES:
+                raise ValueError('Only panel, department_head and dean roles can be assigned together.')
+            if role in seen:
+                continue
+            seen.add(role)
+            specs.append({'role': role, 'expires_at': expires_at})
+        return specs
 
     def get(self, request, *args, **kwargs):
         actor = request.user
@@ -1740,7 +1771,8 @@ class ListUsersView(APIView):
         # account_type matching.
         role = normalize_account_type(request.GET.get('role') or request.GET.get('account_type'))
         if role:
-            users = [user for user in users if get_account_type(user) == role]
+            from . import rbac
+            users = [user for user in users if role in rbac.get_assigned_roles(user)]
         # Department filtering is canonical too: a stored legacy code such
         # as BSIT matches the Information Technology department filter.
         department = (request.GET.get('department') or '').strip()
@@ -1778,14 +1810,41 @@ class ListUsersView(APIView):
         elif not activation_required:
             return JsonResponse({'error': 'A password is required when the activation email is disabled.'}, status=400)
 
-        raw_account_type = (data.get('account_type') or 'student').strip().lower()
+        from . import rbac
+        raw_account_type = (data.get('account_type') or '').strip().lower()
         if raw_account_type == 'superadmin':
             return JsonResponse({'error': 'The Superadmin role was removed. Create an Admin account instead.'}, status=403)
-        account_type = normalize_account_type(raw_account_type)
+        role_specs = None
+        if 'roles' in data:
+            try:
+                role_specs = self._normalize_role_specs(data.get('roles'))
+            except ValueError as exc:
+                return JsonResponse({'error': str(exc)}, status=400)
+        if raw_account_type in ('student', 'admin'):
+            if role_specs:
+                return JsonResponse({'error': 'Student and Admin accounts cannot hold faculty roles.'}, status=400)
+            account_type = normalize_account_type(raw_account_type)
+        elif role_specs is not None:
+            if not role_specs and not raw_account_type:
+                account_type = 'student'
+            elif raw_account_type:
+                account_type = normalize_account_type(raw_account_type)
+                if account_type not in rbac.FACULTY_ROLES:
+                    return JsonResponse({'error': 'Invalid account type.'}, status=400)
+            else:
+                account_type = sorted((spec['role'] for spec in role_specs), key=lambda r: {'dean': 0, 'department_head': 1, 'panel': 2}.get(r, 9))[0]
+        else:
+            account_type = normalize_account_type(raw_account_type or 'student')
+            if account_type in rbac.FACULTY_ROLES:
+                role_specs = [{'role': account_type, 'expires_at': None}]
         if account_type not in self.VALID_TYPES:
             return JsonResponse({'error': 'Invalid account type.'}, status=400)
-        if account_type == 'dean' and not root:
-            return JsonResponse({'error': 'Only an Admin may create Dean accounts.'}, status=403)
+        if role_specs:
+            requested_roles = {spec['role'] for spec in role_specs}
+            if 'dean' in requested_roles and not root:
+                return JsonResponse({'error': 'Only an Admin may create Dean accounts.'}, status=403)
+            if not root and requested_roles - {'panel'}:
+                return JsonResponse({'error': 'Department Heads cannot create Admin, Department Head or Dean accounts.'}, status=403)
         if not root and account_type in self.PRIVILEGED_TYPES:
             return JsonResponse({'error': 'Department Heads cannot create Admin, Department Head or Dean accounts.'}, status=403)
         if not root and account_type not in self.DEPARTMENT_TYPES:
@@ -1826,14 +1885,15 @@ class ListUsersView(APIView):
             user.is_active = False
         with transaction.atomic():
             user.save()
+            if role_specs and account_type in rbac.FACULTY_ROLES:
+                if role_specs:
+                    rbac.set_user_roles(user, role_specs, actor=actor, reason='Account creation', request=request)
+                else:
+                    rbac.set_user_roles(user, [], actor=actor, reason='Account creation', request=request)
             faculty = ensure_faculty_profile(user)
-            # Admin-provisioned panel accounts receive their approved
-            # ADMIN_CREATED registration in the same transaction. Department
-            # Head-created panel accounts still go through self-registration
-            # and Department Head approval.
             panel_registration = (
                 accounts_admin.provision_admin_panel_registration(user, actor, request=request)
-                if root and account_type == 'panel' else None
+                if root and 'panel' in rbac.get_active_roles(user) else None
             )
         if activation_required:
             from djoser.email import ActivationEmail
@@ -1844,7 +1904,8 @@ class ListUsersView(APIView):
         log_audit(actor, 'user.create', target=user,
                   summary=f'Created {account_type} account {user.email}.',
                   metadata={
-                      'account_type': account_type, 'department': department,
+                      'account_type': account_type, 'roles': sorted(rbac.get_active_roles(user)),
+                      'department': department,
                       'program_scope': programs, 'activation_required': activation_required,
                       'faculty_roster_id': faculty.facultyID if faculty else None,
                       'panel_registration_id': panel_registration.registrationID if panel_registration else None,
@@ -1854,6 +1915,7 @@ class ListUsersView(APIView):
         return JsonResponse({'message': 'User created successfully', **self._serialize(user)}, status=201)
 
     def put(self, request, *args, **kwargs):
+        from . import rbac
         actor = request.user
         if not (self._is_root(actor) or self._is_admin(actor) or self._is_head(actor)):
             return JsonResponse({'error': 'Not authorized.'}, status=403)
@@ -1866,9 +1928,10 @@ class ListUsersView(APIView):
         head = self._is_head(actor)
         admin = self._is_admin(actor)
         data = request.data
+        role_fields = {'roles', 'revoke_roles', 'revoke_role', 'expires_at', 'expiration'}
 
         if admin and not root:
-            disallowed = sorted(self.ROLE_FIELDS.intersection(data.keys()))
+            disallowed = sorted(self.ROLE_FIELDS.union(role_fields).intersection(data.keys()))
             if disallowed:
                 return JsonResponse({
                     'error': 'Admin may only edit basic profile fields.',
@@ -1887,6 +1950,34 @@ class ListUsersView(APIView):
             if legacy_fields:
                 return JsonResponse({'error': 'Role flags cannot be set directly.', 'fields': legacy_fields}, status=403)
 
+        # Parse role payload before self-change checks.
+        role_specs = None
+        if 'roles' in data:
+            try:
+                role_specs = self._normalize_role_specs(data.get('roles'))
+            except ValueError as exc:
+                return JsonResponse({'error': str(exc)}, status=400)
+        revoke_roles = []
+        raw_revoke = data.get('revoke_roles', data.get('revoke_role'))
+        if raw_revoke:
+            if isinstance(raw_revoke, str):
+                raw_revoke = [part.strip() for part in raw_revoke.replace(';', ',').split(',') if part.strip()]
+            if not isinstance(raw_revoke, list):
+                return JsonResponse({'error': 'revoke_roles must be a list.'}, status=400)
+            for item in raw_revoke:
+                r = normalize_account_type(item.get('role') if isinstance(item, dict) else item)
+                if r not in rbac.FACULTY_ROLES:
+                    return JsonResponse({'error': 'Invalid role to revoke.'}, status=400)
+                revoke_roles.append(r)
+
+        if head:
+            forbidden_roles = set()
+            if role_specs is not None:
+                forbidden_roles |= {spec['role'] for spec in role_specs}
+            forbidden_roles |= set(revoke_roles)
+            if forbidden_roles - {'panel'}:
+                return JsonResponse({'error': 'Department Heads cannot grant or revoke privileged faculty roles.'}, status=403)
+
         # An administrator may edit their own basic profile, but never their
         # own privileges or activation state (no self-promotion/lockout).
         if user.userID == getattr(actor, 'userID', None):
@@ -1894,6 +1985,12 @@ class ListUsersView(APIView):
                 requested_type = normalize_account_type((data.get('account_type') or '').strip().lower())
                 if requested_type and requested_type != get_account_type(user):
                     return JsonResponse({'error': 'You cannot change your own role.'}, status=403)
+            if role_specs is not None:
+                requested_set = {spec['role'] for spec in role_specs}
+                if requested_set != set(rbac.get_active_roles(user)):
+                    return JsonResponse({'error': 'You cannot change your own roles.'}, status=403)
+            if revoke_roles:
+                return JsonResponse({'error': 'You cannot revoke your own roles.'}, status=403)
             for field in (
                 'is_staff', 'is_superuser', 'is_dean', 'is_department_head',
                 'is_headdept', 'is_faculty', 'is_student',
@@ -1904,6 +2001,7 @@ class ListUsersView(APIView):
                 return JsonResponse({'error': 'You cannot deactivate your own account.'}, status=403)
 
         requested_panel = False
+        role_change_requested = False
         if 'account_type' in data:
             raw_account_type = (data.get('account_type') or '').strip().lower()
             if raw_account_type == 'superadmin':
@@ -1917,8 +2015,45 @@ class ListUsersView(APIView):
                 return JsonResponse({'error': 'You cannot grant Admin, Department Head or Dean access.'}, status=403)
             if head and account_type not in self.DEPARTMENT_TYPES:
                 return JsonResponse({'error': 'Department Heads may only manage student and faculty accounts.'}, status=403)
-            requested_panel = account_type == 'panel'
+            if account_type in ('student', 'admin'):
+                if role_specs:
+                    return JsonResponse({'error': 'Student and Admin accounts cannot hold faculty roles.'}, status=400)
+                # Leaving the faculty account type clears faculty role assignments.
+                if rbac.get_active_roles(user):
+                    role_change_requested = True
+                    role_specs = []
+            else:
+                role_change_requested = True
+                existing_spec_by_role = {spec['role']: spec for spec in (role_specs or [])}
+                if role_specs is None:
+                    role_specs = [{'role': account_type, 'expires_at': data.get('expires_at')}]
+                elif not role_specs:
+                    role_specs = [{'role': account_type, 'expires_at': None}]
+                elif account_type not in existing_spec_by_role:
+                    role_specs.insert(0, {'role': account_type, 'expires_at': None})
+                if any(spec['role'] == 'dean' for spec in role_specs) and not root:
+                    return JsonResponse({'error': 'Only an Admin may assign Dean access.'}, status=403)
+                if not root and {spec['role'] for spec in role_specs} - {'panel'}:
+                    return JsonResponse({'error': 'You cannot grant Admin, Department Head or Dean access.'}, status=403)
+                requested_panel = any(spec['role'] == 'panel' for spec in role_specs)
             self._apply_account_type(user, account_type)
+        elif role_specs is not None:
+            requested_roles = {spec['role'] for spec in role_specs}
+            if 'dean' in requested_roles and not root:
+                return JsonResponse({'error': 'Only an Admin may assign Dean access.'}, status=403)
+            if not root and requested_roles - {'panel'}:
+                return JsonResponse({'error': 'You cannot grant Admin, Department Head or Dean access.'}, status=403)
+            existing_faculty = normalize_account_type(getattr(user, 'account_type', '')) in rbac.FACULTY_ROLES
+            if not existing_faculty and requested_roles:
+                if normalize_account_type(getattr(user, 'account_type', '')) == 'admin' or getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False):
+                    return JsonResponse({'error': 'Admin accounts cannot hold faculty roles.'}, status=400)
+                if role_specs[0]['role'] == 'dean' and not root:
+                    return JsonResponse({'error': 'Only an Admin may assign Dean access.'}, status=403)
+                self._apply_account_type(user, role_specs[0]['role'])
+                existing_faculty = True
+            if existing_faculty:
+                role_change_requested = True
+                requested_panel = 'panel' in requested_roles
         elif root:
             # Legacy boolean payloads remain supported for Admin only.
             legacy_fields = {'is_staff', 'is_superuser', 'is_dean', 'is_headdept', 'is_department_head', 'is_faculty', 'is_student'}
@@ -1932,11 +2067,21 @@ class ListUsersView(APIView):
                 user.is_headdept = is_head
                 user.is_faculty = bool(data.get('is_faculty', user.is_faculty))
                 user.is_student = bool(data.get('is_student', user.is_student))
-                # Admin-only legacy path: preserve/set the Dean flag
-                # explicitly instead of silently wiping an existing Dean.
                 user.is_dean = bool(data.get('is_dean', user.is_dean))
                 if user.is_superuser:
                     user.is_staff = True
+                if not (user.is_staff or user.is_superuser):
+                    desired = set()
+                    if is_head:
+                        desired.add('department_head')
+                    if user.is_dean:
+                        desired.add('dean')
+                    if user.is_faculty:
+                        desired.add('panel')
+                    if desired and normalize_account_type(user.account_type) in rbac.FACULTY_ROLES:
+                        role_change_requested = True
+                        role_specs = [{'role': r, 'expires_at': None} for r in desired]
+                        requested_panel = 'panel' in desired
 
         if 'department' in data:
             department = (data.get('department') or '').strip()
@@ -1950,7 +2095,6 @@ class ListUsersView(APIView):
                 return invalid_department
             user.department = department
         elif head:
-            # Legacy faculty accounts may only have the faculty-profile department.
             user.department = self._raw_department(actor)
 
         email = (data.get('email') or user.email).strip()
@@ -1966,14 +2110,18 @@ class ListUsersView(APIView):
 
         with transaction.atomic():
             user.save()
+            if role_change_requested and role_specs is not None:
+                try:
+                    rbac.set_user_roles(user, role_specs, actor=actor, reason=data.get('role_reason') or 'Account role update', request=request)
+                except ValueError as exc:
+                    return JsonResponse({'error': str(exc)}, status=400)
+            for r in revoke_roles:
+                rbac.revoke_role(user, r, actor=actor, reason=data.get('role_reason') or '', request=request)
             faculty = ensure_faculty_profile(user)
-            # Explicit Admin assignment of the Panel/Adviser role provisions
-            # the approved ADMIN_CREATED registration, exactly like Admin
-            # account creation. Never overrides an existing (including
-            # rejected/declined) registration or a public application.
             panel_registration = None
+            active_roles = rbac.get_active_roles(user)
             if (
-                requested_panel and root and user.is_active
+                'panel' in active_roles and root and user.is_active
                 and not PendingRegistration.objects.filter(email__iexact=user.email).exists()
             ):
                 panel_registration = accounts_admin.provision_admin_panel_registration(
@@ -1982,6 +2130,7 @@ class ListUsersView(APIView):
         log_audit(actor, 'user.update', target=user, summary=f'Updated account {user.email}.',
                   metadata={
                       'account_type': get_account_type(user),
+                      'roles': sorted(rbac.get_active_roles(user)),
                       'is_active': user.is_active,
                       'faculty_roster_id': faculty.facultyID if faculty else None,
                       'panel_registration_id': panel_registration.registrationID if panel_registration else None,
@@ -2006,6 +2155,112 @@ class ListUsersView(APIView):
         user.delete()
         log_audit(actor, 'user.delete', summary=f'Deleted account {email}.', metadata={'userID': userID}, request=request)
         return JsonResponse({'message': 'User deleted successfully.'}, status=200)
+
+
+class UserRoleAssignmentView(APIView):
+    """List, grant, update or revoke explicit faculty role assignments.
+
+    Only Admin accounts may grant/revoke faculty roles (privilege escalation
+    guard). Assignments support optional expiration and manual revocation and
+    every change is audited.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def _target(self, userID):
+        return User.objects.filter(userID=userID).first()
+
+    def _can_manage(self, actor):
+        return is_admin(actor)
+
+    def get(self, request, userID):
+        if not (is_admin(request.user) or is_department_head(request.user)):
+            return JsonResponse({'error': 'Not authorized.'}, status=403)
+        target = self._target(userID)
+        if not target:
+            return JsonResponse({'error': 'User not found.'}, status=404)
+        if is_department_head(request.user) and not is_admin(request.user):
+            if not user_department(request.user) or not ListUsersView()._in_scope(request.user, target):
+                return JsonResponse({'error': 'You may only manage accounts in your own department.'}, status=403)
+        from . import rbac
+        return Response({
+            'userID': target.userID,
+            'roles': sorted(rbac.get_active_roles(target)),
+            'role_assignments': rbac.serialize_role_assignments(target),
+        })
+
+    def post(self, request, userID):
+        if not self._can_manage(request.user):
+            return JsonResponse({'error': 'Only an Admin may assign faculty roles.'}, status=403)
+        target = self._target(userID)
+        if not target:
+            return JsonResponse({'error': 'User not found.'}, status=404)
+        from . import rbac
+        data = request.data if isinstance(request.data, dict) else {}
+        role = normalize_account_type(data.get('role') or data.get('account_type'))
+        if role not in rbac.FACULTY_ROLES:
+            return JsonResponse({'error': 'Invalid faculty role.'}, status=400)
+        try:
+            expires_at = rbac.parse_expires_at(data.get('expires_at', data.get('expiration')))
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+        if expires_at is not None and expires_at <= timezone.now():
+            return JsonResponse({'error': 'Expiration must be in the future.'}, status=400)
+        if normalize_account_type(getattr(target, 'account_type', '')) not in rbac.FACULTY_ROLES:
+            stored = normalize_account_type(getattr(target, 'account_type', ''))
+            if stored == 'admin' or target.is_staff or target.is_superuser:
+                return JsonResponse({'error': 'Admin accounts cannot hold faculty roles.'}, status=400)
+            if stored == 'student' and not (target.is_faculty or target.is_dean or target.is_department_head or target.is_headdept):
+                # Convert a student account to a faculty account only when explicitly requested.
+                if not data.get('convert_account'):
+                    return JsonResponse({'error': 'Student accounts cannot hold faculty roles. Change the account type to faculty first.'}, status=400)
+                target.account_type = role
+                target.is_student = False
+                target.save(update_fields=['account_type', 'is_student'])
+        try:
+            rbac.assign_role(target, role, actor=request.user, expires_at=expires_at,
+                             reason=data.get('reason') or '', request=request)
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+        try:
+            ensure_faculty_profile(target)
+            if role == 'panel' and is_admin(request.user) and target.is_active:
+                accounts_admin.provision_admin_panel_registration(
+                    target, request.user, request=request, method='admin_role_assignment',
+                )
+        except Exception:
+            pass
+        return Response({
+            'message': 'Role assigned.',
+            'userID': target.userID,
+            'roles': sorted(rbac.get_active_roles(target)),
+            'role_assignments': rbac.serialize_role_assignments(target),
+        }, status=201)
+
+    def delete(self, request, userID):
+        if not self._can_manage(request.user):
+            return JsonResponse({'error': 'Only an Admin may revoke faculty roles.'}, status=403)
+        target = self._target(userID)
+        if not target:
+            return JsonResponse({'error': 'User not found.'}, status=404)
+        from . import rbac
+        data = request.data if isinstance(request.data, dict) else {}
+        role = normalize_account_type(
+            data.get('role') or data.get('account_type') or request.query_params.get('role')
+        )
+        if role not in rbac.FACULTY_ROLES:
+            return JsonResponse({'error': 'Invalid faculty role.'}, status=400)
+        if target.userID == getattr(request.user, 'userID', None):
+            return JsonResponse({'error': 'You cannot revoke your own roles.'}, status=403)
+        revoked = rbac.revoke_role(target, role, actor=request.user,
+                                   reason=data.get('reason') or '', request=request)
+        if not revoked:
+            return JsonResponse({'error': 'Role assignment not found.'}, status=404)
+        return Response({
+            'message': 'Role revoked.',
+            'userID': target.userID,
+            'roles': sorted(rbac.get_active_roles(target)),
+            'role_assignments': rbac.serialize_role_assignments(target),
+        })
 
 
 class BulkDeleteAccountsView(APIView):

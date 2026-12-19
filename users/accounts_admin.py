@@ -13,7 +13,7 @@ from django.utils import timezone
 from .models import Department, PanelRegistration, PendingRegistration, UserAccount
 from .services import (
     ACCOUNT_TYPE_LABELS, ACCOUNT_TYPES, ensure_faculty_profile, is_admin,
-    log_audit, normalize_account_type,
+    log_audit, normalize_account_type, has_role, has_any_role,
 )
 from .workflow_services import is_department_head
 
@@ -172,7 +172,7 @@ def _set_role(user, role):
     # is_faculty remains as a legacy alias for the Panel / Adviser role.
     user.is_faculty = role == 'panel'
     user.is_student = role == 'student'
-    user.is_dean = False
+    user.is_dean = role == 'dean'
 
 
 def _send_activation(user):
@@ -192,7 +192,7 @@ def provision_admin_panel_registration(user, actor, request=None, method='admin_
     recommendations or Dean final approvals. The caller is responsible for
     the surrounding transaction.
     """
-    if user is None or getattr(user, 'account_type', '') != 'panel':
+    if user is None or not has_role(user, 'panel'):
         return None
     existing = PanelRegistration.objects.filter(user=user).first()
     if existing is not None:
@@ -266,7 +266,12 @@ def create_account(row, actor, request=None):
         user.save()
     except IntegrityError:
         return None, 'An account with this email already exists.'
-
+    if row['account_type'] in ('panel', 'department_head', 'dean'):
+        from . import rbac
+        try:
+            rbac.assign_role(user, row['account_type'], actor=actor, reason='Account creation', request=request)
+        except ValueError:
+            pass
     faculty = ensure_faculty_profile(user)
     # Admin-created Panel / Adviser accounts are provisioned accounts: the
     # account creation and its approved PanelRegistration are written in one

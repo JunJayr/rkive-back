@@ -4,7 +4,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models import Faculty, Notification, PanelApplication, UserAccount
-from .services import get_account_type, get_faculty_profile, log_audit
+from .services import get_account_type, get_faculty_profile, log_audit, has_role, has_any_role
 from .workflow_services import (
     WorkflowError, _panel_registration_ok_for_faculty, _start_nomination_attempt,
     can_manage_department, eligible_nominee, ensure_student_registration_approved,
@@ -20,7 +20,7 @@ def _authority(actor, student, nomination):
     if can_manage_department(actor, department):
         return 'department_head'
     adviser_id = (nomination and nomination.adviser_id) or student.registration_adviser_id
-    if get_account_type(actor) == 'panel' and adviser_id:
+    if has_role(actor, 'panel') and adviser_id:
         faculty = get_faculty_profile(actor)
         if faculty and faculty.pk == adviser_id:
             return 'adviser'
@@ -49,13 +49,13 @@ def _group(student, nomination, authority):
 
 
 def roster_groups(actor):
-    if get_account_type(actor) not in ('department_head', 'panel') or not actor.is_active:
+    if not has_any_role(actor, 'department_head', 'panel') or not actor.is_active:
         raise WorkflowError('Only assigned advisers and Department Heads may manage rosters.', 'forbidden')
     students = UserAccount.objects.filter(
         Q(registration_status='approved') | Q(registration_legacy_exempt=True),
         is_active=True, account_type='student',
     ).order_by('last_name', 'pk')
-    if get_account_type(actor) == 'panel':
+    if has_role(actor, 'panel'):
         faculty = get_faculty_profile(actor)
         if not faculty:
             return []

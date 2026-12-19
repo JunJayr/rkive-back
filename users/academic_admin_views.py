@@ -21,7 +21,7 @@ from .models import (
 )
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
-    is_admin, log_audit,
+    is_admin, log_audit, has_role, has_any_role,
 )
 from .workflow_services import (
     WorkflowError, _panel_registration_ok_for_faculty, active_assignment_for_panelist,
@@ -36,7 +36,7 @@ def _error(message, status=400, **extra):
 
 
 def _is_panel(user):
-    return get_account_type(user) == 'panel' or bool(getattr(user, 'is_faculty', False))
+    return has_role(user, 'panel')
 
 
 def _panel_profile(user):
@@ -46,7 +46,7 @@ def _panel_profile(user):
 def _assigned_panelist(user, app):
     """Faculty profile only when actively assigned, accepted, and approved
     through panel registration. Admin/superuser accounts never qualify."""
-    if get_account_type(user) == 'admin':
+    if has_role(user, 'admin'):
         return None
     faculty = _panel_profile(user)
     if not faculty:
@@ -107,13 +107,13 @@ class MentorshipRequestListCreateView(APIView):
         return Response([_serialize_mentorship(item) for item in qs.select_related('panelist', 'requester')[:100]])
 
     def post(self, request):
-        if get_account_type(request.user) != 'student':
+        if not has_role(request.user, 'student'):
             return _error('Only a Student may send a mentorship request.', 403)
         faculty_id = request.data.get('faculty_id') or request.data.get('panelist_id')
         faculty = Faculty.objects.filter(facultyID=faculty_id).first()
         if not faculty:
             return _error('Panel / Adviser not found.', 404)
-        if faculty.user_id and get_account_type(faculty.user) != 'panel':
+        if faculty.user_id and not has_role(faculty.user, 'panel'):
             return _error('Selected account does not have the Panel / Adviser role.', 400)
         nomination_id = request.data.get('nomination_id') or None
         item = MentorshipRequest.objects.create(
@@ -449,7 +449,7 @@ class DepartmentalClearanceView(APIView):
         app = ApplicationDefense.objects.filter(applicationID=application_id).first()
         if not app:
             return _error('Application not found.', 404)
-        head = get_account_type(request.user) == 'department_head'
+        head = has_role(request.user, 'department_head')
         if not head:
             return _error('Only a Department Head may grant departmental clearance.', 403)
         if not can_manage_department(request.user, app.department):

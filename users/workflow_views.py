@@ -23,6 +23,7 @@ from .models import (
 from .services import (
     can_administer_academics, get_account_type, get_faculty_profile,
     is_admin, is_dean, is_research_admin, is_superadmin, log_audit, paginate_queryset,
+    has_role, has_any_role,
 )
 from .workflow_services import (
     APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError, admin_intervention,
@@ -165,7 +166,7 @@ class ApplicationListCreateView(APIView):
         elif scope == 'all':
             if not can_administer_academics(user) and not is_department_head(user) and not is_dean(user):
                 return _error('Not authorized to list all applications.', 403)
-            if is_department_head(user) and not can_administer_academics(user):
+            if is_department_head(user) and not can_administer_academics(user) and not is_dean(user):
                 qs = qs.filter(department__iexact=user_department(user))
         else:
             ids = [a.applicationID for a in qs if can_view_application(user, a)]
@@ -217,7 +218,7 @@ class ApplicationListCreateView(APIView):
             ensure_student_registration_approved(request.user)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
-        if get_account_type(request.user) != 'student':
+        if not has_role(request.user, 'student'):
             return _error('Only students may create defense drafts.', 403)
         UserAccount.objects.select_for_update().get(pk=request.user.pk)
         title = (data.get('research_title') or '').strip()
@@ -284,7 +285,7 @@ class ApplicationListCreateView(APIView):
             # Group membership is server-validated: only existing, active
             # student accounts may be added as research group members.
             target = UserAccount.objects.filter(userID=member_id, is_active=True).first()
-            if not target or get_account_type(target) != 'student':
+            if not target or not has_role(target, 'student'):
                 return _error('group_member_ids must reference existing active student accounts.', 400,
                               code='invalid')
             app.group_members.add(target)
@@ -471,7 +472,7 @@ class PanelNominationListCreateView(APIView):
             ensure_student_registration_approved(request.user)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
-        if get_account_type(request.user) != 'student':
+        if not has_role(request.user, 'student'):
             return _error('Only student accounts may create a Panel Nomination.', 403, code='forbidden')
         data = dict(request.data or {})
         submit = bool(data.pop('submit', False))
@@ -1024,7 +1025,7 @@ class PanelNominationReplaceView(APIView):
         )
         if not (
             _nomination_visible(request.user, nomination)
-            or get_account_type(request.user) == 'dean'
+            or has_role(request.user, 'dean')
             or can_manage_department(request.user, nomination.department or user_department(request.user))
         ):
             return _error('You do not have access to this nomination.', 403)
@@ -1565,7 +1566,7 @@ class PanelScheduleView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not (getattr(request.user, 'is_faculty', False) or can_administer_academics(request.user)):
+        if not (has_role(request.user, 'panel') or can_administer_academics(request.user)):
             return _error('Faculty access required.', 403)
         schedules = panelist_schedules(request.user)
         # Optional additive filters; default response shape is unchanged.

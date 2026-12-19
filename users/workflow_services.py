@@ -26,6 +26,7 @@ from .models import (
 )
 from .services import (
     get_account_type, get_faculty_profile, is_admin, is_dean, is_research_admin, is_superadmin,
+    has_role, has_any_role,
     log_audit, paginate_queryset, record_application_review,
 )
 from .workflow import DEFAULT_DEFENSE_STAGES
@@ -149,19 +150,9 @@ def user_department(user):
 def is_department_head(user):
     if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
         return False
-    # Canonical account_type wins; legacy flags remain supported. A
-    # canonical Admin account is never a Department Head for academic
-    # decisions, even if stale flags linger.
-    stored = get_account_type(user)
-    if stored == 'admin':
+    if is_admin(user):
         return False
-    if stored == 'department_head':
-        return True
-    return bool(
-        (getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
-        and not getattr(user, 'is_superuser', False)
-        and not getattr(user, 'is_staff', False)
-    )
+    return has_role(user, 'department_head')
 
 
 def can_manage_settings(user):
@@ -268,7 +259,7 @@ def can_edit_application(user, app):
 
 
 def can_submit_for_group(user, app):
-    return get_account_type(user) == 'student' and is_group_member(user, app)
+    return has_role(user, 'student') and is_group_member(user, app)
 
 
 def can_assign_panels(user, app):
@@ -609,7 +600,7 @@ def validate_registration_adviser(adviser_id):
     adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first()
     if not adviser or not adviser.user_id:
         raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
-    if get_account_type(adviser.user) != 'panel' or is_admin(adviser.user):
+    if not has_role(adviser.user, 'panel') or is_admin(adviser.user):
         raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
     if not adviser.user.is_active:
         raise WorkflowError('Selected adviser account is inactive.', 'invalid')
@@ -633,7 +624,7 @@ def student_registration_gate(user):
     Non-student accounts are not gated by student registration and report
     approved with an empty message.
     """
-    if not user or get_account_type(user) != 'student':
+    if not user or not has_role(user, 'student'):
         return True, ''
     if _student_registration_approved(user):
         return True, ''
@@ -682,7 +673,7 @@ def ensure_student_registration_approved(user):
 
 @transaction.atomic
 def submit_student_registration(user, data):
-    if get_account_type(user) != 'student':
+    if not has_role(user, 'student'):
         raise WorkflowError('Only student accounts can submit student registration.', 'forbidden')
     current_status = getattr(user, 'registration_status', '') or 'draft'
     # A pending registration cannot be silently rewritten, and an approved
@@ -754,7 +745,7 @@ def submit_student_registration(user, data):
 
 @transaction.atomic
 def review_student_registration(student_user, adviser_user, decision, reason=''):
-    if get_account_type(student_user) != 'student':
+    if not has_role(student_user, 'student'):
         raise WorkflowError('Target account is not a student.', 'invalid')
     if decision not in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('Invalid registration decision.', 'invalid')
@@ -764,8 +755,10 @@ def review_student_registration(student_user, adviser_user, decision, reason='')
     # student's assigned adviser may decide. Department Head, Dean, and
     # Admin accounts are never an additional approval stage here, even if
     # stale faculty flags are present.
-    if get_account_type(adviser_user) != 'panel' or is_admin(adviser_user):
+    if not has_role(adviser_user, 'panel') or is_admin(adviser_user):
         raise WorkflowError('Only the assigned Adviser (Panel/Adviser account) may review student registration.', 'forbidden')
+    if getattr(adviser_user, 'pk', None) == getattr(student_user, 'pk', None):
+        raise WorkflowError('You cannot approve your own registration.', 'forbidden')
     faculty = get_faculty_profile(adviser_user)
     if not faculty:
         raise WorkflowError('Only an Adviser/Panel account can review student registration.', 'forbidden')
@@ -894,7 +887,7 @@ def validate_signature_image(file_obj):
 
 @transaction.atomic
 def submit_panel_registration(user, data, signature_file=None):
-    if get_account_type(user) != 'panel':
+    if not has_role(user, 'panel'):
         raise WorkflowError('Only Panel / Adviser accounts can submit panel registration.', 'forbidden')
     full_name_value = (data.get('full_name') or full_name(user) or '').strip()
     email = (data.get('email') or getattr(user, 'email', '') or '').strip().lower()
@@ -944,7 +937,7 @@ def submit_panel_registration(user, data, signature_file=None):
     user.save(update_fields=['department'])
     notify_department_heads(department, 'Panel registration submitted',
                             f'{reg.full_name} submitted panel registration for {department}.',
-                            '/department-head', {'panel_registration_id': reg.registrationID, 'user_id': user.userID})
+                            '/faculty', {'panel_registration_id': reg.registrationID, 'user_id': user.userID})
     log_audit(user, 'panel_registration.submitted', target=reg,
               summary='Submitted panel registration.',
               metadata={'department': department, 'has_signature': bool(reg.signature)})
@@ -952,7 +945,7 @@ def submit_panel_registration(user, data, signature_file=None):
 
 
 def is_panel_registration_approved(user):
-    if get_account_type(user) != 'panel':
+    if not has_role(user, 'panel'):
         return True
     reg = PanelRegistration.objects.filter(user=user).first()
     return bool(reg and reg.status == 'approved')
@@ -972,8 +965,8 @@ def panel_registration_eligibility(user):
             'registration_source': None, 'is_admin_created': False,
             'requires_approval': False, 'message': '',
         }
-    account_type = get_account_type(user) or 'student'
-    if account_type != 'panel':
+    from . import rbac as _rbac
+    if 'panel' not in _rbac.get_assigned_roles(user):
         return {
             'applicable': False, 'eligible': True, 'state': 'not_applicable',
             'has_registration': False, 'registration_status': None,
@@ -1083,7 +1076,7 @@ def _audit_actor_was_admin(actor):
     """
     if actor is None:
         return False
-    if get_account_type(actor) == 'admin':
+    if has_role(actor, 'admin'):
         return True
     return bool(getattr(actor, 'is_staff', False) or getattr(actor, 'is_superuser', False))
 
@@ -1146,10 +1139,11 @@ def reconcile_admin_created_panel_registrations(actor=None, apply=False, user_id
         'candidates': [], 'skipped': [], 'ambiguous': [],
     }
     panel_users = UserAccount.objects.filter(
-        Q(account_type='panel') | Q(is_faculty=True),
+        Q(account_type='panel') | Q(is_faculty=True)
+        | Q(role_assignments__role='panel', role_assignments__revoked_at__isnull=True),
     ).select_related('faculty_profile').order_by('userID')
     for user in panel_users:
-        if get_account_type(user) != 'panel':
+        if not has_role(user, 'panel'):
             continue
         if wanted is not None and user.userID not in wanted:
             continue
@@ -1484,7 +1478,7 @@ def submit_pending_panel_registration(data, signature_file=None):
         )
     notify_registration_heads(department.name, 'Panel registration submitted',
                             f'{full_name_value} submitted a panel registration for {department.name}.',
-                            '/department-head', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
+                            '/faculty', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
     log_audit(None, 'pending_registration.submitted', target=pending,
               summary='Submitted pending panel registration.',
               metadata={'kind': 'panel', 'department': department.name, 'attempt': 1})
@@ -1566,7 +1560,7 @@ def resubmit_pending_registration(pending, data, signature_file=None):
     elif pending.kind == 'panel':
         notify_registration_heads(pending.department, 'Panel registration resubmitted',
                                 f'{pending.full_name or pending.email} corrected and resubmitted their panel registration.',
-                                '/department-head', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
+                                '/faculty', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
     log_audit(None, 'pending_registration.resubmitted', target=pending,
               summary='Resubmitted pending registration after revision request.',
               metadata={'kind': pending.kind, 'attempt': pending.attempts, 'previous_status': previous_status})
@@ -1575,7 +1569,7 @@ def resubmit_pending_registration(pending, data, signature_file=None):
 
 def pending_student_queue(adviser_user):
     """Pending student applications assigned to this Adviser only."""
-    if get_account_type(adviser_user) != 'panel':
+    if not has_role(adviser_user, 'panel'):
         raise WorkflowError('Only an assigned Adviser (Panel/Adviser account) may view student registrations.', 'forbidden')
     faculty = get_faculty_profile(adviser_user)
     if not faculty:
@@ -1589,7 +1583,8 @@ def registration_heads(department):
     """Use the same department aliases and program scope as the review check."""
     heads = UserAccount.objects.filter(is_active=True).filter(
         Q(account_type='department_head') | Q(is_headdept=True) | Q(is_department_head=True)
-    )
+        | Q(role_assignments__role='department_head', role_assignments__revoked_at__isnull=True)
+    ).distinct()
     return [head for head in heads if not is_admin(head) and can_manage_department(head, department)]
 
 
@@ -1734,7 +1729,7 @@ def review_pending_registration(pending, actor, decision, reason=''):
     if pending.status != 'submitted':
         raise WorkflowError('This registration is not awaiting review.', 'invalid')
     if pending.kind == 'student':
-        if get_account_type(actor) != 'panel':
+        if not has_role(actor, 'panel'):
             raise WorkflowError('Only the assigned Adviser (Panel/Adviser account) may review student registrations.', 'forbidden')
         faculty = get_faculty_profile(actor)
         if not faculty:
@@ -1779,7 +1774,7 @@ def ensure_faculty_profile_for_registration(registration):
     if not user:
         return None
     from .services import ensure_faculty_profile
-    if get_account_type(user) != 'panel':
+    if not has_role(user, 'panel'):
         return None
     # temporarily ensure department/name available
     if registration.department and not user.department:
@@ -2182,7 +2177,7 @@ def open_invitations(user):
 def review_counts(user):
     counts = dict.fromkeys(('registrations', 'nominations', 'concept', 'proposal', 'final'), 0)
     faculty = get_faculty_profile(user)
-    if not faculty or get_account_type(user) != 'panel' or is_admin(user):
+    if not faculty or not has_role(user, 'panel') or is_admin(user):
         return counts
     counts['registrations'] = (
         assigned_registrations(faculty).filter(registration_status='submitted').count()
@@ -2248,7 +2243,7 @@ def save_nomination(user, data, nomination=None, submit=False):
     if nomination:
         PanelApplication.objects.select_for_update().only('pk').get(pk=nomination.pk)
         nomination.refresh_from_db()
-        if not is_group_member(user, nomination) or get_account_type(user) != 'student':
+        if not is_group_member(user, nomination) or not has_role(user, 'student'):
             raise WorkflowError('Only a student in the research group may edit this nomination.', 'forbidden')
         if nomination.status in ('revision_required', 'rejected'):
             revise_nomination(nomination, user)
@@ -2389,7 +2384,7 @@ def revise_nomination(nomination, actor):
     ensure_student_registration_approved(actor)
     PanelApplication.objects.select_for_update().only('pk').get(pk=nomination.pk)
     nomination.refresh_from_db()
-    if get_account_type(actor) != 'student' or not is_group_member(actor, nomination):
+    if not has_role(actor, 'student') or not is_group_member(actor, nomination):
         raise WorkflowError('Only a student in the research group may revise this nomination.', 'forbidden')
     if nomination.status not in ('rejected', 'revision_required'):
         raise WorkflowError('Only a returned nomination can be revised.', 'invalid')
@@ -2406,6 +2401,8 @@ def adviser_review_nomination(nomination, actor, decision, comments='', attempt=
     nomination.refresh_from_db()
     if not can_review_nomination_as_adviser(actor, nomination):
         raise WorkflowError('Only the nominated Adviser can review this nomination.', 'forbidden')
+    if _is_own_submission(actor, nomination):
+        raise WorkflowError('You cannot approve your own nomination submission.', 'forbidden')
     if attempt is not None and str(attempt) != str(nomination.current_attempt):
         raise WorkflowError('The roster has changed. Review the latest submission.', 'locked')
     if nomination.status not in ('submitted', 'pending'):
@@ -2451,6 +2448,10 @@ def department_head_review_nomination(nomination, actor, decision, comments='', 
     nomination.refresh_from_db()
     if not can_manage_department(actor, nomination.department):
         raise WorkflowError('You cannot review nominations outside your department scope.', 'forbidden')
+    if _is_own_submission(actor, nomination) or getattr(nomination, 'adviser_approved_by_id', None) == actor.pk or NominationDecision.objects.filter(
+        nomination=nomination, attempt=nomination.current_attempt, actor=actor, role='endorsement',
+    ).exists():
+        raise WorkflowError('You cannot approve a nomination you submitted or endorsed.', 'forbidden')
     if attempt is not None and str(attempt) != str(nomination.current_attempt):
         raise WorkflowError('Review the latest nomination submission.', 'locked')
     if nomination.status not in ('adviser_approved', 'panel_invited'):
@@ -2653,7 +2654,7 @@ def serialize_nomination(nomination, user=None, include_history=True):
             'can_view': is_group_member(user, nomination) or can_manage_department(user, nomination.department),
             'can_edit': (
                 nomination.status in ('draft', 'rejected', 'revision_required')
-                and get_account_type(user) == 'student' and is_group_member(user, nomination)
+                and has_role(user, 'student') and is_group_member(user, nomination)
             ),
             'can_submit': is_group_member(user, nomination),
         }
@@ -2679,7 +2680,7 @@ def apply_application_data(app, data, roster, nomination):
 
 def eligible_nominee(faculty):
     return (faculty and faculty.user_id and faculty.user.is_active
-            and get_account_type(faculty.user) in ('panel', 'department_head')
+            and has_any_role(faculty.user, 'panel', 'department_head')
             and not is_admin(faculty.user))
 
 
@@ -2936,7 +2937,7 @@ def _panel_registration_ok_for_faculty(faculty):
         # Legacy faculty records without linked accounts remain usable.
         return True, ''
     user = faculty.user
-    if get_account_type(user) != 'panel':
+    if not has_role(user, 'panel'):
         return True, ''
     reg = PanelRegistration.objects.filter(user=user).first()
     if reg and reg.status == 'approved':
@@ -2977,7 +2978,7 @@ def submission_blockers(app):
     """Submission blockers for Concept/Proposal/Final defense applications."""
     reasons = []
     owner = getattr(app, 'user', None)
-    if owner and get_account_type(owner) == 'student' and not _student_registration_approved(owner):
+    if owner and has_role(owner, 'student') and not _student_registration_approved(owner):
         reasons.append('Student academic registration must be approved by the assigned Adviser before submitting a defense application.')
     status = app.status
     if status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended'):
@@ -3048,7 +3049,8 @@ def notify_department_heads(department, title, message, link='', metadata=None):
         return
     heads = UserAccount.objects.filter(is_active=True, department__iexact=dept).filter(
         Q(is_department_head=True) | Q(is_headdept=True) | Q(account_type='department_head')
-    )
+        | Q(role_assignments__role='department_head', role_assignments__revoked_at__isnull=True)
+    ).distinct()
     for head in heads:
         if is_department_head(head):
             notify(head, title, message, 'panel_assignment', link, metadata)
@@ -3078,7 +3080,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         raise WorkflowError('Use Manage Panel Roster to update an unapproved nomination.', 'locked')
     previous_status = app.status
     was_approved = app.status == 'approved'
-    if was_approved and get_account_type(actor) != 'dean':
+    if was_approved and not has_role(actor, 'dean'):
         raise WorkflowError(
             'Panel assignments are fixed after final approval. Only the Dean may authorize a post-approval reassignment.',
             'locked',
@@ -3232,7 +3234,7 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
     if nomination_in_progress(app):
         raise WorkflowError('The roster is controlled by the pending nomination.', 'locked')
     previous_status = app.status
-    if app.status == 'approved' and get_account_type(actor) != 'dean':
+    if app.status == 'approved' and not has_role(actor, 'dean'):
         raise WorkflowError(
             'Panel assignments are fixed after final approval. Only the Dean may authorize a post-approval reassignment.',
             'locked',
@@ -3307,10 +3309,10 @@ def reassignment_role(user, app, assignment=None):
         return None
     if assignment is not None and assignment.position == 'adviser':
         return 'department_head' if can_manage_department(user, app.department) else None
-    if get_account_type(user) == 'dean':
-        return 'dean'
     if can_manage_department(user, app.department):
         return 'department_head'
+    if has_role(user, 'dean'):
+        return 'dean'
     if _can_act_as_adviser_for_app(user, app) and (
             not app.nomination_id or not app.nomination.adviser_id or app.nomination.adviser_id == app.adviser_id):
         return 'adviser'
@@ -3359,7 +3361,7 @@ def request_assignment_change(app, assignment, actor, faculty, reason=''):
         f'A reassignment was requested for {app.research_title or "a defense application"}: '
         f'{assignment.panelist.name if assignment.panelist else "the current assignee"} '
         f'({assignment.get_position_display()}) may need to be replaced by {faculty.name}. Reason: {reason.strip()}',
-        '/department-head', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
+        '/faculty', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
     )
     if app.adviser_id and getattr(app.adviser, 'user_id', None):
         notify(
@@ -4510,8 +4512,52 @@ def list_panel_evaluations(user, params):
     return {**meta, 'results': results, 'tab': 'pending'}
 
 
+def _proponent_user_ids(obj):
+    ids = set()
+    for item in (getattr(obj, 'proponents', None) or []):
+        if isinstance(item, dict) and item.get('user') not in (None, ''):
+            try:
+                ids.add(int(item.get('user')))
+            except (TypeError, ValueError):
+                pass
+    return ids
+
+
+def _is_own_submission(actor, obj):
+    """True when actor is the submitting student or a member of the group."""
+    if not actor or not getattr(actor, 'pk', None):
+        return True
+    if getattr(obj, 'user_id', None) == actor.pk:
+        return True
+    members = getattr(obj, 'group_members', None)
+    if members is not None and members.filter(userID=actor.pk).exists():
+        return True
+    if actor.pk in _proponent_user_ids(obj):
+        return True
+    return False
+
+
+def _prior_application_actions(actor, app):
+    """Return prior approval roles the actor recorded on the current attempt."""
+    from .models import DefenseApprovalRecord, PanelApproval
+    actions = set()
+    if not actor or not getattr(actor, 'pk', None) or not getattr(app, 'pk', None):
+        return actions
+    for action in DefenseApprovalRecord.objects.filter(
+        application=app, attempt=app.current_attempt, actor_id=actor.pk,
+        action__in=('adviser_endorsed', 'dh_recommended', 'dean_approved'),
+    ).values_list('action', flat=True):
+        actions.add(action)
+    if PanelApproval.objects.filter(
+        application=app, attempt=app.current_attempt, reviewer_id=actor.pk,
+        status='approved',
+    ).exists():
+        actions.add('panel_approved')
+    return actions
+
+
 def _can_act_as_adviser_for_app(user, app):
-    if get_account_type(user) == 'admin':
+    if has_role(user, 'admin'):
         return False
     faculty = get_faculty_profile(user)
     if app.adviser_id:
@@ -4534,6 +4580,8 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
     _lock_attempt(app, attempt)
     if not _can_act_as_adviser_for_app(actor, app):
         raise WorkflowError('Only the assigned Adviser can endorse this application.', 'forbidden')
+    if _is_own_submission(actor, app):
+        raise WorkflowError('You cannot endorse or approve your own submission.', 'forbidden')
     if app.status not in ('submitted', 'pending'):
         raise WorkflowError('Application must be submitted before Adviser endorsement.', 'invalid')
     if not endorsed and not (comments or '').strip():
@@ -4609,6 +4657,8 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
     faculty, assignment = _assigned_panelist_assignment(app, user)
     if not assignment or assignment.response != 'accepted' or assignment.position == 'adviser':
         raise WorkflowError('Only an assigned non-adviser panelist who accepted may record this review.', 'forbidden')
+    if _is_own_submission(user, app) or 'adviser_endorsed' in _prior_application_actions(user, app) or getattr(app, 'adviser_endorsed_by_id', None) == user.pk:
+        raise WorkflowError('You cannot review or approve an application you submitted or endorsed.', 'forbidden')
     if faculty and faculty.user_id:
         ensure_panel_registration_approved(faculty.user)
 
@@ -4691,6 +4741,8 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
     _lock_attempt(app, attempt)
     if not can_manage_department(actor, app.department):
         raise WorkflowError('You cannot recommend applications outside your department scope.', 'forbidden')
+    if _is_own_submission(actor, app) or 'adviser_endorsed' in _prior_application_actions(actor, app) or 'panel_approved' in _prior_application_actions(actor, app) or getattr(app, 'adviser_endorsed_by_id', None) == actor.pk:
+        raise WorkflowError('You cannot recommend an application you submitted, endorsed or reviewed.', 'forbidden')
     if app.status != 'panel_review' or not app.panel_review_completed_at:
         raise WorkflowError('Department Head recommendation requires completed panel approvals.', 'invalid')
     if not approved and not (comments or '').strip():
@@ -4735,7 +4787,7 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
             if is_dean(dean):
                 notify(dean, 'Application awaiting final approval',
                        f'{app.research_title or "A defense application"} is awaiting Dean final approval.',
-                       'workflow', '/dean', {'application_id': app.applicationID})
+                       'workflow', '/faculty', {'application_id': app.applicationID})
     return app
 
 
@@ -4746,6 +4798,10 @@ def dean_final_approve_application(app, actor, approved=True, comments='', signa
     # record final approval or substitute for the Dean.
     if not is_dean(actor):
         raise WorkflowError('Only the Dean can record final approval.', 'forbidden')
+    if _is_own_submission(actor, app) or 'dh_recommended' in _prior_application_actions(actor, app) or getattr(app, 'dh_recommended_by_id', None) == actor.pk:
+        raise WorkflowError('You cannot finally approve an application you submitted or recommended.', 'forbidden')
+    if _prior_application_actions(actor, app):
+        raise WorkflowError('You cannot finally approve an application you already acted on in another role for this attempt.', 'forbidden')
     if app.status != 'recommended' or not app.dh_recommended_at:
         raise WorkflowError('Dean final approval requires Department Head recommendation.', 'invalid')
     if not approved and not (comments or '').strip():

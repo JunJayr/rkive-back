@@ -118,6 +118,50 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
     def __str__(self):
         return self.email
 
+class RoleAssignment(models.Model):
+    """Explicit faculty role grant (temporary or permanent) with full audit trail.
+
+    Faculty accounts may hold concurrent panel, department_head and dean roles.
+    Student and Admin remain separate account types and never hold these.
+    """
+    ROLE_CHOICES = [
+        ('panel', 'Panel / Adviser'),
+        ('department_head', 'Department Head'),
+        ('dean', 'Dean'),
+    ]
+    user = models.ForeignKey(
+        UserAccount, on_delete=models.CASCADE, related_name='role_assignments',
+    )
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, db_index=True)
+    assigned_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='role_assignments_made',
+    )
+    assigned_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        UserAccount, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='role_assignments_revoked',
+    )
+    expired_at = models.DateTimeField(null=True, blank=True)
+    reason = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-assigned_at', '-id']
+
+    def __str__(self):
+        return f'{self.user_id}:{self.role}'
+
+    @property
+    def is_active(self):
+        now = timezone.now()
+        return (
+            self.revoked_at is None
+            and (self.expires_at is None or self.expires_at > now)
+        )
+
+
 class Faculty(models.Model):
     facultyID = models.AutoField(primary_key=True)
     name = models.CharField(max_length=255, unique=True)

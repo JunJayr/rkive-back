@@ -6,34 +6,15 @@ from django.utils import timezone
 from .models import ApplicationDefense, AuditLog, Faculty, Manuscript, PanelApplication, SubmissionReview
 
 
+from . import rbac
+from .rbac import has_role, has_any_role, get_active_roles, get_permissions, has_permission
+
 REVIEW_DECISIONS = {'approved', 'rejected', 'revision_required'}
 PRIVILEGED_ROLES = ('is_staff', 'is_superuser')
-# Supported account roles (exactly five). "Faculty" is an academic descriptor
-# and a legacy alias, never a selectable account role. "Dean" is a final
-# approver role (legacy is_dean flag remains supported for existing records).
-# The former separate Superadmin role was consolidated into Admin: legacy
-# 'superadmin' values normalize to 'admin' and the literal role can no
-# longer be granted. Admin has system-management authority only and never
-# academic approval authority.
-ACCOUNT_TYPES = ('student', 'panel', 'department_head', 'dean', 'admin')
-ACCOUNT_TYPE_LABELS = {
-    'student': 'Student',
-    'panel': 'Panel / Adviser',
-    'department_head': 'Department Head',
-    'dean': 'Dean',
-    'admin': 'Admin',
-}
-LEGACY_ACCOUNT_ALIASES = {
-    'faculty': 'panel',
-    'panelist': 'panel',
-    'adviser': 'panel',
-    'user': 'student',
-    'headdept': 'department_head',
-    'head_department': 'department_head',
-    'superadmin': 'admin',
-    'super_admin': 'admin',
-    'root': 'admin',
-}
+ACCOUNT_TYPES = rbac.ACCOUNT_TYPES
+ACCOUNT_TYPE_LABELS = rbac.ACCOUNT_TYPE_LABELS
+LEGACY_ACCOUNT_ALIASES = rbac.LEGACY_ACCOUNT_ALIASES
+FACULTY_ROLES = rbac.FACULTY_ROLES
 
 
 def _is_active_user(user):
@@ -45,108 +26,62 @@ def _is_active_user(user):
 
 
 def is_admin(user):
-    """Consolidated Admin role: system management only, no academic approvals.
-
-    Covers canonical admin accounts plus legacy staff/superuser flags so
-    pre-consolidation system administrators keep working as Admin.
-    """
+    """Consolidated Admin account type: system management only, no academic approvals."""
     if not _is_active_user(user):
         return False
     if normalize_account_type(getattr(user, 'account_type', '')) == 'admin':
         return True
+    if normalize_account_type(getattr(user, 'account_type', '')) in FACULTY_ROLES:
+        return False
     return bool(getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
 
 
 def is_superadmin(user):
-    """Removed role: Superadmin no longer exists operationally.
-
-    Retained as a fail-closed stub so any missed reference grants nothing.
-    Use is_admin() for system administration; academic approval paths must
-    never consult this helper.
-    """
     return False
 
 
 def is_research_admin(user):
-    """Legacy name for the consolidated Admin system-management role."""
     return is_admin(user)
 
 
 def can_administer_academics(user):
-    """Academic operations monitoring/metadata by Admin (never approvals)."""
     return is_admin(user)
 
 
 def can_manage_system(user):
-    """System/security/privileged-account control by Admin."""
     return is_admin(user)
 
 
 def is_privileged_user(user):
-    """Back-compat helper: any administrative/system role."""
     if not user or not getattr(user, 'is_authenticated', False):
         return False
     return bool(getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
 
 
 def normalize_account_type(value):
-    """Return one of the five canonical roles; legacy names are accepted."""
-    value = (value or '').strip().lower().replace('-', '_').replace(' ', '_')
-    if value in LEGACY_ACCOUNT_ALIASES:
-        return LEGACY_ACCOUNT_ALIASES[value]
-    if value == 'panel_adviser' or value == 'panel___adviser':
-        return 'panel'
-    return value if value in ACCOUNT_TYPES else ''
+    return rbac.normalize_account_type(value)
 
 
 def is_dean(user):
-    """Final academic approver for defense applications.
-
-    Canonical resolution only: get_account_type() already honours the
-    legacy is_dean flag for pre-canonical accounts, while ensuring a
-    consolidated Admin (including legacy superuser accounts that carry
-    stale is_dean flags) can never pass as Dean.
-    """
     if not _is_active_user(user):
         return False
-    return get_account_type(user) == 'dean'
+    return rbac.has_role(user, 'dean')
 
 
 def get_account_type(user):
-    """Canonical role with system > department > dean > panel > student precedence.
-
-    A non-stored/default legacy account keeps working from its boolean flags.
-    Explicit canonical values other than ``student`` always win so an audited
-    role assignment is never silently overridden by a stale alias.
-    """
+    """Primary active canonical role (multi-role accounts use get_active_roles)."""
     if not user or not getattr(user, 'is_authenticated', False):
         return None
-    stored = normalize_account_type(getattr(user, 'account_type', ''))
-    if stored and stored != 'student':
-        return stored
-    if bool(getattr(user, 'is_superuser', False)):
-        # Legacy superusers were consolidated into the Admin role.
-        return 'admin'
-    if bool(getattr(user, 'is_staff', False)):
-        return 'admin'
-    if bool(getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False)):
-        return 'department_head'
-    if bool(getattr(user, 'is_dean', False)):
-        return 'dean'
-    if bool(getattr(user, 'is_faculty', False)):
-        return 'panel'
-    return 'student'
+    if not getattr(user, 'is_active', False):
+        return rbac._legacy_single_role(user)
+    return rbac.primary_role(user)
 
 
 def can_manage_accounts(user):
-    return is_admin(user) or bool(
-        _is_active_user(user)
-        and (getattr(user, 'is_department_head', False) or getattr(user, 'is_headdept', False))
-    )
+    return is_admin(user) or rbac.has_role(user, 'department_head')
 
 
 def can_import_accounts(user):
-    """Bulk account imports are an Admin system-management function."""
     return is_admin(user)
 
 
@@ -196,7 +131,7 @@ def ensure_faculty_profile(user):
     keep stable identity by ``Faculty.user`` and sync display name/department
     from the user account.
     """
-    if not user or get_account_type(user) != 'panel':
+    if not user or not has_role(user, 'panel'):
         return None
 
     department = (getattr(user, 'department', '') or '').strip() or None

@@ -20,7 +20,7 @@ from .applicant_access import (
     AuthThrottle, StatusThrottle, TrustedOrigin, clear_application, current_application,
 )
 from .models import Department, Faculty, PendingRegistration
-from .services import get_account_type, is_admin
+from .services import get_account_type, is_admin, has_role, has_any_role
 from .workflow_services import (
     with_review_history,
     WorkflowError, can_manage_department, pending_panel_queue,
@@ -91,7 +91,7 @@ class PublicAdvisersView(APIView):
         faculty_qs = Faculty.objects.select_related('user').filter(user__isnull=False).order_by('name')
         for faculty in faculty_qs:
             user = faculty.user
-            if not user.is_active or get_account_type(user) != 'panel' or is_admin(user):
+            if not user.is_active or not has_role(user, 'panel') or is_admin(user):
                 continue
             result.append({
                 'faculty_id': faculty.facultyID,

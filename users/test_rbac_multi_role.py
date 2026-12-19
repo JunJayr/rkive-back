@@ -1,0 +1,195 @@
+import json
+from datetime import timedelta
+
+from django.utils import timezone
+from rest_framework.test import APITestCase
+
+from . import rbac
+from .models import ApplicationDefense, AuditLog, RoleAssignment, UserAccount
+from .workflow_services import (
+    WorkflowError,
+    dean_final_approve_application,
+    department_head_recommend_application,
+)
+
+
+class MultiRoleRBACTests(APITestCase):
+    def setUp(self):
+        self.admin = UserAccount.objects.create_user(
+            email='rbac-admin@example.com', password='pass12345',
+            first_name='RBAC', last_name='Admin', account_type='admin',
+            is_staff=True, is_student=False, is_active=True,
+        )
+        self.panel_user = UserAccount.objects.create_user(
+            email='rbac-panel@example.com', password='pass12345',
+            first_name='Rbac', last_name='Panel', account_type='panel',
+            is_faculty=True, is_student=False, is_active=True,
+            department='Information Technology',
+        )
+        self.head_user = UserAccount.objects.create_user(
+            email='rbac-head@example.com', password='pass12345',
+            first_name='Rbac', last_name='Head', account_type='department_head',
+            is_department_head=True, is_headdept=True, is_student=False,
+            is_active=True, department='Information Technology',
+        )
+        self.student = UserAccount.objects.create_user(
+            email='rbac-student@example.com', password='pass12345',
+            first_name='Rbac', last_name='Student', account_type='student',
+            is_student=True, is_active=True, department='Information Technology',
+        )
+
+    def test_admin_creates_concurrent_faculty_roles_and_session_lists_them(self):
+        self.client.force_authenticate(self.admin)
+        res = self.client.post('/api/list-users/', {
+            'first_name': 'Multi', 'last_name': 'Role',
+            'email': 'multi@example.com', 'department': 'Information Technology',
+            'roles': [
+                {'role': 'panel'},
+                {'role': 'department_head'},
+                {'role': 'dean'},
+            ],
+            'password': 'pass12345', 'repassword': 'pass12345',
+            'activation_required': False,
+        }, format='json')
+        payload = json.loads(res.content)
+        self.assertEqual(res.status_code, 201, payload)
+        created = UserAccount.objects.get(email='multi@example.com')
+        self.assertEqual(set(rbac.get_active_roles(created)), {'panel', 'department_head', 'dean'})
+        self.assertEqual(created.account_type, 'dean')
+        self.assertEqual(set(payload['roles']), {'panel', 'department_head', 'dean'})
+        self.assertEqual(len([r for r in payload['role_details'] if r['is_active']]), 3)
+
+        self.client.force_authenticate(created)
+        role = self.client.get('/api/user-role/')
+        self.assertEqual(role.status_code, 200)
+        self.assertEqual(set(role.data['roles']), {'panel', 'department_head', 'dean'})
+        for perm in (
+            'panel.dashboard', 'department_head.dashboard',
+            'dean.final_approve', 'faculty.workspace',
+        ):
+            self.assertIn(perm, role.data['permissions'])
+        self.assertTrue(role.data['is_panel'])
+        self.assertTrue(role.data['is_department_head'])
+        self.assertTrue(role.data['is_dean'])
+
+    def test_revocation_updates_session_immediately_and_audits(self):
+        rbac.set_user_roles(
+            self.panel_user,
+            [{'role': 'panel'}, {'role': 'department_head'}, {'role': 'dean'}],
+            actor=self.admin,
+        )
+        self.client.force_authenticate(self.admin)
+        res = self.client.delete(
+            f'/api/list-users/{self.panel_user.userID}/roles/',
+            {'role': 'dean', 'reason': 'Temporary dean duty ended.'}, format='json',
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(set(res.data['roles']), {'panel', 'department_head'})
+        self.assertTrue(AuditLog.objects.filter(
+            action='role.revoked', target_id=str(self.panel_user.pk),
+        ).exists())
+
+        self.client.force_authenticate(self.panel_user)
+        role = self.client.get('/api/user-role/').data
+        self.assertEqual(set(role['roles']), {'panel', 'department_head'})
+        self.assertNotIn('dean.final_approve', role['permissions'])
+        self.assertFalse(role['is_dean'])
+        self.assertTrue(role['is_department_head'])
+        self.assertTrue(role['is_panel'])
+        # The remaining explicit roles still grant access.
+        self.assertEqual(self.client.get('/api/panel/queue/').status_code, 200)
+
+    def test_expiration_removes_role_from_access_and_audits_once(self):
+        rbac.assign_role(
+            self.panel_user, 'dean', actor=self.admin,
+            expires_at=timezone.now() + timedelta(days=1),
+        )
+        self.assertIn('dean', rbac.get_active_roles(self.panel_user))
+        RoleAssignment.objects.filter(
+            user=self.panel_user, role='dean', revoked_at__isnull=True,
+        ).update(expires_at=timezone.now() - timedelta(minutes=1))
+
+        self.client.force_authenticate(self.panel_user)
+        first = self.client.get('/api/user-role/').data
+        second = self.client.get('/api/user-role/').data
+        self.assertNotIn('dean', first['roles'])
+        self.assertNotIn('dean', second['roles'])
+        self.assertIn('panel', first['roles'])
+        self.assertEqual(AuditLog.objects.filter(
+            action='role.expired', target_id=str(self.panel_user.pk),
+        ).count(), 1)
+        # Expired role rows remain stored (audited) but inactive.
+        row = RoleAssignment.objects.get(user=self.panel_user, role='dean')
+        self.assertIsNotNone(row.expired_at)
+        self.assertEqual(rbac.expire_due_assignments(), 0)
+
+    def test_role_assignment_authorization_guards(self):
+        # Department Head cannot grant or revoke faculty roles through the
+        # dedicated role API.
+        self.client.force_authenticate(self.head_user)
+        res = self.client.post(
+            f'/api/list-users/{self.panel_user.userID}/roles/',
+            {'role': 'dean'}, format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+        res = self.client.delete(
+            f'/api/list-users/{self.panel_user.userID}/roles/',
+            {'role': 'panel'}, format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+        # Department Head cannot grant Dean through legacy list-users edit.
+        res = self.client.put(
+            f'/api/list-users/{self.student.userID}/',
+            {'account_type': 'dean'}, format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+        # Student accounts cannot hold faculty roles.
+        self.client.force_authenticate(self.admin)
+        res = self.client.post(
+            f'/api/list-users/{self.student.userID}/roles/',
+            {'role': 'panel'}, format='json',
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # Admins cannot change their own roles.
+        res = self.client.put(
+            f'/api/list-users/{self.admin.userID}/',
+            {'roles': [{'role': 'dean'}]}, format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+        self.assertNotIn('dean', rbac.get_active_roles(self.admin))
+
+    def test_overlapping_roles_cannot_self_approve(self):
+        actor = UserAccount.objects.create_user(
+            email='overlap@example.com', password='pass12345',
+            first_name='Over', last_name='Lap', account_type='dean',
+            is_dean=True, is_student=False, is_active=True,
+            department='Information Technology',
+        )
+        rbac.set_user_roles(
+            actor,
+            [{'role': 'panel'}, {'role': 'department_head'}, {'role': 'dean'}],
+            actor=self.admin,
+        )
+        app = ApplicationDefense.objects.create(
+            user=self.student, defense_type='concept', status='recommended',
+            research_title='Overlap Guard Research',
+            department='Information Technology', lead_researcher='Student',
+            dh_recommended_at=timezone.now(), dh_recommended_by=actor,
+        )
+        with self.assertRaises(WorkflowError) as ctx:
+            dean_final_approve_application(app, actor, approved=True, comments='ok')
+        self.assertEqual(ctx.exception.code, 'forbidden')
+
+        app2 = ApplicationDefense.objects.create(
+            user=self.student, defense_type='proposal', status='panel_review',
+            research_title='Overlap Recommendation Guard',
+            department='Information Technology', lead_researcher='Student',
+            panel_review_completed_at=timezone.now(),
+            adviser_endorsed_by=actor,
+        )
+        with self.assertRaises(WorkflowError) as ctx:
+            department_head_recommend_application(app2, actor, approved=True, comments='ok')
+        self.assertEqual(ctx.exception.code, 'forbidden')
