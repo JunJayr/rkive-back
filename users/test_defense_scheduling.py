@@ -628,7 +628,13 @@ class DefenseSchedulingTests(WorkflowTestBase):
             response = self.client.get(review)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response['Cache-Control'], 'no-store')
-            text = pdf_text(b''.join(response.streaming_content))
+            import fitz
+            content = b''.join(response.streaming_content)
+            with fitz.open(stream=content, filetype='pdf') as pdf:
+                # Panel signatures plus adviser, department head and dean sign-off fields.
+                self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf),
+                                        app.panel_assignments.exclude(position='adviser').count() + 3)
+            text = pdf_text(content)
             self.assertIn(f'2030-12-{day} 09:00-10:00', text)
             self.assertIn('Room 101', text)
             self.assertNotIn('UNSIGNED', text)

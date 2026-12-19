@@ -49,7 +49,6 @@ from .academic_admin_views import (
     PanelScoreView,
     RevisionItemListCreateView,
     RevisionItemActionView,
-    DepartmentalClearanceView,
 )
 from .pending_registration_views import (
     PendingPanelQueueView,
@@ -187,7 +186,6 @@ urlpatterns = [
         'academic/applications/<int:application_id>/revisions/<int:item_id>/<str:action>/',
         RevisionItemActionView.as_view(),
     ),
-    path('academic/applications/<int:application_id>/clearance/', DepartmentalClearanceView.as_view()),
 
     # Stateful defense workflow
     path('workflow/status/', WorkflowStatusView.as_view()),

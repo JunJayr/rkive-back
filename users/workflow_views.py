@@ -1563,6 +1563,14 @@ class PanelStudentsView(APIView):
 class PanelStudentDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
+    def patch(self, request, application_id):
+        from .panel_rosters import update_proponents
+        try:
+            update_proponents(request.user, application_id, request.data)
+            return Response(status=204)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
     def get(self, request, application_id):
         try:
             return Response(get_panel_student_detail(request.user, application_id))

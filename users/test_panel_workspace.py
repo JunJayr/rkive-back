@@ -206,6 +206,8 @@ class PanelWorkspaceTests(TestCase):
         self.assertEqual(data['my_role'], 'adviser')
         self.assertEqual(data['schedules'], [])
         self.assertFalse(data['application']['schedule']['published'])
+        self.assertEqual(data['defense_history'][0]['schedule']['venue_or_link'], 'AVR 1')
+        self.assertEqual(data['defense_history'][0]['approvals'], data['application']['approvals'])
         self.assertIn('approvals', data['application'])
 
         self.auth(self.p1_user)

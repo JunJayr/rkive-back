@@ -2,8 +2,7 @@
 
 These endpoints cover the responsibilities that were missing from the legacy
 document-generation layer: mentorship requests, adviser endorsement before
-scheduling, CITC rubric scoring, revision verification and departmental
-clearance. All authorization is enforced here, not only in the UI.
+scheduling, CITC rubric scoring and revision verification.
 """
 from decimal import Decimal, InvalidOperation
 
@@ -15,7 +14,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import (
-    ApplicationDefense, DefenseEndorsement, DepartmentalClearance, Faculty,
+    ApplicationDefense, DefenseEndorsement, Faculty,
     GradingRubric, MentorshipRequest, PanelApproval, PanelScore, RevisionItem,
     RubricCriterion,
 )
@@ -422,64 +421,3 @@ class RevisionItemActionView(APIView):
                       summary='Panel verified a revision.', request=request)
             return Response(_serialize_revision(item))
         return _error('Unknown revision action.', 404)
-
-
-class DepartmentalClearanceView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request, application_id):
-        app = ApplicationDefense.objects.filter(applicationID=application_id).first()
-        if not app:
-            return _error('Application not found.', 404)
-        if not (_can_access_record(request.user, app) or can_administer_academics(request.user)):
-            return _error('You do not have access to this application.', 403)
-        clearance = getattr(app, 'clearance', None)
-        if not clearance:
-            return Response(None)
-        return Response({
-            'id': clearance.clearanceID,
-            'final_grade': clearance.final_grade,
-            'notes': clearance.notes,
-            'granted_at': clearance.granted_at.isoformat() if clearance.granted_at else None,
-            'head': clearance.head.email if clearance.head else None,
-            'pending_revisions': app.revision_items.filter(panel_verified=False).count(),
-        })
-
-    def post(self, request, application_id):
-        app = ApplicationDefense.objects.filter(applicationID=application_id).first()
-        if not app:
-            return _error('Application not found.', 404)
-        head = has_role(request.user, 'department_head')
-        if not head:
-            return _error('Only a Department Head may grant departmental clearance.', 403)
-        if not can_manage_department(request.user, app.department):
-            return _error('This application is outside your department/program scope.', 403)
-        if app.status != 'approved':
-            return _error('Departmental clearance requires a Dean-approved application.', 409)
-        final_grade = (request.data.get('final_grade') or '').strip()
-        if not final_grade:
-            return _error('final_grade is required.')
-        pending = app.revision_items.filter(panel_verified=False).count()
-        if pending:
-            return _error(f'{pending} revision item(s) are not verified by the panel.', 409)
-        approvals = app.panel_approvals.filter(attempt=app.current_attempt)
-        if approvals.exists() and approvals.exclude(status='approved').exists():
-            return _error('All panel decisions must be approved before clearance.', 409)
-        clearance, _ = DepartmentalClearance.objects.update_or_create(
-            application=app,
-            defaults={
-                'head': request.user,
-                'final_grade': final_grade,
-                'notes': (request.data.get('notes') or '').strip(),
-                'granted_at': timezone.now(),
-            },
-        )
-        log_audit(request.user, 'clearance.granted', target=clearance,
-                  summary=f'Granted departmental clearance ({final_grade}).',
-                  metadata={'application_id': app.applicationID}, request=request)
-        return Response({
-            'id': clearance.clearanceID,
-            'final_grade': clearance.final_grade,
-            'notes': clearance.notes,
-            'granted_at': clearance.granted_at.isoformat() if clearance.granted_at else None,
-        })

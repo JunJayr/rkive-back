@@ -946,7 +946,7 @@ def submit_panel_registration(user, data, signature_file=None):
     user.save(update_fields=['department'])
     notify_department_heads(department, 'Panel registration submitted',
                             f'{reg.full_name} submitted panel registration for {department}.',
-                            '/faculty', {'panel_registration_id': reg.registrationID, 'user_id': user.userID})
+                            '/faculty/panel-registrations', {'panel_registration_id': reg.registrationID, 'user_id': user.userID})
     log_audit(user, 'panel_registration.submitted', target=reg,
               summary='Submitted panel registration.',
               metadata={'department': department, 'has_signature': bool(reg.signature)})
@@ -1488,7 +1488,7 @@ def submit_pending_panel_registration(data, signature_file=None):
         )
     notify_registration_heads(department.name, 'Panel registration submitted',
                             f'{full_name_value} submitted a panel registration for {department.name}.',
-                            '/faculty', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
+                            '/faculty/pending-panel-registrations', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
     log_audit(None, 'pending_registration.submitted', target=pending,
               summary='Submitted pending panel registration.',
               metadata={'kind': 'panel', 'department': department.name, 'attempt': 1})
@@ -1570,7 +1570,7 @@ def resubmit_pending_registration(pending, data, signature_file=None):
     elif pending.kind == 'panel':
         notify_registration_heads(pending.department, 'Panel registration resubmitted',
                                 f'{pending.full_name or pending.email} corrected and resubmitted their panel registration.',
-                                '/faculty', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
+                                '/faculty/pending-panel-registrations', {'pending_registration_id': pending.pendingID, 'kind': 'panel'})
     log_audit(None, 'pending_registration.resubmitted', target=pending,
               summary='Resubmitted pending registration after revision request.',
               metadata={'kind': pending.kind, 'attempt': pending.attempts, 'previous_status': previous_status})
@@ -3369,7 +3369,7 @@ def request_assignment_change(app, assignment, actor, faculty, reason=''):
         f'A reassignment was requested for {app.research_title or "a defense application"}: '
         f'{assignment.panelist.name if assignment.panelist else "the current assignee"} '
         f'({assignment.get_position_display()}) may need to be replaced by {faculty.name}. Reason: {reason.strip()}',
-        '/faculty', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
+        f'/faculty/applications?id={app.pk}', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
     )
     if app.adviser_id and getattr(app.adviser, 'user_id', None):
         notify(
@@ -3677,13 +3677,13 @@ def respond_to_assignment(assignment, user, accept, reason=''):
         if accept and nomination_ready(app.nomination, list(active_assignments(app))):
             notify_department_heads(app.department, 'Panel nomination ready for final approval',
                                     f'All nominees accepted for {app.research_title}.',
-                                    '/department-head#nominations', {'nomination_id': app.nomination_id})
+                                    '/faculty/nominations', {'nomination_id': app.nomination_id})
     else:
         notify_department_heads(
             app.department, 'Panel invitation response',
             f'{faculty.name} {assignment.response} an invitation for {app.research_title or "a defense"}.'
             + (f' Reason: {assignment.response_reason}' if assignment.response_reason else ''),
-            f'/department-head/panels/{app.applicationID}',
+            f'/faculty/applications?id={app.pk}',
             {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
         )
     student_recipients = {app.user_id}
@@ -4308,7 +4308,17 @@ def get_panel_student_detail(user, application_id):
         if nomination.pdf_file:
             documents.append({'label': 'Panel nomination form (PDF)', 'file_name': nomination.pdf_file.name, 'has_file': True})
     schedules = [application['schedule']] if application['signed_form_ready'] else []
+    history = [application]
+    if nomination:
+        for other in nomination.defenses.exclude(pk=app.pk).prefetch_related('panel_assignments'):
+            if panel_faculty_can_view_student(other, faculty):
+                history.append(serialize_application(other, user))
+    history.sort(key=lambda row: (row['schedule'] or {}).get('date') or row['created_at'] or '')
     return {
+        'defense_history': [{key: row.get(key) for key in (
+            'application_id', 'stage_label', 'attempt', 'status', 'approval_status_label',
+            'schedule', 'approval_records', 'approvals', 'created_at',
+        )} for row in history],
         'application': application,
         'student': {
             'user_id': owner.userID if owner else None,
@@ -4791,7 +4801,7 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
         app.decision_reason = 'All panel members approved. Awaiting Department Head recommendation.'
         notify_department_heads(app.department, 'Application ready for DH recommendation',
                                 f'{app.research_title or "A defense application"} has all panel approvals and awaits Department Head recommendation.',
-                                f'/department-head/applications/{app.applicationID}', {'application_id': app.applicationID})
+                                f'/faculty/applications?id={app.pk}', {'application_id': app.applicationID})
     else:
         app.status = 'panel_review'
         app.decision_reason = ''
@@ -4859,7 +4869,7 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
             if dean_covers(dean, app.department):
                 notify(dean, 'Application awaiting final approval',
                        f'{app.research_title or "A defense application"} is awaiting Dean final approval.',
-                       'workflow', '/faculty', {'application_id': app.applicationID})
+                       'workflow', f'/faculty/awaiting-dean?id={app.pk}', {'application_id': app.applicationID})
     return app
 
 
@@ -4929,7 +4939,7 @@ def dean_final_approve_application(app, actor, approved=True, comments='', signa
            'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
     notify_department_heads(app.department, 'Dean final decision',
                            f'{app.research_title or "A defense application"} received Dean final {"approval" if approved else "return"}.',
-                           f'/department-head/applications/{app.applicationID}', {'application_id': app.applicationID})
+                           f'/faculty/applications?id={app.pk}', {'application_id': app.applicationID})
     return app
 
 
@@ -5438,7 +5448,8 @@ def _notify_schedule_recorded(app, schedule, title, message, metadata=None, excl
         | Q(role_assignments__role__in=['department_head', 'dean'])
     ).exclude(pk__in=notified).distinct():
         if dean_covers(reviewer, app.department) or can_manage_department(reviewer, app.department):
-            notify(reviewer, title, message, 'workflow', '/faculty', meta)
+            route = 'dean-schedules' if dean_covers(reviewer, app.department) else 'schedules'
+            notify(reviewer, title, message, 'workflow', f'/faculty/{route}?id={app.pk}', meta)
 
 
 def _apply_authoritative_schedule_to_app(app, schedule):
@@ -5648,6 +5659,66 @@ def panel_nomination_context(nomination):
     return context, extras
 
 
+def _signature_image(snapshot):
+    """Fit a stored snapshot to a signature field without stretching it."""
+    from io import BytesIO
+    from PIL import Image
+    from docx.shared import Inches
+    if isinstance(snapshot, (bytes, memoryview)):
+        stream = BytesIO(snapshot)
+    else:
+        with snapshot.open('rb') as source:
+            stream = BytesIO(source.read())
+    try:
+        with Image.open(stream) as image:
+            width = min(1.05, .36 * image.width / image.height)
+            if image.format not in ('PNG', 'JPEG'):
+                stream = BytesIO()
+                image.convert('RGBA').save(stream, 'PNG')
+    except (OSError, ValueError) as exc:
+        raise WorkflowError('The recorded signature image cannot be read.', 'locked') from exc
+    stream.seek(0)
+    return stream, Inches(width)
+
+
+def _nomination_signatures(document, nomination, extras):
+    decisions = {(d.role, d.actor_id): d for d in nomination.decisions.filter(
+        attempt=nomination.current_attempt, decision__in=('approved', 'accepted'))}
+    roster = nomination_roster(nomination)
+    actors = dict(Faculty.objects.filter(pk__in=[m['faculty_id'] for m in roster])
+                  .values_list('pk', 'user_id'))
+    table = document.tables[0]
+    cells = dict(zip(('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'),
+                     [row.cells[3] for row in table.rows[6:11]]))
+    if extras:
+        extra_table = document.add_table(rows=1, cols=3)
+        for cell, label in zip(extra_table.rows[0].cells, ('Additional Panel Member', 'Role', 'Signature')):
+            cell.text = label
+        for entry in extras:
+            name, role, signature = extra_table.add_row().cells
+            name.text, role.text = entry['name'], entry.get('label', 'Panel Member')
+            cells[entry['faculty_id']] = signature
+    for member in roster:
+        role = member['role']
+        actor = actors.get(member['faculty_id'])
+        if role == 'adviser' and actor != nomination.adviser_approved_by_id:
+            continue
+        key = 'endorsement' if role == 'adviser' else role if role in SIGNATURE_SLOTS else 'extra'
+        decision = decisions.get((key, actor))
+        if decision and decision.signature:
+            cell = cells[role if role in SIGNATURE_SLOTS else member['faculty_id']]
+            cell.text = ''
+            cell.paragraphs[0].add_run().add_picture(*_signature_image(decision.signature))
+    head = nomination.department_head_approved_by
+    decision = decisions.get(('department_head', head.pk)) if head else None
+    paragraphs = table.rows[-1].cells[0].paragraphs
+    for i, paragraph in enumerate(paragraphs):
+        if paragraph.text.startswith('Name and Signature of Department Chair'):
+            paragraphs[i - 1].text = full_name(head) if head else ''
+            if decision and decision.signature:
+                paragraphs[i - 2].add_run().add_picture(*_signature_image(decision.signature))
+
+
 def render_panel_nomination_docx(user, data, nomination=None, submit=False):
     """Persist a nomination and render its official Word form without duplicates."""
     from docx import Document
@@ -5685,19 +5756,12 @@ def render_panel_nomination_docx(user, data, nomination=None, submit=False):
     path = os.path.join(output_dir, stored_name)
     shutil.copy2(template, path)
     doc = DocxTemplate(path)
-    doc.render(context)
+    doc.render(context, autoescape=True)
     doc.save(path)
 
-    if extras:
-        rendered = Document(path)
-        table = rendered.add_table(rows=1, cols=2)
-        table.rows[0].cells[0].text = 'Additional Panel Member'
-        table.rows[0].cells[1].text = 'Role'
-        for entry in extras:
-            row = table.add_row()
-            row.cells[0].text = entry.get('name', '')
-            row.cells[1].text = entry.get('label', 'Panel Member')
-        rendered.save(path)
+    rendered = Document(path)
+    _nomination_signatures(rendered, nomination, extras)
+    rendered.save(path)
 
     nomination.docx_file = f'panel_nomination/{stored_name}'
     nomination.pdf_file = ''
@@ -5809,21 +5873,26 @@ def _prepend_revision_notice(path, text):
 def _official_signers(path, app):
     """Replace printed names in the built-in sign-off row with verified signers."""
     from docx import Document
-    from docx.shared import Inches
     document = Document(path)
     for table in document.tables:
         rows = table.rows
         for index, row in enumerate(rows):
-            if index == 0 or 'Name and Signature of Department Chair' not in row.cells[0].text:
+            if index == 0:
                 continue
             cells = rows[index - 1].cells
-            for cell, action in ((cells[0], 'dh_recommended'), (cells[-1], 'dean_approved')):
+            if 'Name and Signature of Adviser' in row.cells[0].text:
+                signers = [(cells[0], 'adviser_endorsed')]
+            elif 'Name and Signature of Department Chair' in row.cells[0].text:
+                signers = [(cells[0], 'dh_recommended'), (cells[-1], 'dean_approved')]
+            else:
+                continue
+            for cell, action in signers:
                 cell.text = ''
                 record = app.approval_records.filter(attempt=app.current_attempt, action=action).first()
                 if not record or not record.signature or not record.actor:
                     raise WorkflowError('Missing official approval signature.', 'locked')
                 p = cell.paragraphs[0]
-                p.add_run().add_picture(record.signature.path, width=Inches(1.05))
+                p.add_run().add_picture(*_signature_image(record.signature))
                 p.add_run(' ' + full_name(record.actor))
     document.save(path)
 
@@ -5990,7 +6059,6 @@ def render_signed_form(app):
     if not ready:
         raise WorkflowError(reason, 'locked')
     from docxtpl import DocxTemplate, InlineImage
-    from docx.shared import Inches
     from docx import Document
     import shutil
 
@@ -6087,8 +6155,8 @@ def render_signed_form(app):
             ).exclude(signature='').order_by('-recordID').first()
         if slot != 'adviser':
             approval = _approval_for(app, faculty)
-        if approval and approval.signature and os.path.exists(approval.signature.path):
-            context[f'signature_{slot}'] = InlineImage(doc, approval.signature.path, width=Inches(1.05))
+        if _has_snapshot(approval):
+            context[f'signature_{slot}'] = InlineImage(doc, *_signature_image(approval.signature))
             if slot != 'adviser':
                 signature_count += 1
         else:
@@ -6117,10 +6185,8 @@ def render_signed_form(app):
             row = table.add_row()
             row.cells[0].text = f"{item['name']} ({item['role']})"
             approval = item['approval']
-            if approval and approval.signature and os.path.exists(approval.signature.path):
-                row.cells[1].paragraphs[0].add_run().add_picture(
-                    approval.signature.path, width=Inches(1.05)
-                )
+            if _has_snapshot(approval):
+                row.cells[1].paragraphs[0].add_run().add_picture(*_signature_image(approval.signature))
                 signature_count += 1
             else:
                 row.cells[1].text = '________________'

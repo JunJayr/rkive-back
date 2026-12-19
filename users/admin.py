@@ -5,7 +5,7 @@ from .models import (
     UserAccount, Faculty, Manuscript, ApplicationDefense, PanelApplication,
     SubmissionReview, ManuscriptBookmark, PendingRegistration,
 )
-from .services import record_manuscript_review
+from .services import PublicationBlocked, record_manuscript_review
 
 
 class AccountForm(forms.ModelForm):
@@ -58,9 +58,14 @@ class ManuscriptAdmin(admin.ModelAdmin):
 
     @admin.action(description='Approve selected manuscripts for the repository')
     def approve_selected(self, request, queryset):
+        approved = 0
         for manuscript in queryset:
-            record_manuscript_review(manuscript, 'approved', request.user)
-        self.message_user(request, f'{queryset.count()} manuscript(s) approved.')
+            try:
+                record_manuscript_review(manuscript, 'approved', request.user)
+                approved += 1
+            except PublicationBlocked as exc:
+                self.message_user(request, f'{manuscript.title}: {exc}', level='ERROR')
+        self.message_user(request, f'{approved} manuscript(s) approved.')
 
     @admin.action(description='Reject selected manuscripts')
     def reject_selected(self, request, queryset):

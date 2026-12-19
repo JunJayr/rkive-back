@@ -26,6 +26,48 @@ class PanelRosterTests(WorkflowTestBase):
             'faculty_roster': entries if entries is not None else self.entries, **extra,
         }, format='json')
 
+    def test_adviser_renames_only_active_forms_and_restarts_review(self):
+        nom = self.make_nomination('Names', status='submitted')
+        adviser_review_nomination(nom, self.p1.user, 'approved')
+        app = nom.defenses.get()
+        completed = ApplicationDefense.objects.create(user=self.student, nomination=nom,
+            status='approved', defense_type='proposal', adviser=self.p1, proponents=app.proponents)
+        old = [p['name'] for p in app.proponents]
+        payload = {'attempt': app.current_attempt, 'previous_names': old, 'names': ['New Name', *old[1:]]}
+        url = f'/api/panel/students/{app.pk}/'
+        for actor in [self.student, self.head, self.p2.user]:
+            self.client.force_authenticate(user=actor)
+            self.assertEqual(self.client.patch(url, payload, format='json').status_code, 403)
+        self.client.force_authenticate(user=self.p1.user)
+        response = self.client.patch(url, payload, format='json')
+        self.assertEqual(response.status_code, 204, response.data)
+        for form in [app, nom]:
+            form.refresh_from_db()
+            self.assertEqual(form.status, 'draft')
+            self.assertEqual(form.form_data['proponents'][0]['name'], 'New Name')
+        completed.refresh_from_db()
+        self.assertEqual(completed.proponents[0]['name'], old[0])
+        self.assertEqual(self.client.patch(url, payload, format='json').status_code, 409)
+
+    def test_nomination_export_embeds_decision_snapshots(self):
+        from docx import Document
+        from .workflow_services import render_panel_nomination_docx
+        nom = self.make_nomination('Snapshots', status='submitted')
+        adviser_review_nomination(nom, self.p1.user, 'approved')
+        self.accept_all(nom.defenses.get())
+        department_head_review_nomination(nom, self.head, 'approved')
+        path, _, _ = render_panel_nomination_docx(self.student, {}, nom)
+        table = Document(path).tables[0]
+        for index in range(6, 10):
+            self.assertTrue(table.rows[index].cells[3]._tc.xpath('.//w:drawing'))
+        self.assertTrue(table.rows[-1].cells[0]._tc.xpath('.//w:drawing'))
+        import fitz
+        self.client.force_authenticate(self.student)
+        response = self.client.post('/api/panel-docx/', {'nomination_id': nom.pk}, format='json')
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        with fitz.open(stream=b''.join(response.streaming_content), filetype='pdf') as pdf:
+            self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf), 5)
+
     def test_permissions_registration_only_group_and_transfer(self):
         self.client.force_authenticate(user=self.p1.user)
         groups = _body(self.client.get('/api/panel/rosters/'))

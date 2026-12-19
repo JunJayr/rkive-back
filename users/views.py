@@ -80,7 +80,7 @@ from .services import (
     normalize_account_type,
     paginate_queryset,
     record_application_review,
-    record_manuscript_review,
+    PublicationBlocked, record_manuscript_review,
     repository_queryset,
     search_repository,
     get_adviser_name,
@@ -762,36 +762,11 @@ class PanelDocxView(APIView):
             return JsonResponse({'error': str(exc)}, status=500)
 
     def _convert_to_pdf(self, docx_path, pdf_path):
-        if Dispatch is None:
-            return False
-        word = None
-        initialized = False
+        from .workflow_services import convert_defense_pdf, WorkflowError
         try:
-            if pythoncom is not None:
-                pythoncom.CoInitialize()
-                initialized = True
-            word = Dispatch('Word.Application')
-            word.Visible = False
-            doc = word.Documents.Open(docx_path)
-            try:
-                doc.SaveAs(pdf_path, FileFormat=17)
-            finally:
-                doc.Close()
-            return os.path.exists(pdf_path)
-        except Exception:
+            return convert_defense_pdf(docx_path) == os.path.abspath(pdf_path)
+        except WorkflowError:
             return False
-        finally:
-            if word is not None:
-                try:
-                    word.Quit()
-                except Exception:
-                    pass
-            if initialized and pythoncom is not None:
-                try:
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
-
     def _serve_file_response(self, file_path, filename, content_type):
         response = FileResponse(open(file_path, 'rb'), content_type=content_type)
         response['Content-Disposition'] = f'inline; filename="{filename}"'
@@ -1219,24 +1194,12 @@ class ManuscriptReviewView(APIView):
                 'error': "status must be one of: 'approved', 'rejected', 'revision_required'."
             }, status=400)
 
-        application = manuscript.application
-        if review_status == 'approved' and application is not None:
-            clearance = getattr(application, 'clearance', None)
-            if not clearance or not clearance.granted_at:
-                return JsonResponse({
-                    'error': 'Departmental clearance is required before publication.'
-                }, status=409)
-            if application.revision_items.filter(panel_verified=False).exists():
-                return JsonResponse({
-                    'error': 'All revision requirements must be verified by the panel before publication.'
-                }, status=409)
-
-        review, manuscript = record_manuscript_review(
-            manuscript=manuscript,
-            status=review_status,
-            actor=user,
-            comments=comments,
-        )
+        try:
+            review, manuscript = record_manuscript_review(
+                manuscript=manuscript, status=review_status, actor=user, comments=comments,
+            )
+        except PublicationBlocked as exc:
+            return JsonResponse({'error': str(exc)}, status=409)
         log_audit(
             user,
             'manuscript.review',

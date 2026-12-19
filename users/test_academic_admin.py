@@ -540,7 +540,7 @@ class AcademicWorkflowTests(WorkflowTestBase):
         )
         self.assertEqual(allowed.status_code, 403, _body(allowed))
 
-    def test_revision_verification_and_clearance_are_sequenced(self):
+    def test_revision_verification_and_retired_clearance_endpoint(self):
         app = self.make_app('final', title='Clearance Gate Research', status='approved')
         self._assign(app, (self.p1, 'adviser'), (self.p2, 'panel_chair'))
         item = RevisionItem.objects.create(
@@ -553,20 +553,6 @@ class AcademicWorkflowTests(WorkflowTestBase):
             {'note': 'Looks fine.'}, format='json',
         )
         self.assertEqual(early_verify.status_code, 409, _body(early_verify))
-
-        self.client.force_authenticate(user=self.head)
-        early_clearance = self.client.post(
-            f'/api/academic/applications/{app.applicationID}/clearance/',
-            {'final_grade': 'Passed'}, format='json',
-        )
-        self.assertEqual(early_clearance.status_code, 409, _body(early_clearance))
-
-        self.client.force_authenticate(user=self.other_head)
-        wrong_department = self.client.post(
-            f'/api/academic/applications/{app.applicationID}/clearance/',
-            {'final_grade': 'Passed'}, format='json',
-        )
-        self.assertEqual(wrong_department.status_code, 403, _body(wrong_department))
 
         self.client.force_authenticate(user=self.student)
         addressed = self.client.post(
@@ -588,8 +574,8 @@ class AcademicWorkflowTests(WorkflowTestBase):
             {'final_grade': 'Passed', 'notes': 'All requirements satisfied.'},
             format='json',
         )
-        self.assertEqual(clearance.status_code, 200, _body(clearance))
-        self.assertTrue(DepartmentalClearance.objects.filter(application=app).exists())
+        self.assertEqual(clearance.status_code, 404)
+        self.assertFalse(DepartmentalClearance.objects.filter(application=app).exists())
 
     def test_rubric_scores_are_validated_and_scoped_to_assigned_panelists(self):
         app = self.make_app('final', title='Rubric Research', status='approved')
@@ -646,22 +632,25 @@ class AcademicWorkflowTests(WorkflowTestBase):
         self.assertEqual(GradingRubric.objects.filter(name='CITC Defense Rubric').count(), 1)
 
 
-class PublicationClearanceTests(RepositoryTestsBase):
-    def test_publication_requires_departmental_clearance(self):
-        DepartmentalClearance.objects.filter(application=self.defense).delete()
+class PublicationApprovalTests(RepositoryTestsBase):
+    def test_publication_requires_approval_and_verified_revisions_without_clearance(self):
         manuscript = Manuscript.objects.create(
             user=self.student, application=self.defense,
             title='Rkive Research System', pdf=_make_pdf(), status='pending',
         )
 
+        self.defense.status = 'recommended'
+        self.defense.save(update_fields=['status'])
         blocked = self._approve(manuscript, actor=self.admin)
         self.assertEqual(blocked.status_code, 409, _body(blocked))
-        self.assertIn('clearance', _body(blocked)['error'].lower())
-
-        DepartmentalClearance.objects.create(
-            application=self.defense, head=self.admin, final_grade='Passed',
-            notes='Cleared after revisions.', granted_at=timezone.now(),
-        )
+        self.defense.status = 'approved'
+        self.defense.save(update_fields=['status'])
+        item = RevisionItem.objects.create(application=self.defense, requirement='Update abstract')
+        blocked = self._approve(manuscript, actor=self.admin)
+        self.assertEqual(blocked.status_code, 409, _body(blocked))
+        self.assertIn('revision', _body(blocked)['error'].lower())
+        item.panel_verified = True
+        item.save(update_fields=['panel_verified'])
         approved = self._approve(manuscript, actor=self.admin)
         self.assertEqual(approved.status_code, 200, _body(approved))
         manuscript.refresh_from_db()

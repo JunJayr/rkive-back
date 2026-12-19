@@ -16,6 +16,7 @@ from .models import (
     ApplicationDefense, DefenseEndorsement, DefenseSchedule, Faculty, Notification,
     PanelApplication, PanelApproval, PanelAssignment, PanelRegistration, SubmissionReview, UserAccount,
 )
+from .workflow_services import WorkflowError
 
 
 PNG_BYTES = (
@@ -1409,9 +1410,8 @@ class LegacyCompatibilityTests(WorkflowTestBase):
 
 
 class LegacyDocumentViewTests(WorkflowTestBase):
-    @patch('users.views.pythoncom', None)
-    @patch('users.views.Dispatch', None)
-    def test_panel_docx_serves_docx_when_word_automation_is_unavailable(self):
+    @patch('users.workflow_services.convert_defense_pdf', side_effect=WorkflowError('Converter unavailable'))
+    def test_panel_docx_serves_docx_when_word_automation_is_unavailable(self, converter):
         nomination = self.make_nomination('Panel Form Without Word COM')
         self.client.force_authenticate(user=self.student)
         response = self.client.post('/api/panel-docx/', {

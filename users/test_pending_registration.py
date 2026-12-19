@@ -370,7 +370,7 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertFalse(UserAccount.objects.filter(email='newpanel@example.com').exists())
         self.assertNotEqual(self.login_status('newpanel@example.com'), 200)
         # Department Head of the selected department notified.
-        self.assertTrue(Notification.objects.filter(recipient=self.dh).exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.dh, link='/faculty/pending-panel-registrations').exists())
 
         pending_id = pending.pk
         review_url = f'/api/registration/public/panel/{pending_id}/review/'

@@ -752,11 +752,23 @@ def get_related_manuscripts(user, manuscript, limit=5):
     return related[:limit]
 
 
+class PublicationBlocked(ValueError):
+    """A linked defense still has outstanding academic requirements."""
+
+
 @transaction.atomic
 def record_manuscript_review(manuscript, status, actor, comments='', reviewer=None):
     """Record an approval decision and update the manuscript publication state."""
     if status not in REVIEW_DECISIONS:
         raise ValueError('Invalid review decision.')
+
+    if status == 'approved' and manuscript.application_id:
+        application = ApplicationDefense.objects.select_for_update().get(pk=manuscript.application_id)
+        if application.status != 'approved' or application.panel_approvals.filter(
+                attempt=application.current_attempt).exclude(status='approved').exists():
+            raise PublicationBlocked('Defense and panel approvals are required before publication.')
+        if application.revision_items.filter(panel_verified=False).exists():
+            raise PublicationBlocked('All revision requirements must be verified by the panel before publication.')
 
     if reviewer is None:
         reviewer = get_faculty_profile(actor)
