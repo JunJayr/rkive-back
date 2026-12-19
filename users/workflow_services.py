@@ -268,7 +268,7 @@ def can_edit_application(user, app):
 
 
 def can_submit_for_group(user, app):
-    return is_group_member(user, app)
+    return get_account_type(user) == 'student' and is_group_member(user, app)
 
 
 def can_assign_panels(user, app):
@@ -321,6 +321,37 @@ def nomination_for_application(app, approved_only=False):
             return nomination
         return None
     return latest_nomination(app.user, app.research_title, approved_only=approved_only)
+
+
+def defense_prefill(nomination, stage):
+    """Only copy editable research fields. Resolve membership independently."""
+    if not nomination or stage not in ('concept', 'proposal', 'final'):
+        return {}
+    if stage != 'concept':
+        previous = 'concept' if stage == 'proposal' else 'proposal'
+        source = ApplicationDefense.objects.filter(
+            user=nomination.user, defense_type=previous, status='approved',
+        ).filter(Q(nomination=nomination) | Q(nomination=None, research_title__iexact=nomination.research_title)
+                 ).order_by(F('approved_at').desc(nulls_last=True), '-created_at', '-pk').first()
+        if not source:
+            return {}
+        return {**{key: getattr(source, key) or '' for key in NOMINATION_FIELDS + ('lead_contactno',)},
+                'proponents': normalize_proponents(source.proponents)}
+    registration = serialize_student_registration(nomination.user)
+    people = registration['proponents']
+    lead = next((p['name'] for p in people if p['is_lead']), full_name(nomination.user))
+    emails = {p['name'].strip().casefold(): p['email'] for p in people}
+    if not emails.get(lead.strip().casefold()):
+        emails[lead.strip().casefold()] = registration['email']
+    proponents = normalize_proponents(nomination.proponents or people)
+    for person in proponents:
+        if not person['email']:
+            person['email'] = emails.get(person['name'].casefold(), '')
+    return {'research_title': nomination.research_title or '',
+            'department': nomination.department or registration['department'],
+            'lead_researcher': nomination.lead_researcher or lead,
+            'lead_contactno': (nomination.form_data or {}).get('lead_contactno', ''),
+            'proponents': proponents}
 
 
 def _roster_label(role):
@@ -500,7 +531,7 @@ def nomination_blockers(nomination):
     if not normalize_proponents(nomination.proponents):
         reasons.append('At least one research proponent is required.')
     roles = {entry.get('role') for entry in (nomination.faculty_roster or [])}
-    for role in ('adviser', 'panel_chair', 'panel1'):
+    for role in ('adviser', 'panel_chair', 'panel1', 'panel2'):
         if role not in roles:
             reasons.append(f'{_roster_label(role)} is required.')
     non_adviser_ids = {
@@ -525,7 +556,7 @@ def nomination_status_reason(nomination):
         return 'No approved Panel Nomination was found for this research group.'
     status = nomination.status
     if status == 'replacement_required':
-        return 'Replace declined nominees and resubmit for Adviser endorsement. The chair and members must accept again.'
+        return 'Your adviser must replace declined nominees before you can resubmit.'
     if status == 'approved':
         return ''
     if status in ('rejected', 'revision_required'):
@@ -2141,7 +2172,7 @@ def open_invitations(user):
         attempt=F('application__current_attempt'),
         response='pending', is_active=True,
     ).exclude(application__status='approved').filter(
-        ~Q(application__defense_type='concept') | Q(application__nomination__isnull=True)
+        Q(application__nomination__isnull=True)
         | Q(application__nomination__status='approved')
         | Q(application__nomination__status__in=('panel_invited', 'adviser_approved', 'replacement_required'),
             created_at__gte=F('application__nomination__adviser_approved_at'))
@@ -2239,6 +2270,9 @@ def save_nomination(user, data, nomination=None, submit=False):
         # returned nominations must go through the revision flow on the
         # existing record so history is preserved.
         title = ((data or {}).get('research_title') or '').strip()
+        initial = PanelApplication.objects.filter(user=user, status='draft', research_title='').first()
+        if initial:
+            return save_nomination(user, data, nomination=initial, submit=submit)
         if title:
             existing = PanelApplication.objects.filter(
                 Q(user=user) | Q(group_members=user), research_title__iexact=title,
@@ -2258,7 +2292,15 @@ def save_nomination(user, data, nomination=None, submit=False):
                     )
     created = nomination is None
     nomination = nomination or PanelApplication(user=user, status='draft')
-    apply_nomination_data(nomination, data, user)
+    # Students edit research data only. Ignore legacy form IDs, even in a
+    # nested form_data payload. A roster is assigned through the staff service.
+    roster = nomination_roster(nomination)
+    if not roster and nomination.user.registration_adviser_id:
+        roster = [{'role': 'adviser', 'faculty_id': nomination.user.registration_adviser_id}]
+    apply_nomination_data(nomination, {
+        **_nomination_form_data(nomination.form_data), **data,
+        'faculty_roster': roster, 'proponents': data.get('proponents', nomination.proponents),
+    }, user)
     nomination.research_title = (nomination.research_title or '').strip()
     if nomination.research_title and PanelApplication.objects.filter(
         user_id=nomination.user_id, research_title__iexact=nomination.research_title,
@@ -2267,7 +2309,7 @@ def save_nomination(user, data, nomination=None, submit=False):
     if submit:
         blockers = nomination_blockers(nomination)
         if blockers:
-            raise WorkflowError('Panel Nomination is not ready to submit.', 'blocked')
+            raise WorkflowError('Panel Nomination is not ready to submit. ' + ' '.join(blockers), 'blocked')
         nomination.status = 'submitted'
         nomination.approved_at = None
         nomination.submitted_at = timezone.now()
@@ -2307,7 +2349,7 @@ def _record_nomination_decision(nomination, actor, role, decision, comments, dec
 def _start_nomination_attempt(nomination, actor):
     """Called under the nomination row lock, before changing the previous roster."""
     notices = Q(metadata__nomination_id=nomination.pk)
-    for app in nomination.defenses.select_for_update().filter(defense_type='concept', status='draft'):
+    for app in nomination.defenses.select_for_update().filter(status='draft'):
         ids = list(app.panel_assignments.values_list('pk', flat=True))
         notices |= Q(metadata__assignment_id__in=ids)
         app.panel_assignments.filter(is_active=True).update(is_active=False)
@@ -2353,62 +2395,6 @@ def revise_nomination(nomination, actor):
         raise WorkflowError('Only a returned nomination can be revised.', 'invalid')
     _start_nomination_attempt(nomination, actor)
     nomination.save()
-    return nomination
-
-
-@transaction.atomic
-def resubmit_replacements(nomination, actor, replacements):
-    nomination = PanelApplication.objects.select_for_update().get(pk=nomination.pk)
-    if get_account_type(actor) != 'student' or not is_group_member(actor, nomination):
-        raise WorkflowError('Only students in this research group may replace nominees.', 'forbidden')
-    ensure_student_registration_approved(actor)
-    ensure_student_registration_approved(nomination.user)
-    app = seeded_nomination_application(nomination)
-    if (nomination.status not in ('replacement_required', 'panel_invited', 'adviser_approved')
-            or not app or app.status != 'draft' or app.nomination_id != nomination.pk):
-        raise WorkflowError('This nomination is not awaiting replacements.', 'locked')
-    declined = list(active_assignments(app, include_adviser=False).filter(response='declined'))
-    if (not declined or not isinstance(replacements, dict)
-            or set(replacements) != {str(a.pk) for a in declined}
-            or any(type(pk) is not int or pk <= 0 for pk in replacements.values())):
-        raise WorkflowError('Choose one replacement for each declined invitation only.', 'invalid')
-    roster = nomination.faculty_roster or nomination_roster(nomination)
-    changes = {a.panelist_id: replacements[str(a.pk)] for a in declined}
-    current = {entry['faculty_id'] for entry in roster}
-    if (not changes.keys() <= current or current.intersection(changes.values())
-            or len(set(changes.values())) != len(declined)):
-        raise WorkflowError('Select distinct faculty outside the current roster.', 'invalid')
-    updated = []
-    for entry in roster:
-        if entry['faculty_id'] not in changes:
-            updated.append(entry)
-            continue
-        faculty = Faculty.objects.select_related('user').filter(pk=changes[entry['faculty_id']]).first()
-        if not eligible_nominee(faculty):
-            raise WorkflowError('Choose a faculty member with an active panel account.', 'invalid')
-        updated.append({**entry, 'faculty_id': faculty.pk, 'name': faculty.name, 'title': faculty.title or ''})
-
-    log_audit(actor, 'nomination.replacements', target=nomination,
-              summary='Replaced declined nominees for Adviser re-endorsement.',
-              metadata={'attempt': nomination.current_attempt, 'roster': roster,
-                        'submitted_at': _queue_iso(nomination.submitted_at),
-                        'adviser_approved_at': _queue_iso(nomination.adviser_approved_at),
-                        'adviser_id': nomination.adviser_approved_by_id,
-                        'docx': nomination.docx_file.name, 'pdf': nomination.pdf_file.name,
-                        'replacements': replacements})
-    _start_nomination_attempt(nomination, actor)
-    nomination.faculty_roster = updated
-    nomination.form_data = {**(nomination.form_data or {}), 'faculty_roster': updated}
-    sync_legacy_roster_fields(nomination, updated)
-    nomination.status = 'submitted'
-    nomination.submitted_at = timezone.now()
-    nomination.save()
-    log_audit(actor, 'nomination.submitted', target=nomination,
-              summary='Resubmitted Panel Nomination for Adviser review.',
-              metadata={'nomination_id': nomination.pk, 'attempt': nomination.current_attempt})
-    notify(_nomination_adviser_user(nomination), 'Panel nomination awaiting re-endorsement',
-            f'{nomination.research_title}: review the revised roster before panelists are invited again.',
-           'nomination', '/panel/reviews?queue=nominations', {'nomination_id': nomination.pk})
     return nomination
 
 
@@ -2530,12 +2516,13 @@ def set_nomination_decision(nomination, status, actor, comments='', formal=False
 
 
 def seeded_nomination_application(nomination):
-    """First concept-defense draft seeded from a nomination, if any."""
+    """Return the defense carrying the latest nomination invitations."""
     if not nomination:
         return None
-    seeded_app = ApplicationDefense.objects.filter(
-        nomination=nomination, defense_type='concept',
-    ).order_by('-applicationID').first()
+    seeded_app = nomination.defenses.filter(panel_assignments__source='nomination').order_by(
+        '-panel_assignments__assignmentID').first()
+    if not seeded_app:
+        seeded_app = nomination.defenses.filter(defense_type='concept').order_by('-applicationID').first()
     if seeded_app is None and nomination.status == 'approved':
         seeded_app = ApplicationDefense.objects.filter(
             user=nomination.user, defense_type='concept',
@@ -2561,7 +2548,7 @@ def sync_nomination_approval_from_invitations(nomination):
 
 
 def nomination_in_progress(app):
-    return bool(app.nomination_id and stage_of(app) == 'concept' and app.nomination.status != 'approved')
+    return bool(app.nomination_id and app.status != 'approved' and app.nomination.status != 'approved')
 
 
 def nomination_ready(nomination, assignments):
@@ -2679,8 +2666,9 @@ def apply_application_data(app, data, roster, nomination):
     for field in APPLICATION_FIELDS:
         if field in data:
             setattr(app, field, data.get(field) or '')
-    app.proponents = normalize_proponents(data.get('proponents'))
-    app.form_data = dict(data)
+    app.proponents = normalize_proponents(data.get('proponents', app.proponents))
+    app.form_data = {**{field: getattr(app, field) or '' for field in APPLICATION_FIELDS},
+                     'proponents': app.proponents}
     app.faculty_roster = roster or []
     if nomination:
         app.nomination = nomination
@@ -2760,13 +2748,7 @@ def seed_assignments_from_roster(app, roster, actor=None, *, nomination_invites=
 
 @transaction.atomic
 def seed_nomination_invitations(nomination, actor=None):
-    """Create the first defense draft and invite the chair and members.
-
-    Panel invitations are tied to a defense application, so a submitted
-    nomination seeds the first (concept) draft. The draft remains locked by the
-    stage gate until the nomination itself is approved, but panelists can
-    already accept or decline their invitations.
-    """
+    """Invite the chair and members using the next unfinished defense draft."""
     if not nomination:
         return []
     if nomination.status not in ('adviser_approved', 'panel_invited') or not nomination.adviser_approved_at:
@@ -2776,8 +2758,14 @@ def seed_nomination_invitations(nomination, actor=None):
         raise WorkflowError('Select panel members before approving this nomination.', 'blocked')
 
     title = (nomination.research_title or '').strip()
+    # Reapproval after a roster change uses the next unfinished stage.
+    # Completed defenses and their signatures remain untouched.
+    done = set(nomination.defenses.filter(status='approved').values_list('defense_type', flat=True))
+    stage = next((s for s in ('concept', 'proposal', 'final') if s not in done), None)
+    if not stage:
+        raise WorkflowError('All defenses have been completed.', 'locked')
     drafts = ApplicationDefense.objects.filter(
-        user=nomination.user, defense_type='concept', status='draft',
+        user=nomination.user, defense_type=stage, status='draft',
     ).order_by('-applicationID')
     app = drafts.filter(nomination=nomination).first()
     if app is None:
@@ -2785,20 +2773,12 @@ def seed_nomination_invitations(nomination, actor=None):
 
     if app is None:
         app = ApplicationDefense(
-            user=nomination.user, defense_type='concept', status='draft',
+            user=nomination.user, defense_type=stage, status='draft',
             department=nomination.department or '',
             research_title=title,
         )
 
-    context = _nomination_form_data(nomination.form_data)
-    context.update({
-        'department': nomination.department or '',
-        'research_title': title,
-        'lead_researcher': nomination.lead_researcher or '',
-        'lead_contactno': (nomination.form_data or {}).get('lead_contactno', ''),
-        'proponents': nomination.proponents or [],
-    })
-    apply_application_data(app, context, roster, nomination)
+    apply_application_data(app, defense_prefill(nomination, stage) if not app.pk else {}, roster, nomination)
     app.decision_reason = ''
     app.panel_locked = False
     app.save()
@@ -2835,7 +2815,10 @@ def approved_stages(user, app):
     approved = set()
     title = (app.research_title or '').strip()
     qs = ApplicationDefense.objects.filter(user=app.user)
-    if title:
+    if app.nomination_id:
+        qs = qs.filter(Q(nomination_id=app.nomination_id) |
+                       Q(nomination=None, research_title__iexact=app.nomination.research_title))
+    elif title:
         qs = qs.filter(Q(research_title__iexact=title) | Q(research_title__icontains=title))
     for defense in qs.filter(status='approved'):
         approved.add(stage_of(defense))
@@ -2854,7 +2837,7 @@ def approved_stages(user, app):
     explicit = explicit.filter(
         Q(research_title__iexact=title) | Q(research_title__icontains=title)
     ) if title else explicit
-    if not explicit.exists() and any(
+    if not app.nomination_id and not explicit.exists() and any(
         stage in approved for stage in ('concept', 'proposal', 'final', 'manuscript')
     ):
         approved.add('panel_nomination')
@@ -3023,13 +3006,18 @@ def submission_blockers(app):
         reasons.append('Venue or meeting link is required.')
 
     confirmations = panel_confirmations(app)
+    if not app.adviser_id and not getattr(nomination_for_application(app, approved_only=True), 'adviser_id', None):
+        reasons.append('A research adviser is required.')
     if confirmations['count'] == 0:
         reasons.append('A panel has not been assigned for this application yet.')
+    elif (confirmations['count'] < 3 or
+          not active_assignments(app, include_adviser=False).filter(position='panel_chair').exists()):
+        reasons.append('Ask your adviser to assign a chair and at least two panel members.')
     elif not confirmations['all_accepted']:
         if confirmations['pending']:
             reasons.append('Waiting for panel confirmation: ' + ', '.join(confirmations['pending']) + '.')
         if confirmations['declined']:
-            reasons.append('Declined: ' + ', '.join(confirmations['declined']) + '. The Department Head must replace them.')
+            reasons.append('Declined: ' + ', '.join(confirmations['declined']) + '. Ask your adviser to select a replacement.')
     reasons.extend(_ensure_panel_registration_for_assignments(list(active_assignments(app, include_adviser=False))))
     return reasons
 
@@ -3075,43 +3063,6 @@ def assignment_roster(app):
     return sanitize_roster(roster)
 
 
-def _sync_nomination_roster_for_assignment(app, assignment, old=None):
-    """Keep a linked Panel Nomination's roster snapshot in sync after a
-    seeded-application assignment change (replacement or adviser change)."""
-    nomination_id = getattr(app, 'nomination_id', None)
-    if not nomination_id:
-        return
-    nomination = PanelApplication.objects.filter(panelID=nomination_id).first()
-    if not nomination:
-        return
-    roster = list(nomination.faculty_roster or nomination_roster(nomination))
-    updated = False
-    for entry in roster:
-        matches_role = entry.get('role') == assignment.position
-        matches_old = old is not None and entry.get('faculty_id') == old.panelist_id
-        if matches_role and (old is None or matches_old or assignment.position != 'extra'):
-            entry['faculty_id'] = assignment.panelist_id
-            entry['name'] = assignment.panelist.name if assignment.panelist else ''
-            entry['title'] = (assignment.panelist.title or '') if assignment.panelist else ''
-            updated = True
-            break
-    if not updated and old is None:
-        roster.append({
-            'role': assignment.position,
-            'label': assignment.get_position_display(),
-            'faculty_id': assignment.panelist_id,
-            'name': assignment.panelist.name if assignment.panelist else '',
-            'title': (assignment.panelist.title or '') if assignment.panelist else '',
-        })
-        updated = True
-    if updated:
-        nomination.faculty_roster = roster
-        sync_legacy_roster_fields(nomination, roster)
-        nomination.save(update_fields=[
-            'faculty_roster', 'adviser', 'panel_chair', 'panel1', 'panel2', 'panel3',
-        ])
-
-
 @transaction.atomic
 def assign_panelist(app, faculty, position, actor, replace_assignment=None, correction=False, reason=''):
     """Assign/replace a panelist or the assigned Adviser.
@@ -3124,7 +3075,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     """
     _lock_attempt(app)
     if nomination_in_progress(app):
-        raise WorkflowError('Students must resubmit declined nomination positions for Adviser review.', 'locked')
+        raise WorkflowError('Use Manage Panel Roster to update an unapproved nomination.', 'locked')
     previous_status = app.status
     was_approved = app.status == 'approved'
     if was_approved and get_account_type(actor) != 'dean':
@@ -3132,8 +3083,10 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             'Panel assignments are fixed after final approval. Only the Dean may authorize a post-approval reassignment.',
             'locked',
         )
-    if not faculty:
-        raise WorkflowError('A valid faculty member is required.', 'invalid')
+    if not eligible_nominee(faculty):
+        raise WorkflowError('Choose an active, eligible faculty account.', 'invalid')
+    if (app.nomination_id or app.status != 'draft') and not (reason or '').strip():
+        raise WorkflowError('Provide a reason for changing this panel.', 'reason_required')
     ok, msg = _panel_registration_ok_for_faculty(faculty)
     if not ok:
         raise WorkflowError(msg, 'panel_registration_required')
@@ -3155,6 +3108,12 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             raise WorkflowError('The assignment to replace was not found.', 'invalid')
         if old.position != position:
             position = old.position
+    if position == 'adviser':
+        if not can_manage_department(actor, app.department):
+            raise WorkflowError('Only the Department Head may authorize adviser transfers.', 'forbidden')
+        if app.nomination_id:
+            raise WorkflowError('Use Manage Panel Roster to transfer this group.', 'locked')
+        validate_registration_adviser(faculty.pk)
 
     existing = active_assignments(app)
     considered = existing.exclude(assignmentID=old.assignmentID) if old else existing
@@ -3200,7 +3159,6 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     app.panel_locked = False
     app.faculty_roster = assignment_roster(app)
     app.save(update_fields=['panel_locked', 'adviser', 'faculty_roster'])
-    _sync_nomination_roster_for_assignment(app, assignment, old)
     if changed_after_endorsement:
         # Panel/Adviser changed after endorsement: invalidate endorsement
         # and require renewed endorsement + panel review. Previous
@@ -3281,6 +3239,8 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
         )
     if app.panel_locked and not correction:
         raise WorkflowError('The panel is locked; use the Department Head correction action.', 'locked')
+    if (app.nomination_id or app.status != 'draft') and not (reason or '').strip():
+        raise WorkflowError('Provide a reason for changing this panel.', 'reason_required')
     assignment = PanelAssignment.objects.filter(
         assignmentID=assignment_id, application=app,
         attempt=app.current_attempt, is_active=True,
@@ -3338,20 +3298,21 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
 def reassignment_role(user, app, assignment=None):
     """Direct-reassignment authority for an application assignment.
 
-    Dean and the application's Department Head may replace any assignment
-    (including the Adviser). The assigned Adviser may replace panelist
+    Adviser transfers require Department Head authorization.
+    The assigned Adviser may replace panelist
     positions only — never their own Adviser assignment. Students and
     administrators have no direct authority (admin is system-only here).
     """
     if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
         return None
+    if assignment is not None and assignment.position == 'adviser':
+        return 'department_head' if can_manage_department(user, app.department) else None
     if get_account_type(user) == 'dean':
         return 'dean'
     if can_manage_department(user, app.department):
         return 'department_head'
-    if assignment is not None and assignment.position == 'adviser':
-        return None
-    if _can_act_as_adviser_for_app(user, app):
+    if _can_act_as_adviser_for_app(user, app) and (
+            not app.nomination_id or not app.nomination.adviser_id or app.nomination.adviser_id == app.adviser_id):
         return 'adviser'
     return None
 
@@ -3425,158 +3386,20 @@ def request_assignment_change(app, assignment, actor, faculty, reason=''):
 
 @transaction.atomic
 def replace_nomination_assignment(nomination, role_position, faculty, actor, reason=''):
-    """Replace one Panel Nomination roster entry (adviser or panelist).
-
-    Delegates to the seeded application's assignment flow when an active
-    assignment exists for the role; otherwise updates the roster snapshot
-    directly. Returns ``(assignment_or_none, requested)`` — ``requested``
-    is True when a student-group request was recorded instead of a change.
-    """
-    if nomination.status in ('panel_invited', 'replacement_required', 'adviser_approved') or (
-            nomination.status == 'submitted' and seeded_nomination_application(nomination)):
-        raise WorkflowError('Students must resubmit declined nomination positions for Adviser review.', 'locked')
-    if not (reason or '').strip():
-        raise WorkflowError('A reason is required for reassignment.', 'reason_required')
-    if not faculty:
-        raise WorkflowError('A valid faculty member is required.', 'invalid')
-    ok, msg = _panel_registration_ok_for_faculty(faculty)
-    if not ok:
-        raise WorkflowError(msg, 'panel_registration_required')
-    role_position = (role_position or '').strip()
-    roster = nomination.faculty_roster or nomination_roster(nomination)
-    entry = next((item for item in roster if item.get('role') == role_position), None)
-    if entry is None:
-        raise WorkflowError('That nomination role does not exist.', 'invalid')
-
-    # Direct authority on the nomination itself.
-    direct_role = None
-    if get_account_type(actor) == 'dean':
-        direct_role = 'dean'
-    elif can_manage_department(actor, nomination.department):
-        direct_role = 'department_head'
-    elif role_position != 'adviser' and is_nomination_adviser(actor, nomination):
-        direct_role = 'adviser'
-    if nomination.status == 'approved' and direct_role != 'dean' and not is_group_member(actor, nomination):
-        raise WorkflowError('Only the Dean may authorize reassignment after nomination approval.', 'locked')
-
-    seeded_app = seeded_nomination_application(nomination)
-    existing_assignment = None
-    if seeded_app:
-        existing_assignment = (
-            PanelAssignment.objects.filter(
-                application=seeded_app, position=role_position,
-                attempt=seeded_app.current_attempt, is_active=True,
-            ).select_related('panelist').first()
-        )
-    if existing_assignment is not None:
-        # Delegate: authorization, supersession, endorsement invalidation,
-        # roster sync, audit and notifications all happen in this path.
-        # Students/group members fall through to the request path below.
-        app_role = reassignment_role(actor, seeded_app, existing_assignment)
-        if app_role:
-            assignment = replace_assignment(
-                seeded_app, existing_assignment.assignmentID, faculty, actor, reason=reason,
-            )
-            return assignment, False
-        if is_group_member(actor, nomination) or is_group_member(actor, seeded_app):
-            request_assignment_change(seeded_app, existing_assignment, actor, faculty, reason=reason)
-            return None, True
-        raise WorkflowError(
-            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
-            'forbidden',
-        )
-
-    if not direct_role:
-        if is_group_member(actor, nomination):
-            notify_department_heads(
-                nomination.department, 'Panel reassignment requested',
-                f'A reassignment was requested for the nomination '
-                f'{nomination.research_title or "Panel Nomination"}: roster role {role_position} '
-                f'may need to be replaced by {faculty.name}. Reason: {reason.strip()}',
-                '/department-head', {'nomination_id': nomination.panelID},
-            )
-            adviser_user = _nomination_adviser_user(nomination)
-            if adviser_user:
-                notify(
-                    adviser_user, 'Panel reassignment requested',
-                    f'A reassignment was requested for {nomination.research_title or "a panel nomination"}. Reason: {reason.strip()}',
-                    'workflow', '/panel', {'nomination_id': nomination.panelID},
-                )
-            log_audit(
-                actor, 'nomination.reassignment_requested', target=nomination,
-                summary=f'Nomination reassignment requested for {role_position}.',
-                metadata={
-                    'role': role_position,
-                    'previous_faculty_id': entry.get('faculty_id'),
-                    'requested_faculty_id': faculty.facultyID,
-                    'requested_faculty_name': faculty.name,
-                    'reason': reason.strip(),
-                    'actor_role': get_account_type(actor) or '',
-                    'previous_status': nomination.status, 'new_status': nomination.status,
-                },
-            )
-            return None, True
-        raise WorkflowError(
-            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
-            'forbidden',
-        )
-
-    if faculty.facultyID in {
-        item.get('faculty_id') for item in roster if item is not entry and item.get('faculty_id')
-    }:
-        raise WorkflowError('Panelists must be distinct.', 'duplicate')
-    previous_faculty_id = entry.get('faculty_id')
-    previous_status = nomination.status
-    entry['faculty_id'] = faculty.facultyID
-    entry['name'] = faculty.name
-    entry['title'] = faculty.title or ''
-    nomination.faculty_roster = roster
-    sync_legacy_roster_fields(nomination, roster)
-    fields = ['faculty_roster', 'adviser', 'panel_chair', 'panel1', 'panel2', 'panel3']
-    if nomination.status == 'approved' and direct_role == 'dean':
-        # Post-approval roster change by the Dean: the nomination must be
-        # re-approved (previous decisions remain in review history).
-        nomination.status = 'submitted'
-        nomination.adviser_approved_at = None
-        nomination.adviser_approved_by = None
-        nomination.department_head_approved_at = None
-        nomination.department_head_approved_by = None
-        nomination.approved_at = None
-        fields += ['status', 'adviser_approved_at', 'adviser_approved_by',
-                   'department_head_approved_at', 'department_head_approved_by', 'approved_at']
-    elif role_position == 'adviser' and nomination.status not in ('draft', 'rejected', 'revision_required'):
-        # A new Adviser has not reviewed this nomination: reset to awaiting
-        # Adviser review (previous adviser decision stays in history).
-        nomination.status = 'submitted'
-        nomination.adviser_approved_at = None
-        nomination.adviser_approved_by = None
-        nomination.department_head_approved_at = None
-        nomination.department_head_approved_by = None
-        nomination.approved_at = None
-        fields += ['status', 'adviser_approved_at', 'adviser_approved_by',
-                   'department_head_approved_at', 'department_head_approved_by', 'approved_at']
-    nomination.save(update_fields=fields)
-    log_audit(
-        actor, 'nomination.reassignment', target=nomination,
-        summary=f'Replaced {role_position} with {faculty.name} on the nomination roster.',
-        metadata={
-            'role': role_position,
-            'previous_faculty_id': previous_faculty_id,
-            'new_faculty_id': faculty.facultyID,
-            'new_faculty_name': faculty.name,
-            'reason': reason.strip(),
-            'actor_role': direct_role,
-            'previous_status': previous_status,
-            'new_status': nomination.status,
-        },
-    )
-    if role_position == 'adviser' and nomination.status == 'submitted' and faculty.user_id:
-        notify(
-            faculty.user, 'Panel nomination awaiting your review',
-            f'{nomination.research_title or "A panel nomination"} needs your Adviser review.',
-            'nomination', '/panel/reviews?queue=nominations',
-            {'nomination_id': nomination.panelID},
-        )
+    """Use the group roster rules for the single-position endpoint too."""
+    from .panel_rosters import update_roster
+    if is_group_member(actor, nomination):
+        raise WorkflowError('Only your adviser or Department Head may manage the roster.', 'forbidden')
+    roster = nomination_roster(nomination)
+    entry = next((entry for entry in roster if entry['role'] == role_position), None)
+    if not entry or not faculty:
+        raise WorkflowError('Select a valid position and faculty member.')
+    previous = [item['faculty_id'] for item in roster]
+    entry['faculty_id'] = faculty.pk
+    update_roster(actor, {'student_id': nomination.user_id, 'nomination_id': nomination.pk,
+                          'previous_ids': previous, 'attempt': nomination.current_attempt,
+                          'faculty_roster': roster, 'reason': reason})
+    nomination.refresh_from_db()
     return None, False
 
 
@@ -3713,7 +3536,7 @@ def _clone_active_assignments_to_attempt_keeping_source_attempt(app, source_atte
 def respond_to_assignment(assignment, user, accept, reason=''):
     """A panelist accepts or declines their own assignment."""
     if assignment:
-        if assignment.application.nomination_id and stage_of(assignment.application) == 'concept':
+        if assignment.application.nomination_id:
             PanelApplication.objects.select_for_update().get(pk=assignment.application.nomination_id)
         ApplicationDefense.objects.select_for_update().only('pk').get(pk=assignment.application_id)
         PanelAssignment.objects.select_for_update().get(pk=assignment.pk)
@@ -3742,7 +3565,7 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     if not faculty:
         faculty = panelist
     app = assignment.application
-    if app.nomination_id and stage_of(app) == 'concept' and app.nomination.status != 'approved':
+    if nomination_in_progress(app):
         if (app.nomination.status not in ('panel_invited', 'adviser_approved', 'replacement_required')
                 or not app.nomination.adviser_approved_at
                 or assignment.created_at < app.nomination.adviser_approved_at):
@@ -3825,6 +3648,12 @@ def respond_to_assignment(assignment, user, accept, reason=''):
             app.decision_reason = f'Panelist declined: {faculty.name}. Replacement is required.'
             app.save(update_fields=['panel_locked', 'status', 'decision_reason'])
 
+    if not accept:
+        adviser = app.adviser or (app.nomination.adviser if app.nomination_id else None)
+        if adviser and adviser.user_id:
+            notify(adviser.user, 'Panel replacement needed',
+                   f'{faculty.name} declined for {app.research_title}: {reason_text}. Select a replacement.',
+                   'workflow', '/panel/students', {'application_id': app.pk, 'assignment_id': assignment.pk})
     refresh_panel_lock(app)
     sync_nomination_approval_from_invitations(getattr(app, 'nomination', None))
     log_audit(
@@ -3859,7 +3688,7 @@ def respond_to_assignment(assignment, user, accept, reason=''):
             recipient, 'Panel invitation response',
             f'{faculty.name} {assignment.response} an invitation for {app.research_title or "a defense"}.'
             + (f' Reason: {assignment.response_reason}' if assignment.response_reason else '')
-            + (' Replace this nominee and resubmit for Adviser endorsement.' if reviewing_nomination and not accept else ''),
+            + (' Your adviser will select a replacement before you resubmit.' if reviewing_nomination and not accept else ''),
             'panel_response', link,
             {
                 'application_id': app.applicationID,
@@ -4685,9 +4514,17 @@ def _can_act_as_adviser_for_app(user, app):
     if get_account_type(user) == 'admin':
         return False
     faculty = get_faculty_profile(user)
+    if not faculty:
+        return False
+    nom = getattr(app, 'nomination', None) if app.nomination_id else None
+    import sys
+    print('DEBUG', app.pk, app.nomination_id, getattr(nom, 'adviser_id', None), app.adviser_id, faculty.facultyID, file=sys.stderr)
+    # The group's current roster adviser is authoritative after a transfer;
+    # a historical snapshot on a completed defense grants no authority.
+    if nom and nom.adviser_id:
+        return nom.adviser_id == faculty.facultyID
     if app.adviser_id:
-        return bool(faculty and app.adviser_id == faculty.facultyID)
-    nom = getattr(app, 'nomination', None)
+        return app.adviser_id == faculty.facultyID
     return bool(nom and is_nomination_adviser(user, nom))
 
 
@@ -5491,7 +5328,7 @@ def _get_or_create_defense_draft(user, context, stage, roster, nomination):
     qs = ApplicationDefense.objects.filter(
         user=user, defense_type=stage, status='draft',
     ).order_by('-applicationID')
-    app = qs.filter(research_title__iexact=title).first() if title else None
+    app = qs.filter(nomination=nomination).first() if nomination else qs.filter(research_title__iexact=title).first()
     created = app is None
     if created:
         app = ApplicationDefense(
@@ -5499,7 +5336,9 @@ def _get_or_create_defense_draft(user, context, stage, roster, nomination):
             department=context.get('department') or '',
             research_title=title,
         )
-    apply_application_data(app, context, roster, nomination)
+    if created:
+        context = {**defense_prefill(nomination, stage), **context}
+    apply_application_data(app, context, app.faculty_roster or roster, nomination)
     app.save()
     app.group_members.add(user)
     if created:
@@ -5507,6 +5346,7 @@ def _get_or_create_defense_draft(user, context, stage, roster, nomination):
     return app, created
 
 
+@transaction.atomic
 def render_application_preview(user, data, stage, application_id=None):
     """Render the student's unsigned application preview (DOCX or PDF).
 
@@ -5523,13 +5363,13 @@ def render_application_preview(user, data, stage, application_id=None):
 
     app = None
     if application_id:
-        app = ApplicationDefense.objects.filter(applicationID=application_id).first()
+        app = ApplicationDefense.objects.select_for_update().filter(applicationID=application_id).first()
         if not app or not can_edit_application(user, app):
             raise WorkflowError('You may not edit this application.', 'forbidden')
         if stage_of(app) != stage:
             raise WorkflowError('Application stage does not match this form.', 'invalid')
 
-    context = dict(data or {})
+    context = {k: v for k, v in (data or {}).items() if k in (*APPLICATION_FIELDS, 'proponents')}
     if app:
         defaults = {
             'department': app.department, 'lead_researcher': app.lead_researcher,
@@ -5556,13 +5396,15 @@ def render_application_preview(user, data, stage, application_id=None):
     )
     if not nomination:
         raise WorkflowError(nomination_status_reason(None), 'stage_gate')
-    roster = nomination_roster(nomination)
+    roster = (app and app.faculty_roster) or nomination_roster(nomination)
 
     if app:
         apply_application_data(app, context, roster, nomination)
         app.save()
     else:
         app, _ = _get_or_create_defense_draft(user, context, stage, roster, nomination)
+        roster = app.faculty_roster
+        context.update(app.form_data)
 
     for index in range(1, 6):
         field = 'co_researcher' if index == 1 else f'co_researcher{index}'
@@ -5737,7 +5579,7 @@ def render_signed_form(app):
 
     # The frozen roster is authoritative. Legacy records without a snapshot
     # still fall back to their historical assignments/fields.
-    roster = app.faculty_roster or nomination_roster(app.nomination)
+    roster = app.faculty_roster or assignment_roster(app) or nomination_roster(app.nomination)
     faculty_by_position = {}
     extra_entries = []
     if roster:
@@ -5884,7 +5726,7 @@ def serialize_application(app, user=None, include_history=True):
         'lead_contactno': app.lead_contactno or '',
         'proponents': app.proponents or [],
         'form_data': app.form_data or {},
-        'faculty_roster': app.faculty_roster or nomination_roster(app.nomination),
+        'faculty_roster': app.faculty_roster or (assignment_roster(app) if app.status == 'approved' else []) or nomination_roster(app.nomination),
         'nomination_id': getattr(app, 'nomination_id', None),
         'roster_read_only': bool(getattr(app, 'nomination_id', None) or app.faculty_roster),
         'co_researcher1': app.co_researcher1 or '',

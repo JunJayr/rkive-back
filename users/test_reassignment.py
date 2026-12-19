@@ -162,32 +162,30 @@ class ReassignmentTests(WorkflowTestBase):
         approvals_before = DefenseApprovalRecord.objects.filter(application=app).count()
         adviser_assignment = self._assignment(app, 'adviser')
         self.client.force_authenticate(user=self.head)
-        res = self.client.post(
-            self._replace_url(app, adviser_assignment.assignmentID),
-            {'faculty_id': self.outsider.facultyID, 'reason': 'Adviser reassigned by department.'},
-            format='json',
-        )
-        self.assertEqual(res.status_code, 201, _body(res))
+        roster = app.nomination.faculty_roster
+        roster[0]['faculty_id'] = self.outsider.pk
+        res = self.client.put('/api/panel/rosters/', {'student_id': self.student.pk,
+            'nomination_id': app.nomination_id, 'faculty_roster': roster,
+            'reason': 'Adviser reassigned by department.'}, format='json')
+        self.assertEqual(res.status_code, 200, _body(res))
         app.refresh_from_db()
         self.assertEqual(app.adviser_id, self.outsider.facultyID)
         self.assertGreater(app.current_attempt, previous_attempt)
-        self.assertEqual(app.status, 'submitted')
+        self.assertEqual(app.status, 'draft')
         self.assertIsNone(app.adviser_endorsed_at)
-        # History preserved: invalidation record exists, nothing erased.
-        audit = AuditLog.objects.filter(action='application.panel_reassignment').latest('logID')
-        self.assertTrue(audit.metadata['endorsement_invalidated'])
+        audit = AuditLog.objects.filter(action='nomination.roster_changed').latest('logID')
+        self.assertTrue(audit.metadata['transfer'])
         self.assertTrue(DefenseApprovalRecord.objects.filter(
-            application=app, action='adviser_returned',
+            application=app, action='adviser_endorsed', attempt=previous_attempt,
         ).exists())
         self.assertGreaterEqual(
             DefenseApprovalRecord.objects.filter(application=app).count(), approvals_before,
         )
-        # A replacement adviser reviews the new attempt directly.
-        new_assignment = self._assignment(app, 'adviser')
-        self.assertEqual(new_assignment.panelist_id, self.outsider.facultyID)
-        self.assertEqual(new_assignment.response, 'assigned')
+        adviser_assignment.refresh_from_db()
+        self.assertFalse(adviser_assignment.is_active)
+        self.assertEqual(app.nomination.status, 'draft')
         with self.assertRaises(WorkflowError):
-            respond_to_assignment(new_assignment, self.outsider.user, True)
+            respond_to_assignment(adviser_assignment, self.p1.user, True)
 
     def test_only_dean_can_reassign_after_final_approval(self):
         app = self._seeded_app('Final Approval Research')
@@ -248,7 +246,7 @@ class ReassignmentTests(WorkflowTestBase):
         nom.refresh_from_db()
         entry = next(e for e in nom.faculty_roster if e['role'] == 'panel1')
         self.assertEqual(entry['faculty_id'], self.outsider.facultyID)
-        self.assertTrue(AuditLog.objects.filter(action='nomination.reassignment').exists())
+        self.assertTrue(AuditLog.objects.filter(action='nomination.roster_changed').exists())
         # Student group owner can only request.
         before = [dict(e) for e in nom.faculty_roster]
         self.client.force_authenticate(user=self.student)
@@ -284,6 +282,7 @@ class ReassignmentTests(WorkflowTestBase):
 
     def test_duplicate_create_reuses_draft_and_rejects_after_submit(self):
         payload = self._nomination_payload('Duplicate Draft Research')
+        self.make_nomination(payload['research_title'], status='draft')
         first, _ = save_nomination(self.student, payload)
         second, created_second = save_nomination(self.student, payload)
         self.assertEqual(first.panelID, second.panelID)
@@ -308,6 +307,7 @@ class ReassignmentTests(WorkflowTestBase):
 
     def test_rejected_nomination_resubmits_as_revision(self):
         payload = self._nomination_payload('Rejected Resubmit Research')
+        self.make_nomination(payload['research_title'], status='draft')
         nom, _ = save_nomination(self.student, payload, submit=True)
         nom = adviser_review_nomination(nom, self.p1.user, 'rejected', comments='Fix the panel.')
         self.assertEqual(nom.status, 'rejected')

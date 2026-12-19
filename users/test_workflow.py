@@ -761,6 +761,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
     def create_nomination(self, title, submit=True, **extra):
         self.client.force_authenticate(user=self.student)
         payload = self.nomination_payload(title, submit=submit, **extra)
+        self.make_nomination(title, status='draft', roster=payload.pop('faculty_roster'))
         response = self.client.post('/api/panel-nominations/', payload, format='json')
         self.assertEqual(response.status_code, 201, _body(response))
         return _body(response)
@@ -1142,7 +1143,8 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         )
         self.assertEqual(patched.status_code, 200, _body(patched))
         self.assertEqual(len(_body(patched)['proponents']), 3)
-        self.assertEqual(len(_body(patched)['faculty_roster']), 5)
+        # Student edits can trim proponents, never the authorized roster.
+        self.assertEqual(len(_body(patched)['faculty_roster']), 6)
 
     def test_approved_roster_is_carried_into_defenses_and_frozen_in_history(self):
         title = 'Roster Snapshot Research'

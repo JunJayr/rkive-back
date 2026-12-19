@@ -105,6 +105,9 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
             ],
         })
         review_student_registration(self.student, self.adviser_user, 'approved')
+        from .panel_rosters import update_roster
+        update_roster(self.adviser_user, {'student_id': self.student.pk,
+                                         'faculty_roster': self.nomination_payload()['faculty_roster']})
         nom, _ = save_nomination(self.student, self.nomination_payload(), submit=True)
         return nom
 

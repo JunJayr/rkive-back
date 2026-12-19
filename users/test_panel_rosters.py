@@ -1,0 +1,210 @@
+from django.utils import timezone
+
+from .models import ApplicationDefense, AuditLog, Notification, PanelApplication, PanelRegistration
+from .test_workflow import WorkflowTestBase, _body
+from .workflow_services import (
+    adviser_review_nomination, department_head_review_nomination, seed_assignments_from_roster,
+    student_registration_gate,
+)
+
+
+class PanelRosterTests(WorkflowTestBase):
+    def setUp(self):
+        super().setUp()
+        self.student.registration_adviser = self.p1
+        self.student.registration_reviewed_by = self.p1.user
+        self.student.registration_status = 'approved'
+        self.student.registration_legacy_exempt = False
+        self.student.save()
+        self.entries = [{'role': role, 'faculty_id': faculty.pk} for role, faculty in (
+            ('adviser', self.p1), ('panel_chair', self.p2), ('panel1', self.p3), ('panel2', self.p4))]
+
+    def manage(self, actor, nom=None, entries=None, **extra):
+        self.client.force_authenticate(user=actor)
+        return self.client.put('/api/panel/rosters/', {
+            'student_id': self.student.pk, 'nomination_id': nom.pk if nom else None,
+            'faculty_roster': entries if entries is not None else self.entries, **extra,
+        }, format='json')
+
+    def test_permissions_registration_only_group_and_transfer(self):
+        self.client.force_authenticate(user=self.p1.user)
+        groups = _body(self.client.get('/api/panel/rosters/'))
+        self.assertEqual([g['student_id'] for g in groups], [self.student.pk])
+        for actor in (self.student, self.other_head, self.p2.user, self.admin):
+            self.assertEqual(self.manage(actor).status_code, 403)
+        self.assertEqual(self.manage(self.p1.user, entries=self.entries[:3]).status_code, 400)
+        self.assertEqual(self.manage(self.p1.user, entries=self.entries + [
+            {'role': 'panel3', 'faculty_id': self.p2.pk}]).status_code, 400)
+        PanelRegistration.objects.filter(user=self.p5.user).update(status='rejected')
+        self.assertEqual(self.manage(self.p1.user, entries=self.entries + [
+            {'role': 'panel3', 'faculty_id': self.p5.pk}]).status_code, 400)
+        self.entries.append({'role': 'panel3', 'faculty_id': self.outsider.pk})
+        response = self.manage(self.p1.user)
+        self.assertEqual(response.status_code, 200, _body(response))
+        nom = PanelApplication.objects.get(user=self.student)
+        self.assertEqual(nom.panel3_id, self.outsider.pk)
+        self.assertTrue(Notification.objects.filter(recipient=self.student, title='Panel roster updated').exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.outsider.user, title='Panel roster updated').exists())
+        transfer = [{'role': 'adviser', 'faculty_id': self.outsider.pk}, *self.entries[1:4]]
+        self.assertEqual(self.manage(self.p1.user, nom, transfer, reason='Move').status_code, 403)
+        self.assertEqual(self.manage(self.head, nom, transfer).status_code, 400)
+        self.assertEqual(self.manage(self.head, nom, transfer, reason='Move').status_code, 200)
+        self.assertEqual(self.manage(self.p1.user, nom).status_code, 403)
+        self.assertEqual(_body(self.client.get('/api/panel/rosters/')), [])
+        self.assertEqual(self.manage(self.outsider.user, nom, transfer).status_code, 200)
+        self.client.force_authenticate(user=self.p1.user)
+        self.assertEqual(self.client.post(f'/api/panel-nominations/{nom.pk}/replace/', {
+            'role': 'panel1', 'faculty_id': self.p4.pk, 'reason': 'Former adviser',
+        }, format='json').status_code, 403)
+        self.student.refresh_from_db()
+        self.assertTrue(student_registration_gate(self.student)[0])
+        self.assertEqual(self.student.registration_reviewed_by_id, self.p1.user_id)
+
+    def test_student_cannot_choose_faculty_or_submit_incomplete_roster(self):
+        self.client.force_authenticate(user=self.student)
+        data = {'research_title': 'Student title', 'proponents': [{'name': 'Student'}],
+                'faculty_roster': self.entries, 'adviser': self.outsider.pk}
+        response = self.client.post('/api/panel-nominations/', data, format='json')
+        self.assertEqual(response.status_code, 201, _body(response))
+        nom = PanelApplication.objects.get(user=self.student)
+        self.assertEqual(nom.adviser_id, self.p1.pk)
+        self.assertIsNone(nom.panel1_id)
+        url = f'/api/panel-nominations/{nom.pk}/'
+        self.assertEqual(self.client.post(url + 'submit/', {}, format='json').status_code, 400)
+        self.assertEqual(self.manage(self.p1.user, nom).status_code, 200)
+        self.client.force_authenticate(user=self.student)
+        response = self.client.patch(url, {'faculty_roster': [], 'panel_chair': self.outsider.pk}, format='json')
+        self.assertEqual(response.status_code, 200)
+        nom.refresh_from_db()
+        self.assertEqual(nom.panel_chair_id, self.p2.pk)
+        self.assertEqual(nom.research_title, 'Student title')
+        self.assertEqual(self.client.post(url + 'submit/', {}, format='json').status_code, 200)
+
+    def test_adviser_created_blank_draft_is_reused_by_student(self):
+        response = self.manage(self.p1.user)
+        self.assertEqual(response.status_code, 200, _body(response))
+        nomination_id = _body(response)['nomination_id']
+        self.assertEqual(_body(response)['research_title'], '')
+        self.assertEqual(self.manage(self.p1.user, PanelApplication.objects.get(pk=nomination_id),
+                                     attempt=99, reason='stale').status_code, 409)
+        self.client.force_authenticate(user=self.student)
+        response = self.client.post('/api/panel-nominations/', {
+            'research_title': 'Student supplied title', 'lead_researcher': 'Juan Dela Cruz',
+            'lead_contactno': '09171234567',
+            'proponents': [{'name': 'Juan Dela Cruz'}, {'name': 'Maria Santos'}],
+            'faculty_roster': [{'role': 'adviser', 'faculty_id': self.outsider.pk}],
+            'adviser': self.outsider.pk,
+        }, format='json')
+        self.assertEqual(response.status_code, 201, _body(response))
+        nom = PanelApplication.objects.get(user=self.student)
+        self.assertEqual(nom.pk, nomination_id)
+        self.assertEqual(PanelApplication.objects.filter(user=self.student).count(), 1)
+        self.assertEqual(nom.research_title, 'Student supplied title')
+        self.assertEqual(nom.adviser_id, self.p1.pk)
+        self.assertEqual(nom.panel2_id, self.p4.pk)
+        self.assertEqual(nom.lead_researcher, 'Juan Dela Cruz')
+        self.assertEqual(nom.form_data.get('lead_contactno'), '09171234567')
+        self.assertEqual(self.client.post(f'/api/panel-nominations/{nom.pk}/submit/').status_code, 200)
+
+    def test_pending_registration_student_appears_in_roster_groups(self):
+        from django.contrib.auth.hashers import make_password
+
+        from .models import PendingRegistration
+        from .workflow_services import review_pending_registration
+
+        pending = PendingRegistration.objects.create(
+            kind='student', first_name='New', last_name='Student', email='new.student@example.com',
+            password_hash=make_password('pass12345'), department=self.head.department,
+            adviser=self.p1, status='submitted', submitted_at=timezone.now(),
+            proponents=[{'name': 'New Student', 'email': 'new.student@example.com', 'is_lead': True}],
+        )
+        review_pending_registration(pending, self.p1.user, 'approved')
+        pending.refresh_from_db()
+        student = pending.created_user
+        self.client.force_authenticate(user=self.p1.user)
+        groups = _body(self.client.get('/api/panel/rosters/'))
+        self.assertIn(student.pk, [group['student_id'] for group in groups])
+        group = next(group for group in groups if group['student_id'] == student.pk)
+        self.assertEqual(group['nomination_id'], None)
+        self.assertEqual([entry['role'] for entry in group['faculty_roster']], ['adviser'])
+
+    def test_prefill_across_renamed_stages_preserves_drafts(self):
+        nom = self.make_nomination('Original', status='submitted')
+        nom.form_data = {'lead_contactno': '09123456789', 'place_defense': 'Never copy'}
+        nom.save()
+        adviser_review_nomination(nom, self.p1.user, 'approved')
+        concept = nom.defenses.get()
+        self.assertEqual(concept.lead_contactno, '09123456789')
+        self.assertEqual(concept.proponents[1]['email'], 'maria@example.com')
+        self.assertFalse(concept.place_defense)
+        self.accept_all(concept)
+        department_head_review_nomination(nom, self.head, 'approved')
+        self.client.force_authenticate(user=self.student)
+        previous = concept
+        for stage in ('proposal', 'final'):
+            previous.research_title = 'Approved before ' + stage
+            previous.lead_contactno = '09876543210'
+            previous.proponents = [{'name': stage, 'email': stage + '@example.com'}]
+            previous.status = 'approved'
+            previous.approved_at = timezone.now()
+            previous.pdf_file = 'old.pdf'
+            previous.datetime_defense = '2026-12-21T09:00'
+            previous.place_defense = 'Old venue'
+            previous.documenter = 'Old documenter'
+            previous.save()
+            stages = _body(self.client.get('/api/workflow/status/'))['stages']
+            prefill = next(item for item in stages if item['key'] == stage)['prefill']
+            self.assertEqual(prefill['research_title'], previous.research_title)
+            payload = {'stage': stage, 'nomination_id': nom.pk,
+                       'research_title': '', 'lead_contactno': '', 'proponents': []}
+            response = self.client.post('/api/applications/', payload, format='json')
+            self.assertEqual(response.status_code, 201, _body(response))
+            draft = ApplicationDefense.objects.get(pk=_body(response)['application_id'])
+            self.assertEqual(draft.proponents[0]['email'], stage + '@example.com')
+            self.assertEqual(draft.lead_contactno, previous.lead_contactno)
+            self.assertEqual(draft.status, 'draft')
+            self.assertFalse(any((draft.approved_at, draft.place_defense, draft.datetime_defense,
+                                  draft.pdf_file, draft.documenter, draft.adviser_endorsed_at)))
+            self.assertFalse(draft.panel_approvals.exists())
+            self.assertEqual(self.client.patch(f'/api/applications/{draft.pk}/', {
+                'research_title': 'Edited', 'lead_contactno': '', 'faculty_roster': [],
+            }, format='json').status_code, 200)
+            self.assertEqual(self.client.post('/api/applications/', payload, format='json').status_code, 201)
+            draft.refresh_from_db()
+            previous.refresh_from_db()
+            self.assertEqual(draft.research_title, 'Edited')
+            self.assertEqual(draft.lead_contactno, '')
+            self.assertEqual(draft.adviser_id, self.p1.pk)
+            self.assertEqual(previous.research_title, 'Approved before ' + stage)
+            previous = draft
+
+    def test_roster_reapproval_reuses_unfinished_stage_only(self):
+        nom = self.make_nomination('History')
+        concept = ApplicationDefense.objects.create(user=self.student, nomination=nom, defense_type='concept',
+            research_title='Concept', status='approved', faculty_roster=nom.faculty_roster, pdf_file='original.pdf',
+            final_approval_signature='original.png', approved_at=timezone.now())
+        proposal = ApplicationDefense.objects.create(user=self.student, nomination=nom, defense_type='proposal',
+            research_title='Student edit', status='draft', faculty_roster=nom.faculty_roster, adviser=self.p1)
+        seed_assignments_from_roster(proposal, nom.faculty_roster)
+        self.assertEqual(self.manage(self.p1.user, nom).status_code, 400)
+        response = self.manage(self.p1.user, nom, reason='Smaller panel')
+        self.assertEqual(response.status_code, 200, _body(response))
+        nom.refresh_from_db()
+        proposal.refresh_from_db()
+        self.assertEqual(nom.status, 'draft')
+        self.assertEqual(proposal.research_title, 'Student edit')
+        self.assertEqual(len(proposal.faculty_roster), 4)
+        self.assertFalse(proposal.panel_assignments.filter(is_active=True).exists())
+        self.assertTrue(AuditLog.objects.filter(action='nomination.roster_changed', metadata__reason='Smaller panel').exists())
+        self.client.force_authenticate(user=self.student)
+        self.assertEqual(self.client.post(f'/api/panel-nominations/{nom.pk}/submit/').status_code, 200)
+        adviser_review_nomination(nom, self.p1.user, 'approved')
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.research_title, 'Student edit')
+        self.assertEqual(proposal.panel_assignments.filter(is_active=True, response='pending').count(), 3)
+        self.accept_all(proposal)
+        department_head_review_nomination(nom, self.head, 'approved')
+        concept.refresh_from_db()
+        self.assertEqual(nom.defenses.count(), 2)
+        self.assertEqual((concept.status, concept.current_attempt, len(concept.faculty_roster)), ('approved', 1, 5))
+        self.assertEqual((concept.pdf_file.name, concept.final_approval_signature.name), ('original.pdf', 'original.png'))

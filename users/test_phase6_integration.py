@@ -149,6 +149,10 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
 
     def make_approved_application_service(self, student, title, stage='concept'):
         """Drive one application to Dean approval through the services."""
+        from .panel_rosters import update_roster
+        draft, _ = save_nomination(student, {'research_title': title})
+        update_roster(self.adviser_user, {'student_id': student.pk, 'nomination_id': draft.pk,
+                                          'faculty_roster': self.nomination_roster()})
         nom, _ = save_nomination(student, {
             'department': self.dept, 'research_title': title,
             'lead_researcher': 'Stu Dent', 'lead_contactno': '0917',
@@ -223,7 +227,10 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'approved')
 
-        # 4. Student submits panel nomination.
+        # 4. Adviser assigns faculty, then the student submits the nomination.
+        res = c.put('/api/panel/rosters/', {'student_id': student.pk,
+                    'faculty_roster': self.nomination_roster()}, format='json')
+        self.assertEqual(res.status_code, 200, body(res))
         student.refresh_from_db()  # force_authenticate uses this instance
         self.auth(student)
         res = c.post('/api/panel-nominations/', {
@@ -493,6 +500,8 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # to exercise the post-endorsement change path.
         student2 = self.make_student('change2@example.com')
         self.approve_student_registration_service(student2)
+        from .panel_rosters import update_roster
+        update_roster(self.adviser_user, {'student_id': student2.pk, 'faculty_roster': self.nomination_roster()})
         nom, _ = save_nomination(student2, {
             'department': self.dept, 'research_title': 'Change Study 2',
             'lead_researcher': 'Stu Dent',

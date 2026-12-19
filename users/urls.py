@@ -119,7 +119,7 @@ from .workflow_views import (
     PanelRegistrationView,
     PanelRegistrationSignatureView,
     PanelRegistrationReviewView,
-    WorkflowStatusView,
+    WorkflowStatusView, PanelRosterView,
 )
 
 router = DefaultRouter()
@@ -245,6 +245,7 @@ urlpatterns = [
     path('panel/schedule/', PanelScheduleView.as_view()),
     path('panel/my-groups/', MyGroupsView.as_view()),
     path('panel/students/', PanelStudentsView.as_view()),
+    path('panel/rosters/', PanelRosterView.as_view()),
     path('panel/students/<int:application_id>/', PanelStudentDetailView.as_view()),
     path('panel/assignments/', PanelAssignmentsView.as_view()),
     path('panel/evaluations/', PanelEvaluationsView.as_view()),

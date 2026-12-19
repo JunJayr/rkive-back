@@ -329,6 +329,16 @@ class ReviewQueueTests(WorkflowTestBase):
         self.assertEqual(self.counts(self.p1)['proposal'], 0)
         self.assertEqual(PanelAssignment.objects.get(pk=historical.pk).responded_at, historical.responded_at)
 
+    def replace_declined(self, nom, member, replacement):
+        nom.refresh_from_db()
+        roster = [{**row, 'faculty_id': replacement.pk} if row['faculty_id'] == member.panelist_id
+                  else row for row in nom.faculty_roster]
+        self.client.force_authenticate(user=self.p1.user)
+        response = self.client.put('/api/panel/rosters/', {'nomination_id': nom.pk, 'student_id': nom.user_id,
+            'faculty_roster': roster, 'reason': 'Panelist declined'}, format='json')
+        self.assertEqual(response.status_code, 200, _body(response))
+        self.assertEqual(_body(response)['status'], 'draft')
+
     def test_late_member_decline_during_reendorsement(self):
         nom = self.make_nomination('Late decline', status='submitted')
         url = f'/api/panel-nominations/{nom.pk}/'
@@ -346,10 +356,9 @@ class ReviewQueueTests(WorkflowTestBase):
             member = app.panel_assignments.get(position=position, is_active=True)
             pending = app.panel_assignments.get(position='panel3', is_active=True)
             self.assertEqual(self.respond(member, False, 'Conflict').status_code, 200)
+            self.replace_declined(nom, member, replacement)
             self.client.force_authenticate(user=self.student)
-            response = self.client.post(url + 'submit/', {
-                'replacements': {str(member.pk): replacement.pk},
-            }, format='json')
+            response = self.client.post(url + 'submit/', {}, format='json')
             self.assertEqual(response.status_code, 200, _body(response))
             self.assertNotEqual(self.respond(pending, False, 'Late').status_code, 200)
             self.assertFalse(app.panel_assignments.filter(is_active=True).exists())
@@ -383,10 +392,11 @@ class ReviewQueueTests(WorkflowTestBase):
             self.assertEqual(nom.status, 'replacement_required')
             choices = {str(chair.pk): replacement.pk}
             self.assertEqual(post(self.other_student, 'submit', replacements=choices).status_code, 403)
-            self.assertEqual(post(self.student, 'submit', replacements={str(accepted.pk): replacement.pk}).status_code, 400)
-            self.assertEqual(post(self.student, 'submit', replacements={str(chair.pk): accepted.panelist_id}).status_code, 400)
+            self.assertEqual(post(self.student, 'submit', replacements=choices).status_code, 403)
+            self.assertTrue(Notification.objects.filter(recipient=self.p1.user, title='Panel replacement needed').exists())
             self.assertEqual(post(self.head, 'department-head-review', decision='approved').status_code, 400)
-            result = post(self.student, 'submit', replacements=choices)
+            self.replace_declined(nom, chair, replacement)
+            result = post(self.student, 'submit')
             self.assertEqual(result.status_code, 200, _body(result))
             self.assertEqual(_body(result)['attempt'], attempt)
             self.assertEqual(_body(result)['status'], 'submitted')

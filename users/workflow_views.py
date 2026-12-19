@@ -13,6 +13,7 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from .panel_rosters import roster_groups, update_roster
 
 from .models import (
     ApplicationDefense, AuditLog, DefenseApprovalRecord, DefenseEndorsement, DefenseSchedule, Department, Faculty,
@@ -33,7 +34,7 @@ from .workflow_services import (
     department_head_recommend_application, department_head_review_nomination,
     find_schedule_conflicts,
     approved_stages, is_department_head, is_group_member, is_nomination_adviser,
-    latest_nomination,
+    latest_nomination, defense_prefill,
     nomination_blockers, nomination_for_application, nomination_roster,
     nomination_status_reason, normalize_proponents, notify, panelist_schedules,
     propose_schedule,
@@ -42,7 +43,7 @@ from .workflow_services import (
     request_assignment_change,
     render_signed_form, respond_to_assignment, revise_application,
     review_panel_registration, review_student_registration, signed_download_gate,
-    revise_nomination, resubmit_replacements, save_nomination, seed_assignments_from_roster,
+    revise_nomination, save_nomination, seed_assignments_from_roster,
     serialize_application, serialize_assignment, serialize_nomination,
     serialize_panel_registration, serialize_schedule, serialize_student_registration,
     set_nomination_decision, stage_of, stage_gate,
@@ -123,31 +124,16 @@ def _sync_proponents(app, proponents):
 
 
 def _apply_application_fields(app, data, actor=None):
-    """Apply form values without letting the client substitute faculty.
-
-    Once a group has an approved nomination, the server-resolved roster always
-    wins. Legacy records without a nomination keep their original behavior.
-    """
-    nomination = (
-        nomination_for_application(app, approved_only=True)
-        if app.pk else latest_nomination(
-            getattr(app, 'user', None), data.get('research_title'), approved_only=True
-        )
-    )
-    roster = nomination_roster(nomination) if nomination else []
+    """Only the staff-managed roster may populate faculty fields."""
+    nomination = nomination_for_application(app, approved_only=True)
+    roster = app.faculty_roster or nomination_roster(nomination)
     if roster:
         return apply_application_data(app, data, roster, nomination)
     for field in APPLICATION_FIELDS:
         if field in data:
             setattr(app, field, data.get(field) or '')
-    for field in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'):
-        if field in data:
-            value = data.get(field)
-            setattr(app, f'{field}_id', int(value) if str(value or '').isdigit() else None)
     if 'proponents' in data:
         _sync_proponents(app, _normalize_proponents(data.get('proponents')))
-    if 'form_data' in data and isinstance(data.get('form_data'), dict):
-        app.form_data = data['form_data']
     return app
 
 
@@ -220,6 +206,7 @@ class ApplicationListCreateView(APIView):
                 })
         return Response(rows)
 
+    @transaction.atomic
     def post(self, request):
         data = request.data
         stage = (data.get('stage') or data.get('defense_type') or 'concept').strip().lower()
@@ -230,9 +217,21 @@ class ApplicationListCreateView(APIView):
             ensure_student_registration_approved(request.user)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
+        if get_account_type(request.user) != 'student':
+            return _error('Only students may create defense drafts.', 403)
+        UserAccount.objects.select_for_update().get(pk=request.user.pk)
         title = (data.get('research_title') or '').strip()
+        if data.get('nomination_id'):
+            nomination = PanelApplication.objects.filter(user=request.user, status='approved',
+                pk=data['nomination_id']).first() if str(data['nomination_id']).isdigit() else None
+            if not nomination:
+                return _error('An approved nomination for your group is required.', 403)
+        else:
+            nomination = latest_nomination(request.user, title, approved_only=True)
+        defaults = defense_prefill(nomination, stage)
+        title = title or defaults.get('research_title', '')
         app = ApplicationDefense(
-            user=request.user, defense_type=stage, status='draft',
+            user=request.user, nomination=nomination, defense_type=stage, status='draft',
             department=(data.get('department') or '').strip(),
             research_title=title,
         )
@@ -246,17 +245,38 @@ class ApplicationListCreateView(APIView):
         # A submitted nomination seeds the first defense draft so panel
         # invitations can go out early. Reuse that draft when the student opens
         # the form instead of creating a duplicate row.
-        existing = ApplicationDefense.objects.filter(
-            user=request.user, defense_type=stage, status='draft',
-            research_title__iexact=title,
+        group = Q(nomination=None, research_title__iexact=title)
+        if nomination:
+            group = Q(nomination=nomination) | Q(nomination=None, research_title__iexact=nomination.research_title)
+        existing = ApplicationDefense.objects.select_for_update().filter(
+            group, user=request.user, defense_type=stage,
         ).order_by('-applicationID').first()
         if existing is not None:
+            if existing.status != 'draft':
+                return _error('This defense has already been submitted. Open its existing record.', 409)
             app = existing
-        _apply_application_fields(app, data, request.user)
+            if nomination and not app.nomination_id:
+                app.nomination = nomination
+            incoming = {
+                key: value for key, value in data.items()
+                if (normalize_proponents(value) if key == 'proponents' else str(value or '').strip())
+            }
+            _apply_application_fields(app, incoming, request.user)
+        else:
+            merged = dict(data)
+            for key, value in defaults.items():
+                current = merged.get(key)
+                if key == 'proponents':
+                    if not normalize_proponents(current):
+                        merged[key] = value
+                elif not str(current or '').strip():
+                    merged[key] = value
+            _apply_application_fields(app, merged, request.user)
         app.save()
         nomination = nomination_for_application(app, approved_only=True)
         if nomination:
-            seed_assignments_from_roster(app, nomination_roster(nomination), request.user)
+            seed_assignments_from_roster(app, app.faculty_roster, request.user)
+            app.group_members.add(*nomination.group_members.all())
         member_ids = data.get('group_member_ids') or []
         if isinstance(member_ids, (int, str)):
             member_ids = [member_ids]
@@ -291,8 +311,9 @@ class ApplicationDetailView(APIView):
             return _error('You do not have access to this application.', 403)
         return Response(serialize_application(app, request.user))
 
+    @transaction.atomic
     def patch(self, request, application_id):
-        app = self._get(application_id)
+        app = get_object_or_404(ApplicationDefense.objects.select_for_update(), pk=application_id)
         if not can_edit_application(request.user, app):
             return _error('You may not edit this application in its current state.', 403)
         _apply_application_fields(app, request.data, request.user)
@@ -399,6 +420,22 @@ def _nomination_queue(nominations, user, role):
     return with_review_history(rows, user, PanelApplication, 'nomination_id', f'nomination.{role}_')
 
 
+class PanelRosterView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            return Response(roster_groups(request.user))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
+    def put(self, request):
+        try:
+            return Response(update_roster(request.user, request.data))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
+
 class PanelNominationListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -488,13 +525,7 @@ class PanelNominationSubmitView(APIView):
             return _error('Only a member of the research group may submit this nomination.', 403,
                           code='forbidden')
         if 'replacements' in request.data:
-            if set(request.data) != {'replacements'}:
-                return _error('Only declined positions may be changed.', 400)
-            try:
-                nomination = resubmit_replacements(nomination, request.user, request.data['replacements'])
-            except WorkflowError as exc:
-                return _workflow_error_response(exc, request)
-            return Response(serialize_nomination(nomination, request.user))
+            return _error('Only your adviser or Department Head may select replacements.', 403)
         if nomination.status in ('submitted', 'pending', 'approved'):
             payload = serialize_nomination(nomination, request.user)
             payload['already_submitted'] = True
@@ -901,7 +932,7 @@ class PanelAssignmentView(APIView):
         try:
             assignment = assign_panelist(
                 app, faculty, position, request.user,
-                replace_assignment=replace_id, correction=correction,
+                replace_assignment=replace_id, correction=correction, reason=request.data.get('reason') or '',
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
@@ -1790,7 +1821,7 @@ class WorkflowStatusView(APIView):
         apps = list(ApplicationDefense.objects.filter(user=request.user))
         nomination = latest_nomination(request.user, None)
         nomination = sync_nomination_approval_from_invitations(nomination)
-        probe = ApplicationDefense(user=request.user, research_title='')
+        probe = ApplicationDefense(user=request.user, nomination=nomination, research_title='')
         done = approved_stages(request.user, probe)
         for item in get_workflow_config()['defense_stages']:
             key = item['key']
@@ -1804,7 +1835,9 @@ class WorkflowStatusView(APIView):
                 missing = [] if available else ['student_registration']
                 reason = gate_message if not available else nomination_status_reason(nomination)
             else:
-                stage_apps = [a for a in apps if stage_of(a) == key]
+                stage_apps = [a for a in apps if stage_of(a) == key and (not nomination
+                              or a.nomination_id == nomination.pk or (not a.nomination_id
+                              and a.research_title == nomination.research_title))]
                 latest = max(stage_apps, key=lambda a: (a.created_at, a.applicationID)) if stage_apps else None
                 probe.defense_type = key
                 probe.research_title = latest.research_title if latest else ''
@@ -1825,6 +1858,8 @@ class WorkflowStatusView(APIView):
                 'reason': reason if not available else '',
                 'application_id': getattr(latest, 'applicationID', None),
                 'nomination_id': getattr(latest, 'panelID', None),
+                'prefill': defense_prefill(nomination, key) if available and not latest
+                           and nomination and nomination.status == 'approved' else None,
             })
         return Response({
             'stages': stages,
