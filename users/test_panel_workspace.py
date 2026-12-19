@@ -132,6 +132,38 @@ class PanelWorkspaceTests(TestCase):
         return body(res)
 
     # -- assigned students -----------------------------------------------------
+    def test_group_progression_and_dashboard_counts(self):
+        self.auth(self.adviser_user)
+        student = UserAccount.objects.create_user(
+            email='new@example.com', first_name='New', last_name='Leader', account_type='student',
+            is_student=True, is_active=True, registration_adviser=self.adviser,
+            registration_status='approved', registration_reviewed_by=self.adviser_user,
+        )
+        row = self.students('?status=awaiting_submission')['results'][0]
+        self.assertEqual(row['id'], f'group-{student.pk}-new')
+        self.assertEqual(row['stage'], 'panel_nomination')
+        split = self.students('?tab=students&page_size=1')
+        self.assertEqual(split['initial_groups'], [row])
+        self.assertEqual(split['count'], 1)
+        self.assertEqual(split['results'][0]['id'], self.app1.pk)
+        self.assertEqual(self.students()['stats']['active_advisees'], 2)
+        self.assertTrue(any(g['student_id'] == student.pk for g in body(self.client.get('/api/panel/rosters/'))))
+        for stage in ('concept', 'proposal', 'final'):
+            latest = ApplicationDefense.objects.create(
+                user=student, adviser=self.adviser, defense_type=stage, status='approved',
+                research_title='Group Project', lead_researcher='New Leader', department=DEPT,
+            )
+        data = self.students('?q=Group%20Project')
+        self.assertEqual(data['count'], 1)
+        self.assertEqual(data['results'][0]['id'], latest.pk)
+        self.assertEqual(data['stats']['active_advisees'], 1)
+        self.assertEqual(self.students('?role=adviser&status=active')['count'], 1)
+        history = body(self.client.get(f'/api/panel/students/{latest.pk}/'))['defense_history']
+        self.assertEqual(len(history), 3)
+        self.auth(self.p1_user)
+        self.assertEqual(self.students()['stats']['panel_assignments'], 2)
+        self.assertEqual(self.students('?q=Group%20Project')['count'], 0)
+
     def test_students_scoped_to_adviser_and_accepted_panelists(self):
         self.auth(self.adviser_user)
         data = self.students()
@@ -162,6 +194,7 @@ class PanelWorkspaceTests(TestCase):
         self.auth(self.p1_user)
         # Search by title, lead email, and student number.
         self.assertEqual(len(self.students('?q=alpha')['results']), 1)
+        self.assertEqual(len(self.students('?q=Peer%20One')['results']), 1)
         self.assertEqual(len(self.students('?q=student2@example.com')['results']), 1)
         self.assertEqual(len(self.students('?q=2024-001')['results']), 1)
         # Filters.

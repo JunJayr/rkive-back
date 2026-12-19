@@ -553,7 +553,7 @@ def paginate_queryset(queryset, page, page_size, default_size=12, max_size=50):
         page_size = default_size
     page_size = min(max(page_size, 1), max_size)
 
-    total = queryset.count()
+    total = len(queryset) if isinstance(queryset, list) else queryset.count()
     start = (page - 1) * page_size
     end = start + page_size
     items = list(queryset[start:end])

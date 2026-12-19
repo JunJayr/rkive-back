@@ -38,6 +38,10 @@ def _group(student, nomination, authority):
             panel_assignments__is_active=True, panel_assignments__response='declined',
         ).values_list('panel_assignments__panelist_id', flat=True))
     return {
+        'proponents': normalize_proponents(nomination.proponents) if nomination and nomination.proponents else
+            list(student.registration_proponents.values('name', 'email', 'student_number', 'is_lead')),
+        'lead_researcher': (nomination and nomination.lead_researcher) or next(
+            (p.name for p in student.registration_proponents.all() if p.is_lead), full_name(student)),
         'student_id': student.pk, 'student': full_name(student) or student.email,
         'department': student.registration_department or student.department or (nomination and nomination.department) or '',
         'nomination_id': nomination.pk if nomination else None,
@@ -50,14 +54,18 @@ def _group(student, nomination, authority):
     }
 
 
-def roster_groups(actor):
+def roster_groups(actor, student_id=None):
     if not has_any_role(actor, 'department_head', 'panel') or not actor.is_active:
         raise WorkflowError('Only assigned advisers and Department Heads may manage rosters.', 'forbidden')
     students = UserAccount.objects.filter(
         Q(registration_status='approved') | Q(registration_legacy_exempt=True),
         is_active=True, account_type='student',
-    ).order_by('last_name', 'pk')
-    if has_role(actor, 'panel') and not has_role(actor, 'department_head'):
+    ).prefetch_related('registration_proponents').order_by('last_name', 'pk')
+    if student_id is not None:
+        if not student_id.isdecimal() or len(student_id) > 18 or not has_role(actor, 'panel'):
+            return []
+        students = students.filter(pk=student_id)
+    if student_id is not None or (has_role(actor, 'panel') and not has_role(actor, 'department_head')):
         faculty = get_faculty_profile(actor)
         if not faculty:
             return []
@@ -70,6 +78,10 @@ def roster_groups(actor):
         nominations = list(PanelApplication.objects.filter(user=student).order_by('-pk'))
         for nomination in nominations or [None]:
             role = _authority(actor, student, nomination)
+            if student_id is not None:
+                if ((nomination and nomination.adviser_id) or student.registration_adviser_id) != faculty.pk:
+                    continue
+                role = 'adviser'
             if role and not (nomination and nomination.defenses.filter(defense_type='final', status='approved').exists()):
                 result.append(_group(student, nomination, role))
     return result

@@ -366,6 +366,25 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertTrue(any(c['venue_conflict'] for c in direct))
 
     # -- reschedule -----------------------------------------------------------
+    def test_venue_only_change_keeps_nomination_and_roster_for_each_stage(self):
+        for index, stage in enumerate(('concept', 'proposal', 'final')):
+            with self.subTest(stage=stage):
+                app = self.ready_app(f'Venue change {stage}', stage=stage)
+                day = f'2027-02-0{index + 1}'
+                response = self.endorse(app, date=day)
+                self.assertEqual(response.status_code, 200, _body(response))
+                nomination = app.nomination
+                before = (nomination.current_attempt, nomination.status, nomination.faculty_roster)
+                assignments = list(app.panel_assignments.values_list('pk', 'response', 'is_active'))
+                response = self.reschedule(app, date=day, venue_or_link='Auditorium')
+                self.assertEqual(response.status_code, 200, _body(response))
+                detail = _body(self.client.get(f'/api/panel/students/{app.pk}/'))
+                self.assertEqual(detail['application']['schedule']['venue_or_link'], 'Auditorium')
+                self.assertEqual(len(detail['defense_history'][0]['schedule_history']), 2)
+                nomination.refresh_from_db()
+                self.assertEqual((nomination.current_attempt, nomination.status, nomination.faculty_roster), before)
+                self.assertEqual(list(app.panel_assignments.values_list('pk', 'response', 'is_active')), assignments)
+
     def test_reschedule_authorization_reason_history_and_notifications(self):
         app = self.ready_app('Reschedule Research')
         self.assertEqual(self.endorse(app).status_code, 200)
@@ -523,6 +542,15 @@ class DefenseSchedulingTests(WorkflowTestBase):
             self.assertEqual(by_id['schedule_id'], created[app.pk].scheduleID)
 
         # Advancing the attempt switches to the new attempt's schedule only.
+        for actor, editable in ((self.p1.user, True), (self.p2.user, False)):
+            self.client.force_authenticate(user=actor)
+            for app, day, venue, label in plans:
+                group = _body(self.client.get(f'/api/panel/students/{app.pk}/'))
+                active = group['application']['schedule']
+                self.assertEqual(active['schedule_id'], created[app.pk].pk)
+                self.assertEqual(active['can_reschedule'], editable)
+                self.assertEqual(len(group['defense_history'][0]['schedule_history']), 1)
+        self.client.force_authenticate(user=self.student)
         final.status = 'submitted'
         final.current_attempt += 1
         final.save(update_fields=['status', 'current_attempt'])
@@ -562,6 +590,9 @@ class DefenseSchedulingTests(WorkflowTestBase):
 
         sid = _body(resched)['schedule_id']
         self.assertFalse(_body(resched)['published'])
+        self.assertTrue(Notification.objects.filter(
+            recipient=self.dean, link=f'/faculty/all-applications?id={app.pk}', metadata__schedule_id=sid,
+        ).exists())
         self.assertEqual(_body(self.client.get('/api/panel/schedule/')), [])
         self.assertEqual(self.client.get(f'/api/applications/{app.pk}/form/').status_code, 409)
         self.client.force_authenticate(self.student)

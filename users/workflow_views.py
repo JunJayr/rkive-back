@@ -428,7 +428,7 @@ class PanelRosterView(APIView):
 
     def get(self, request):
         try:
-            return Response(roster_groups(request.user))
+            return Response(roster_groups(request.user, request.GET.get('student_id')))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
 

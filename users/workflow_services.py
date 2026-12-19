@@ -2012,7 +2012,16 @@ def application_queue_meta(app, user):
         return meta
     role = get_account_type(user) or ''
     faculty = get_faculty_profile(user)
-    if role == 'panel':
+    # A faculty member can also hold a department or dean role. Surface
+    # their assigned task while it is still at the adviser or panel stage.
+    assigned_task = (
+        faculty and has_role(user, 'panel') and not is_admin(user) and (
+            (status in ('submitted', 'pending') and _can_act_as_adviser_for_app(user, app))
+            or (status == 'panel_review' and not app.panel_review_completed_at
+                and _my_panelist_assignment(app, faculty))
+        )
+    ) if role != 'panel' else False
+    if role == 'panel' or assigned_task:
         is_adviser = _can_act_as_adviser_for_app(user, app)
         assignment = None
         if faculty:
@@ -2196,12 +2205,7 @@ def review_counts(user):
     )
     nominations = PanelApplication.objects.filter(status__in=('submitted', 'pending')).only('adviser', 'faculty_roster')
     counts['nominations'] = sum(1 for _ in adviser_nominations(nominations, faculty))
-    for stage, source in open_invitations(user).values_list(
-        'application__defense_type', 'source',
-    ):
-        key = 'nominations' if source == 'nomination' else stage
-        if key in counts:
-            counts[key] += 1
+    counts['nominations'] += open_invitations(user).count()
     pending = adviser_applications(ApplicationDefense.objects.all(), faculty).filter(
         status__in=('submitted', 'pending'),
     )
@@ -2750,11 +2754,10 @@ def seed_assignments_from_roster(app, roster, actor=None, *, nomination_invites=
         created.append(assignment)
         faculty = faculty_obj
         if response == 'pending' and faculty and faculty.user and getattr(faculty.user, 'is_active', False):
-            queue = 'nominations' if nomination_invites else stage_of(app)
             notify(faculty.user, 'Panel nomination invitation' if nomination_invites else 'Defense panel assignment',
                    f'You were nominated as {_roster_label(role)} for '
                    f'{app.research_title or "a defense application"}. Please accept or decline.',
-                   'panel_assignment', f'/panel/reviews?queue={queue}',
+                   'panel_assignment', '/panel/reviews?queue=nominations',
                    {'assignment_id': assignment.assignmentID, 'application_id': app.applicationID})
     return created
 
@@ -3228,7 +3231,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             link_user, 'Defense panel assignment',
             f'You were assigned as {assignment.get_position_display()} for '
             f'{app.research_title or "a defense application"}. Please accept or decline.',
-            'panel_assignment', '/panel',
+            'panel_assignment', '/panel/reviews?queue=nominations',
             {'assignment_id': assignment.assignmentID, 'application_id': app.applicationID},
         )
     elif position == 'adviser' and not changed_after_endorsement and app.status in ('submitted', 'pending'):
@@ -4099,7 +4102,7 @@ def _my_panelist_assignment(app, faculty):
 
 
 def _panel_role(app, faculty):
-    is_adviser = bool(faculty and app.adviser_id == faculty.facultyID)
+    is_adviser = bool(faculty and (app.adviser_id or (app.nomination_id and app.nomination.adviser_id)) == faculty.pk)
     mine = _my_panelist_assignment(app, faculty)
     if is_adviser and mine:
         return 'adviser_and_panelist', 'Adviser & Panelist', mine
@@ -4163,52 +4166,82 @@ def _schedule_map_for(ids):
         scheduleID__in=ids).select_related('application') if schedule_is_published(s)}
 
 
+def _research_group_key(app):
+    # Older applications predate nomination foreign keys.
+    if app.nomination_id:
+        return f'nomination:{app.nomination_id}'
+    if app.user_id:
+        if app.research_title:
+            matches = list(PanelApplication.objects.filter(
+                user_id=app.user_id, research_title__iexact=app.research_title.strip(),
+            ).values_list('pk', flat=True)[:2])
+            if len(matches) == 1:
+                return f'nomination:{matches[0]}'
+        return f'legacy:{app.user_id}:{normalize_title(app.research_title)}'
+    return f'application:{app.pk}'
+
+
+def _registration_rows(faculty):
+    students = UserAccount.objects.filter(
+        is_active=True, account_type='student', registration_adviser=faculty,
+    ).filter(Q(registration_status='approved') | Q(registration_legacy_exempt=True))
+    nominations = PanelApplication.objects.filter(
+        Q(adviser=faculty) | Q(adviser=None, user__in=students),
+        Q(user__registration_status='approved') | Q(user__registration_legacy_exempt=True),
+        user__is_active=True, user__account_type='student',
+    ).exclude(Exists(ApplicationDefense.objects.filter(nomination=OuterRef('pk'))))
+    unassigned = students.exclude(Exists(PanelApplication.objects.filter(user=OuterRef('pk')))).exclude(
+        Exists(ApplicationDefense.objects.filter(user=OuterRef('pk'))))
+    for records in (nominations.select_related('user').prefetch_related('user__registration_proponents'),
+                    unassigned.prefetch_related('registration_proponents')):
+        for record in records:
+            nom = record if isinstance(record, PanelApplication) else None
+            student = nom.user if nom else record
+            if not student_registration_gate(student)[0]:
+                continue
+            people = list(student.registration_proponents.all())
+            lead = next((p for p in people if p.is_lead), None)
+            name = (nom and nom.lead_researcher) or (lead and lead.name) or full_name(student) or student.email
+            department = student.registration_department or student.department or (nom and nom.department) or ''
+            date = nom.created_at if nom else student.registration_approved_at or student.registration_submitted_at
+            yield {
+                'id': f'group-{student.pk}-{nom.pk if nom else "new"}', 'application_id': None,
+                'nomination_id': nom.pk if nom else None, 'research_title': (nom and nom.research_title) or '',
+                'lead_researcher': name, 'department': department, 'stage': 'panel_nomination',
+                'stage_label': 'Panel Nomination', 'status': nom.status if nom and nom.status != 'draft' else 'awaiting_submission',
+                'student': {'user_id': student.pk, 'name': name, 'email': student.email,
+                            'department': department, 'student_number': lead.student_number if lead else ''},
+                'group_members': [p.name for p in people], 'proponent_count': len(people),
+                'my_role': 'adviser', 'my_role_label': 'Adviser', 'position': 'adviser', 'position_label': 'Adviser',
+                'next_defense': None, 'created_at': _queue_iso(date), 'submitted_at': _queue_iso(nom.submitted_at) if nom else None,
+            }
+
+
 def list_panel_students(user, params):
     """Paginated assigned-students listing for the panel workspace."""
     params = params or {}
     faculty = get_faculty_profile(user)
-    if not faculty:
+    if not faculty or not has_role(user, 'panel') or is_admin(user):
         result = _empty_page(params)
-        result['stats'] = {
-            'total_students': 0, 'active_research_groups': 0,
-            'students_with_upcoming_defenses': 0, 'completed_defenses': 0,
-        }
+        result['stats'] = dict.fromkeys(('total_students', 'active_research_groups', 'active_advisees',
+                                         'panel_assignments', 'students_with_upcoming_defenses', 'completed_defenses'), 0)
         return result
     base = ApplicationDefense.objects.filter(
-        Q(adviser_id=faculty.facultyID) | _panelist_assignment_q(faculty.facultyID)
-    ).distinct()
-    role = (params.get('role') or '').strip().lower()
-    if role == 'adviser':
-        base = base.filter(adviser_id=faculty.facultyID)
-    elif role == 'panelist':
-        base = base.filter(_panelist_assignment_q(faculty.facultyID))
-    upcoming = base.annotate(next_id=_next_schedule_subquery()).values_list('next_id', flat=True)
-    published = _schedule_map_for(list(upcoming))
-    stats = {
-        'total_students': base.values('user_id').distinct().count(),
-        'active_research_groups': base.count(),
-        'students_with_upcoming_defenses': len({s.application.user_id for s in published.values()}),
-        'completed_defenses': base.filter(status='approved').count(),
-    }
-    qs = _apply_panel_filters(base, params)
-    status = (params.get('status') or '').strip().lower()
-    if status:
-        qs = qs.filter(status=status)
-    qs = qs.annotate(
-        _next_schedule_id=_next_schedule_subquery('pk', 'scheduleID'),
-        _next_date=_next_schedule_subquery('pk', 'defense_date'),
-    )
-    qs = _apply_panel_sort(
-        qs, params,
-        (F('submitted_at').desc(nulls_last=True), '-created_at', '-applicationID'),
-    )
-    qs = qs.select_related('user', 'adviser', 'nomination').prefetch_related(
+        Q(adviser=faculty) | Q(adviser=None, nomination__adviser=faculty) | _panelist_assignment_q(faculty.pk)
+    ).distinct().select_related('user', 'nomination').prefetch_related(
         'panel_assignments', 'group_members', 'user__registration_proponents',
-    )
-    items, meta = paginate_queryset(qs, params.get('page'), params.get('page_size'), default_size=10, max_size=50)
-    schedule_map = _schedule_map_for([getattr(a, '_next_schedule_id', None) for a in items])
-    results = []
-    for app in items:
+    ).annotate(_next_schedule_id=_next_schedule_subquery())
+    # Select the highest accessible stage before applying filters or pagination.
+    ranks = {'concept': 1, 'proposal': 2, 'final': 3}
+    groups = {}
+    for app in base.order_by('pk'):
+        key = _research_group_key(app)
+        if key not in groups or ranks.get(stage_of(app), 0) >= ranks.get(stage_of(groups[key]), 0):
+            groups[key] = app
+    schedule_map = _schedule_map_for([a._next_schedule_id for a in groups.values()])
+    results = [row for row in _registration_rows(faculty)
+               if f"nomination:{row['nomination_id']}" not in groups]
+    for app in groups.values():
         owner = app.user
         role_key, role_label, mine = _panel_role(app, faculty)
         stage = stage_of(app)
@@ -4229,7 +4262,9 @@ def list_panel_students(user, params):
             'stage': stage,
             'stage_label': STAGE_LABELS.get(stage, stage),
             'status': app.status,
-            'group_members': _group_member_names(app),
+            'group_members': list(dict.fromkeys([
+                *_group_member_names(app), *(p['name'] for p in normalize_proponents(app.proponents)),
+            ])),
             'proponent_count': len(app.proponents or []),
             'my_role': role_key,
             'my_role_label': role_label,
@@ -4240,14 +4275,67 @@ def list_panel_students(user, params):
             'created_at': app.created_at.isoformat() if app.created_at else None,
             'registration_status': (getattr(owner, 'registration_status', '') or 'draft') if owner else 'draft',
         })
-    return {**meta, 'results': results, 'stats': stats}
+        if app.status == 'draft' and app.nomination_id and app.nomination.status != 'approved':
+            results[-1].update(stage='panel_nomination', stage_label='Panel Nomination',
+                               status=app.nomination.status if app.nomination.status != 'draft' else 'awaiting_submission')
+
+    def active(row):
+        return not (row['stage'] == 'final' and row['status'] == 'approved')
+
+    stats = {
+        'total_students': len({r['student']['user_id'] for r in results}),
+        'active_research_groups': sum(active(r) for r in results),
+        'active_advisees': sum(active(r) and r['my_role'].startswith('adviser') for r in results),
+        'panel_assignments': sum('panelist' in r['my_role'] for r in results),
+        'students_with_upcoming_defenses': len(schedule_map),
+        'completed_defenses': sum(r['status'] == 'approved' for r in results),
+    }
+    query = (params.get('q') or params.get('search') or '').strip().casefold()
+    department = params.get('department')
+    departments = matching_department_values(department, list(Department.objects.all())) if department else None
+    stage = params.get('stage') or params.get('defense_type')
+    role = params.get('role')
+    status = params.get('status')
+
+    def matches(row):
+        if role in ('adviser', 'panelist') and role not in row['my_role']:
+            return False
+        if status == 'active' and not active(row):
+            return False
+        if status and status != 'active' and status != row['status']:
+            return False
+        if (stage and stage != row['stage']) or (departments and row['department'] not in departments):
+            return False
+        if not query:
+            return True
+        student = row['student']
+        fields = (row['research_title'], row['lead_researcher'], student['name'], student['email'],
+                  student['student_number'], row['department'], *row['group_members'])
+        return any(query in (field or '').casefold() for field in fields)
+
+    rows = list(filter(matches, results))
+    sort = params.get('sort') or params.get('ordering')
+    rows.sort(key=lambda r: (r.get('submitted_at') or r.get('created_at') or '', str(r['id'])), reverse=sort != 'oldest')
+    if sort in ('title', 'research_title'):
+        rows.sort(key=lambda r: r['research_title'].casefold())
+    elif sort in ('student', 'lead', 'student_name'):
+        rows.sort(key=lambda r: (r['lead_researcher'] or r['student']['name']).casefold())
+    elif sort in ('defense_date', 'next_defense'):
+        rows.sort(key=lambda r: (r['next_defense'] or {}).get('date') or '9999')
+    # The Students tab shows pre-application groups above its paginated table.
+    sections = {}
+    if params.get('tab') == 'students':
+        sections['initial_groups'] = [row for row in rows if row['application_id'] is None]
+        rows = [row for row in rows if row['application_id'] is not None]
+    items, meta = paginate_queryset(rows, params.get('page'), params.get('page_size'), default_size=10, max_size=50)
+    return {**meta, **sections, 'results': items, 'stats': stats}
 
 
 def panel_faculty_can_view_student(app, faculty):
     """Panel-side visibility mirroring can_view_application's assignment rules."""
     if not faculty or not app:
         return False
-    if app.adviser_id == faculty.facultyID:
+    if (app.adviser_id or (app.nomination_id and app.nomination.adviser_id)) == faculty.pk:
         return True
     if _my_panelist_assignment(app, faculty):
         return True
@@ -4266,7 +4354,7 @@ def panel_faculty_can_view_student(app, faculty):
 
 def get_panel_student_detail(user, application_id):
     faculty = get_faculty_profile(user)
-    if not faculty:
+    if not faculty or not has_role(user, 'panel') or is_admin(user):
         raise WorkflowError('Panel/Faculty access required.', 'forbidden')
     app = (
         ApplicationDefense.objects.select_related(
@@ -4308,17 +4396,48 @@ def get_panel_student_detail(user, application_id):
         if nomination.pdf_file:
             documents.append({'label': 'Panel nomination form (PDF)', 'file_name': nomination.pdf_file.name, 'has_file': True})
     schedules = [application['schedule']] if application['signed_form_ready'] else []
-    history = [application]
-    if nomination:
-        for other in nomination.defenses.exclude(pk=app.pk).prefetch_related('panel_assignments'):
-            if panel_faculty_can_view_student(other, faculty):
-                history.append(serialize_application(other, user))
-    history.sort(key=lambda row: (row['schedule'] or {}).get('date') or row['created_at'] or '')
+    if not application['faculty_roster']:
+        application['faculty_roster'] = assignment_roster(app) if app.panel_assignments.exists() else sanitize_roster([
+            {'role': role, 'faculty_id': getattr(app, f'{role}_id', None)} for role, _ in NOMINATION_ROLES
+        ])
+    if app.status == 'draft' and nomination and nomination.status != 'approved':
+        stage = 'panel_nomination'
+    group_key = _research_group_key(app)
+    related = Q(nomination=nomination) if nomination else Q(pk=app.pk)
+    if owner:
+        related |= Q(user=owner, research_title__iexact=app.research_title or '')
+    previous = ApplicationDefense.objects.filter(related).exclude(pk=app.pk).prefetch_related('panel_assignments')
+    history = []
+    from .academic_admin_views import _assigned_panelist, _assigned_adviser, _can_access_record
+    from .models import GradingRubric
+    for other in [app, *previous]:
+        if _research_group_key(other) != group_key or not panel_faculty_can_view_student(other, faculty):
+            continue
+        row = application if other == app else serialize_application(other, user)
+        if (other.status == 'draft' and not row.get('approval_records') and not row.get('approvals')
+                and not other.schedules.exists() and not other.panel_scores.exists() and not other.revision_items.exists()):
+            continue
+        panel = bool(_assigned_panelist(user, other))
+        accessible = _can_access_record(user, other)
+        history.append({
+            **{key: row.get(key) for key in ('application_id', 'stage_label', 'attempt', 'status',
+                'approval_status_label', 'schedule', 'approval_records', 'approvals', 'created_at')},
+            'schedule_history': [
+                *[serialize_schedule(s, published=False) for s in other.schedules.filter(
+                    attempt__lt=other.current_attempt).filter(Q(stage=stage_of(other)) | Q(stage='')).order_by('pk')],
+                *reversed(row.get('schedule_history') or []),
+            ],
+            'can_score': panel and other.status != 'draft' and GradingRubric.objects.filter(is_active=True).exists(),
+            'has_scores': accessible and other.panel_scores.exists(),
+            'has_revisions': accessible and bool(panel or _assigned_adviser(user, other)) and other.revision_items.exists(),
+        })
+    history.sort(key=lambda row: row['created_at'] or '')
     return {
-        'defense_history': [{key: row.get(key) for key in (
-            'application_id', 'stage_label', 'attempt', 'status', 'approval_status_label',
-            'schedule', 'approval_records', 'approvals', 'created_at',
-        )} for row in history],
+        'defense_history': history,
+        'can_edit_names': bool(proponents and app.status != 'approved' and app.adviser_id == faculty.pk
+                               and _can_act_as_adviser_for_app(user, app)
+                               and (not nomination or (nomination.adviser_id == faculty.pk and not
+                                    nomination.defenses.filter(defense_type='final', status='approved').exists()))),
         'application': application,
         'student': {
             'user_id': owner.userID if owner else None,
@@ -4338,8 +4457,8 @@ def get_panel_student_detail(user, application_id):
             'lead_contactno': app.lead_contactno or '',
             'department': app.department or '',
             'stage': stage,
-            'stage_label': STAGE_LABELS.get(stage, stage),
-            'status': app.status,
+            'stage_label': 'Panel Nomination' if stage == 'panel_nomination' else STAGE_LABELS.get(stage, stage),
+            'status': (nomination.status if nomination.status != 'draft' else 'awaiting_submission') if stage == 'panel_nomination' else app.status,
             'attempt': app.current_attempt,
             'submitted_at': app.submitted_at.isoformat() if app.submitted_at else None,
             'approved_at': app.approved_at.isoformat() if app.approved_at else None,
@@ -5332,6 +5451,7 @@ def panelist_schedules(user):
             venue=schedule.venue_or_link,
         ) if schedule.status == 'confirmed' else []
         result.append({**serialize_schedule(schedule, conflicts, published=True),
+                       'group_key': _research_group_key(app),
                        'can_reschedule': _can_act_as_adviser_for_app(user, app)
                        and schedule.status == 'confirmed' and is_endorsed_for_attempt(app)})
     return result
@@ -5567,6 +5687,10 @@ def reschedule_schedule(app, actor, data):
               })
     if not audit:
         raise WorkflowError('Unable to record the schedule revision.', 'locked')
+    if app.status == 'approved' and app.dean_approved_by_id and revision_needs_authorization(app, new_schedule):
+        notify(app.dean_approved_by, 'Revised defense schedule awaiting authorization',
+               f'{app.research_title}: review the revised schedule before reissuing the signed PDF.',
+               'workflow', f'/faculty/all-applications?id={app.pk}', {'schedule_id': new_schedule.pk, 'application_id': app.pk})
     return new_schedule, conflicts
 
 
@@ -6394,6 +6518,7 @@ def serialize_application(app, user=None, include_history=True, *, approval_queu
     data['approval_status_label'] = approval_status_label(app)
     if active_schedule:
         data['schedule']['can_reschedule'] = bool(user and _can_act_as_adviser_for_app(user, app)
+            and app.status in ('panel_review', 'recommended', 'approved', 'adviser_endorsed')
             and active_schedule.status == 'confirmed' and is_endorsed_for_attempt(app))
         data['schedule']['can_authorize'] = bool(user and user.pk == app.dean_approved_by_id
             and dean_covers(user, app.department) and revision_needs_authorization(app, active_schedule))

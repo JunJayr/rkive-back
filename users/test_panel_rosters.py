@@ -26,6 +26,29 @@ class PanelRosterTests(WorkflowTestBase):
             'faculty_roster': entries if entries is not None else self.entries, **extra,
         }, format='json')
 
+    def test_registration_nomination_and_accepted_panel_share_one_group(self):
+        def rows(actor):
+            self.client.force_authenticate(user=actor)
+            return _body(self.client.get('/api/panel/students/'))['results']
+
+        url = f'/api/panel/rosters/?student_id={self.student.pk}'
+        self.assertEqual(rows(self.p1.user)[0]['status'], 'awaiting_submission')
+        self.assertEqual(len(_body(self.client.get(url))), 1)
+        nomination = self.make_nomination('Unified list', status='submitted')
+        self.assertEqual(rows(self.p1.user)[0]['id'], f'group-{self.student.pk}-{nomination.pk}')
+        adviser_review_nomination(nomination, self.p1.user, 'approved')
+        self.assertEqual(rows(self.p2.user), [])
+        self.assertEqual(_body(self.client.get(url)), [])
+        self.accept_all(nomination.defenses.get())
+        for actor in (self.p1.user, self.p2.user):
+            group, = rows(actor)
+            self.assertEqual(group['stage'], 'panel_nomination')
+            self.assertEqual(group['id'], nomination.defenses.get().pk)
+        department_head_review_nomination(nomination, self.head, 'approved')
+        for actor in (self.p1.user, self.p2.user):
+            group, = rows(actor)
+            self.assertEqual(group['stage'], 'concept')
+
     def test_adviser_renames_only_active_forms_and_restarts_review(self):
         nom = self.make_nomination('Names', status='submitted')
         adviser_review_nomination(nom, self.p1.user, 'approved')

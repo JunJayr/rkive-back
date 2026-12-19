@@ -548,6 +548,9 @@ class AcademicWorkflowTests(WorkflowTestBase):
         )
 
         self.client.force_authenticate(user=self.p1.user)
+        detail = _body(self.client.get(f'/api/panel/students/{app.pk}/'))
+        self.assertTrue(detail['defense_history'][0]['has_revisions'])
+        self.assertFalse(detail['defense_history'][0]['can_score'])
         early_verify = self.client.post(
             f'/api/academic/applications/{app.applicationID}/revisions/{item.itemID}/verify/',
             {'note': 'Looks fine.'}, format='json',
@@ -629,6 +632,11 @@ class AcademicWorkflowTests(WorkflowTestBase):
         )
         self.assertEqual(valid.status_code, 200, _body(valid))
         self.assertTrue(PanelScore.objects.filter(application=app, score=42).exists())
+        detail = _body(self.client.get(f'/api/panel/students/{app.pk}/'))
+        record = detail['defense_history'][0]
+        self.assertTrue(record['can_score'])
+        self.assertTrue(record['has_scores'])
+        self.assertFalse(record['has_revisions'])
         self.assertEqual(GradingRubric.objects.filter(name='CITC Defense Rubric').count(), 1)
 
 
