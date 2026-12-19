@@ -243,12 +243,17 @@ class PanelWorkspaceTests(TestCase):
         data = body(res)
         self.assertEqual(data['student']['student_number'], '2024-001')
         self.assertEqual(data['research']['research_title'], 'Alpha Study')
+        roster = data['application']['faculty_roster']
+        self.assertEqual(next(m['department'] for m in roster if m['role'] == 'adviser'), DEPT)
         self.assertEqual(len(data['proponents']), 2)
         self.assertEqual(data['my_role'], 'adviser')
         self.assertEqual(data['schedules'], [])
         self.assertFalse(data['application']['schedule']['published'])
         self.assertEqual(data['defense_history'][0]['schedule']['venue_or_link'], 'AVR 1')
         self.assertEqual(data['defense_history'][0]['approvals'], data['application']['approvals'])
+        progress = data['application']['panel_confirmations']
+        self.assertEqual(data['defense_history'][0]['panel_count'], progress['count'])
+        self.assertEqual(data['defense_history'][0]['panel_approved'], len(progress['approved']))
         self.assertIn('approvals', data['application'])
 
         self.auth(self.p1_user)

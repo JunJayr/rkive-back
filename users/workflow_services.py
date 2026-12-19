@@ -389,6 +389,18 @@ def sanitize_roster(value):
     return entries
 
 
+def roster_with_departments(roster):
+    """Add directory information for display without modifying signed snapshots."""
+    departments = {
+        pk: department or account_department
+        for pk, department, account_department in Faculty.objects.filter(
+            pk__in=[member.get('faculty_id') for member in roster]
+        ).values_list('pk', 'department', 'user__department')
+    }
+    return [{**member, 'department': member.get('department') or departments.get(member.get('faculty_id')) or ''}
+            for member in roster]
+
+
 def nomination_roster(nomination):
     """Ordered roster for a nomination, including backfilled legacy records."""
     if not nomination:
@@ -4395,6 +4407,7 @@ def get_panel_student_detail(user, application_id):
         application['faculty_roster'] = assignment_roster(app) if app.panel_assignments.exists() else sanitize_roster([
             {'role': role, 'faculty_id': getattr(app, f'{role}_id', None)} for role, _ in NOMINATION_ROLES
         ])
+    application['faculty_roster'] = roster_with_departments(application['faculty_roster'])
     if app.status == 'draft' and nomination and nomination.status != 'approved':
         stage = 'panel_nomination'
     group_key = _research_group_key(app)
@@ -4415,7 +4428,10 @@ def get_panel_student_detail(user, application_id):
         accessible = _can_access_record(user, other)
         history.append({
             **{key: row.get(key) for key in ('application_id', 'stage_label', 'attempt', 'status',
-                'approval_status_label', 'schedule', 'approval_records', 'approvals', 'created_at')},
+                'approval_status_label', 'schedule', 'approval_records', 'approvals', 'created_at',
+                'submitted_at', 'approved_at')},
+            'panel_count': row['panel_confirmations']['count'],
+            'panel_approved': len(row['panel_confirmations']['approved']),
             'schedule_history': [
                 *[serialize_schedule(s, published=False) for s in other.schedules.filter(
                     attempt__lt=other.current_attempt).filter(Q(stage=stage_of(other)) | Q(stage='')).order_by('pk')],

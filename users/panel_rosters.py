@@ -9,7 +9,7 @@ from .workflow_services import (
     WorkflowError, _can_act_as_adviser_for_app, _panel_registration_ok_for_faculty, _start_nomination_attempt,
     cancel_schedule,
     can_manage_department, eligible_nominee, ensure_student_registration_approved,
-    full_name, nomination_roster, normalize_proponents, notify, sanitize_roster, sync_legacy_proponent_fields,
+    full_name, nomination_roster, normalize_proponents, notify, roster_with_departments, sanitize_roster, sync_legacy_proponent_fields,
     serialize_student_registration, student_registration_gate, sync_legacy_roster_fields, validate_registration_adviser,
 )
 
@@ -83,7 +83,10 @@ def roster_groups(actor, student_id=None):
                     continue
                 role = 'adviser'
             if role and not (nomination and nomination.defenses.filter(defense_type='final', status='approved').exists()):
-                result.append(_group(student, nomination, role))
+                group = _group(student, nomination, role)
+                if student_id is not None:
+                    group['faculty_roster'] = roster_with_departments(group['faculty_roster'])
+                result.append(group)
     return result
 
 
