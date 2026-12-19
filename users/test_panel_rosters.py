@@ -36,7 +36,7 @@ class PanelRosterTests(WorkflowTestBase):
         self.assertEqual(len(_body(self.client.get(url))), 1)
         nomination = self.make_nomination('Unified list', status='submitted')
         self.assertEqual(rows(self.p1.user)[0]['id'], f'group-{self.student.pk}-{nomination.pk}')
-        adviser_review_nomination(nomination, self.p1.user, 'approved')
+        adviser_review_nomination(nomination, self.p1.user, 'approved', signature_consent=True)
         self.assertEqual(rows(self.p2.user), [])
         self.assertEqual(_body(self.client.get(url)), [])
         self.accept_all(nomination.defenses.get())
@@ -44,14 +44,14 @@ class PanelRosterTests(WorkflowTestBase):
             group, = rows(actor)
             self.assertEqual(group['stage'], 'panel_nomination')
             self.assertEqual(group['id'], nomination.defenses.get().pk)
-        department_head_review_nomination(nomination, self.head, 'approved')
+        department_head_review_nomination(nomination, self.head, 'approved', signature_consent=True)
         for actor in (self.p1.user, self.p2.user):
             group, = rows(actor)
             self.assertEqual(group['stage'], 'concept')
 
     def test_adviser_renames_only_active_forms_and_restarts_review(self):
         nom = self.make_nomination('Names', status='submitted')
-        adviser_review_nomination(nom, self.p1.user, 'approved')
+        adviser_review_nomination(nom, self.p1.user, 'approved', signature_consent=True)
         app = nom.defenses.get()
         completed = ApplicationDefense.objects.create(user=self.student, nomination=nom,
             status='approved', defense_type='proposal', adviser=self.p1, proponents=app.proponents)
@@ -76,9 +76,9 @@ class PanelRosterTests(WorkflowTestBase):
         from docx import Document
         from .workflow_services import render_panel_nomination_docx
         nom = self.make_nomination('Snapshots', status='submitted')
-        adviser_review_nomination(nom, self.p1.user, 'approved')
+        adviser_review_nomination(nom, self.p1.user, 'approved', signature_consent=True)
         self.accept_all(nom.defenses.get())
-        department_head_review_nomination(nom, self.head, 'approved')
+        department_head_review_nomination(nom, self.head, 'approved', signature_consent=True)
         path, _, _ = render_panel_nomination_docx(self.student, {}, nom)
         table = Document(path).tables[0]
         for index in range(6, 10):
@@ -197,13 +197,13 @@ class PanelRosterTests(WorkflowTestBase):
         nom = self.make_nomination('Original', status='submitted')
         nom.form_data = {'lead_contactno': '09123456789', 'place_defense': 'Never copy'}
         nom.save()
-        adviser_review_nomination(nom, self.p1.user, 'approved')
+        adviser_review_nomination(nom, self.p1.user, 'approved', signature_consent=True)
         concept = nom.defenses.get()
         self.assertEqual(concept.lead_contactno, '09123456789')
         self.assertEqual(concept.proponents[1]['email'], 'maria@example.com')
         self.assertFalse(concept.place_defense)
         self.accept_all(concept)
-        department_head_review_nomination(nom, self.head, 'approved')
+        department_head_review_nomination(nom, self.head, 'approved', signature_consent=True)
         self.client.force_authenticate(user=self.student)
         previous = concept
         for stage in ('proposal', 'final'):
@@ -263,12 +263,12 @@ class PanelRosterTests(WorkflowTestBase):
         self.assertTrue(AuditLog.objects.filter(action='nomination.roster_changed', metadata__reason='Smaller panel').exists())
         self.client.force_authenticate(user=self.student)
         self.assertEqual(self.client.post(f'/api/panel-nominations/{nom.pk}/submit/').status_code, 200)
-        adviser_review_nomination(nom, self.p1.user, 'approved')
+        adviser_review_nomination(nom, self.p1.user, 'approved', signature_consent=True)
         proposal.refresh_from_db()
         self.assertEqual(proposal.research_title, 'Student edit')
         self.assertEqual(proposal.panel_assignments.filter(is_active=True, response='pending').count(), 3)
         self.accept_all(proposal)
-        department_head_review_nomination(nom, self.head, 'approved')
+        department_head_review_nomination(nom, self.head, 'approved', signature_consent=True)
         concept.refresh_from_db()
         self.assertEqual(nom.defenses.count(), 2)
         self.assertEqual((concept.status, concept.current_attempt, len(concept.faculty_roster)), ('approved', 1, 5))

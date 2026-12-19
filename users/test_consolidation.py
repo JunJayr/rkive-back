@@ -386,7 +386,8 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'}, comments='Endorse.')
+            'end_time': '10:00', 'venue_or_link': 'Room 100'}, comments='Endorse.',
+            signature_consent=True)
         app.refresh_from_db()
         return nom, app
 
@@ -395,6 +396,7 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
             record_panel_decision(
                 app, faculty.user, 'approved',
                 file_obj=SimpleUploadedFile(f'{faculty.facultyID}.png', _png(), content_type='image/png'),
+                signature_consent=True,
             )
         app.refresh_from_db()
 
@@ -403,7 +405,7 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         seeded = ApplicationDefense.objects.filter(nomination=nom, defense_type='concept').first()
         self.assertIsNone(seeded)
         from .workflow_services import adviser_review_nomination
-        adviser_review_nomination(nom, self.p1.user, 'approved')
+        adviser_review_nomination(nom, self.p1.user, 'approved', signature_consent=True)
         nom.refresh_from_db()
         self.assertEqual(nom.status, 'panel_invited')
         seeded = ApplicationDefense.objects.get(nomination=nom, defense_type='concept')
@@ -412,9 +414,9 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
     def test_dh_cannot_approve_nomination_with_pending_invitations(self):
         nom = self.make_nomination('Pending Invites Research', status='submitted')
         from .workflow_services import adviser_review_nomination, department_head_review_nomination
-        adviser_review_nomination(nom, self.p1.user, 'approved')
+        adviser_review_nomination(nom, self.p1.user, 'approved', signature_consent=True)
         with self.assertRaises(WorkflowError):
-            department_head_review_nomination(nom, self.head, 'approved')
+            department_head_review_nomination(nom, self.head, 'approved', signature_consent=True)
 
     def test_legacy_submission_review_cannot_bypass_nomination(self):
         from django.contrib.contenttypes.models import ContentType
@@ -444,37 +446,38 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
         self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         with self.assertRaises(WorkflowError):
-            record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
+            record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature(), signature_consent=True)
         adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         app.refresh_from_db()
-        approval, app = record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
+        approval, app = record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature(), signature_consent=True)
         self.assertEqual(approval.status, 'approved')
 
     def test_dh_and_dean_gates_and_admin_exclusion(self):
         _nom, app = self._endorsed_app('Gate Order Research')
         # DH cannot recommend before panel approvals complete.
         with self.assertRaises(WorkflowError):
-            department_head_recommend_application(app, self.head, approved=True)
+            department_head_recommend_application(app, self.head, approved=True, signature_consent=True)
         # Admin cannot recommend or final-approve at any point.
         with self.assertRaises(WorkflowError):
-            department_head_recommend_application(app, self.admin, approved=True)
+            department_head_recommend_application(app, self.admin, approved=True, signature_consent=True)
         with self.assertRaises(WorkflowError):
-            dean_final_approve_application(app, self.dean, approved=True)
+            dean_final_approve_application(app, self.dean, approved=True, signature_consent=True)
         self._panel_approve_all(app)
         # Dean still cannot approve before DH recommendation...
         with self.assertRaises(WorkflowError):
-            dean_final_approve_application(app, self.dean, approved=True)
+            dean_final_approve_application(app, self.dean, approved=True, signature_consent=True)
         # ...nor can Admin act as Dean.
         with self.assertRaises(WorkflowError):
-            dean_final_approve_application(app, self.admin, approved=True)
-        department_head_recommend_application(app, self.head, approved=True)
+            dean_final_approve_application(app, self.admin, approved=True, signature_consent=True)
+        department_head_recommend_application(app, self.head, approved=True, signature_consent=True)
         app.refresh_from_db()
         self.assertEqual(app.status, 'recommended')
         with self.assertRaises(WorkflowError):
-            dean_final_approve_application(app, self.root, approved=True)
-        dean_final_approve_application(app, self.dean, approved=True)
+            dean_final_approve_application(app, self.root, approved=True, signature_consent=True)
+        dean_final_approve_application(app, self.dean, approved=True, signature_consent=True)
         app.refresh_from_db()
         self.assertEqual(app.status, 'approved')
 
@@ -483,9 +486,10 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         with self.assertRaises(WorkflowError):
             adviser_endorse_application(app, self.admin, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         with self.assertRaises(WorkflowError):
-            record_panel_decision(app, self.admin, 'approved', file_obj=self.signature())
+            record_panel_decision(app, self.admin, 'approved', file_obj=self.signature(), signature_consent=True)
 
     def test_registered_signature_is_affixed_on_approval(self):
         # The centralized profile signature is now the authoritative
@@ -493,7 +497,7 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         _nom, app = self._endorsed_app('Registered Signature Research')
         marker = _png((0, 128, 0))
         self.p3.user.signature.save('profile.png', ContentFile(marker), save=True)
-        approval, _app = record_panel_decision(app, self.p3.user, 'approved')
+        approval, _app = record_panel_decision(app, self.p3.user, 'approved', signature_consent=True)
         self.assertEqual(approval.status, 'approved')
         approval.signature.open('rb')
         stored = approval.signature.read()
@@ -546,7 +550,7 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         self.assertIsNone(app.panel_review_completed_at)
         # Old panelist approvals from the prior attempt cannot be reused.
         with self.assertRaises(WorkflowError):
-            record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
+            record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature(), signature_consent=True)
         # The spare panelist declines with a recorded reason. Panel changes
         # clone active assignments into the new attempt, so respond on the
         # current-attempt row (the in-memory `extra` row is stale history).
@@ -582,17 +586,19 @@ class ScheduleConflictTests(WorkflowTestBase):
         self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         app.refresh_from_db()
         for faculty in (self.p2, self.p3, self.p4, self.p5):
             record_panel_decision(
                 app, faculty.user, 'approved',
                 file_obj=SimpleUploadedFile(f'{faculty.facultyID}.png', _png(), content_type='image/png'),
+                signature_consent=True,
             )
         app.refresh_from_db()
-        department_head_recommend_application(app, self.head, approved=True)
+        department_head_recommend_application(app, self.head, approved=True, signature_consent=True)
         app.refresh_from_db()
-        dean_final_approve_application(app, self.dean, approved=True)
+        dean_final_approve_application(app, self.dean, approved=True, signature_consent=True)
         app.refresh_from_db()
         return app
 
@@ -632,7 +638,7 @@ class ScheduleConflictTests(WorkflowTestBase):
             venue_or_link='Room 202', status='proposed', created_by=self.head,
         )
         with self.assertRaisesRegex(WorkflowError, 'schedule conflict'):
-            respond_to_assignment(assignment, self.p3.user, True)
+            respond_to_assignment(assignment, self.p3.user, True, signature_consent=True)
         assignment.refresh_from_db()
         self.assertEqual(assignment.response, 'pending')
 
@@ -671,7 +677,7 @@ class SecurityAndRoleTests(WorkflowTestBase):
             first_name='Out', last_name='Side', department='Computer Science',
         )
         with self.assertRaises(WorkflowError):
-            respond_to_assignment(assignment, impostor, True)
+            respond_to_assignment(assignment, impostor, True, signature_consent=True)
 
     def test_unapproved_panelist_cannot_participate(self):
         unapproved = UserAccount.objects.create_user(
@@ -688,7 +694,7 @@ class SecurityAndRoleTests(WorkflowTestBase):
             attempt=app.current_attempt, response='pending', assigned_by=self.head,
         )
         with self.assertRaises(WorkflowError):
-            respond_to_assignment(assignment, unapproved, True)
+            respond_to_assignment(assignment, unapproved, True, signature_consent=True)
         # Declining remains possible so the invitation is not trapped.
         respond_to_assignment(assignment, unapproved, False, 'Not yet registered.')
 

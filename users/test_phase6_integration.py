@@ -159,11 +159,11 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
             'proponents': [{'name': 'Stu Dent'}, {'name': 'A'}, {'name': 'B'}],
             'faculty_roster': self.nomination_roster(),
         }, submit=True)
-        adviser_review_nomination(nom, self.adviser_user, 'approved')
+        adviser_review_nomination(nom, self.adviser_user, 'approved', signature_consent=True)
         app = ApplicationDefense.objects.get(nomination=nom)
         for assignment in app.panel_assignments.filter(is_active=True, source='nomination'):
-            respond_to_assignment(assignment, assignment.panelist.user, True)
-        department_head_review_nomination(nom, self.dh, 'approved')
+            respond_to_assignment(assignment, assignment.panelist.user, True, signature_consent=True)
+        department_head_review_nomination(nom, self.dh, 'approved', signature_consent=True)
         if stage != 'concept':
             app = ApplicationDefense.objects.create(
                 user=student, nomination=nom, defense_type=stage, status='draft',
@@ -181,13 +181,15 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         app.save(update_fields=['status', 'submitted_at'])
         adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         for user in (self.chair_user, self.p1_user, self.p2_user, self.p3_user):
-            record_panel_decision(app, user, 'approved', file_obj=sig(f'{user.email}.png'))
-        department_head_recommend_application(app, self.dh, approved=True)
+            record_panel_decision(app, user, 'approved', file_obj=sig(f'{user.email}.png'), signature_consent=True)
+        department_head_recommend_application(app, self.dh, approved=True, signature_consent=True)
         dean_final_approve_application(
             app, self.dean, approved=True, comments='Approved.',
             signature_file=sig('dean.png'),
+            signature_consent=True,
         )
         app.refresh_from_db()
         return app
@@ -248,13 +250,13 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # Department Head cannot act before the Adviser (premature DH approval).
         self.auth(self.dh)
         res = c.post(f"/api/panel-nominations/{nomination['nomination_id']}/department-head-review/",
-                     {'decision': 'approved'}, format='json')
+                     {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(res.status_code, 400, body(res))
 
         # 5./6. Adviser approves -> invitations sent.
         self.auth(self.adviser_user)
         res = c.post(f"/api/panel-nominations/{nomination['nomination_id']}/adviser-review/",
-                     {'decision': 'approved', 'comments': 'Pleased to recommend.'}, format='json')
+                     {'signature_consent': 'true', 'decision': 'approved', 'comments': 'Pleased to recommend.'}, format='json')
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'panel_invited')
         invitations = body(res)['panel_invitations']
@@ -266,7 +268,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # (Backend raises WorkflowError code 'blocked' -> HTTP 400.)
         self.auth(self.dh)
         res = c.post(f"/api/panel-nominations/{nomination['nomination_id']}/department-head-review/",
-                     {'decision': 'approved'}, format='json')
+                     {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(res.status_code, 400, body(res))
         self.assertIn('Pending responses', body(res)['error'])
 
@@ -276,19 +278,25 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         res = c.post(f"/api/panel/assignments/{chair_assignment['assignment_id']}/respond/",
                      {'decision': 'decline'}, format='json')
         self.assertEqual(res.status_code, 400, body(res))
+        res = c.post(f"/api/panel/assignments/{chair_assignment['assignment_id']}/respond/",
+                     {'decision': 'accept', 'signature_consent': False}, format='json')
+        self.assertEqual(body(res)['code'], 'signature_consent_required')
 
         # 7. Every panelist accepts (frontend payload shape).
         for inv in invitations:
             user = Faculty.objects.get(facultyID=inv['faculty_id']).user
             self.auth(user)
             res = c.post(f"/api/panel/assignments/{inv['assignment_id']}/respond/",
-                         {'decision': 'accept'}, format='json')
+                         {'signature_consent': 'true', 'decision': 'accept'}, format='json')
             self.assertEqual(res.status_code, 200, body(res))
 
         # 8. Department Head final nomination approval.
         self.auth(self.dh)
         res = c.post(f"/api/panel-nominations/{nomination['nomination_id']}/department-head-review/",
-                     {'decision': 'approved', 'comments': 'Panel confirmed.'}, format='json')
+                     {'decision': 'approved'}, format='json')
+        self.assertEqual(body(res)['code'], 'signature_consent_required')
+        res = c.post(f"/api/panel-nominations/{nomination['nomination_id']}/department-head-review/",
+                     {'signature_consent': 'true', 'decision': 'approved', 'comments': 'Panel confirmed.'}, format='json')
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'approved')
         self.assertIsNotNone(body(res)['department_head_approved_at'])
@@ -312,13 +320,13 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # Panel decision before endorsement must fail.
         self.auth(self.chair_user)
         res = c.post(f'/api/applications/{app_id}/approve/',
-                     {'signature': sig('early.png')}, format='multipart')
+                     {'signature_consent': 'true', 'signature': sig('early.png')}, format='multipart')
         self.assertEqual(res.status_code, 409, body(res))
 
         # 10. Adviser endorses.
         self.auth(self.adviser_user)
         res = c.post(f'/api/applications/{app_id}/endorse/',
-                     {'endorsed': True, 'comments': 'Endorsed.',
+                     {'signature_consent': 'true', 'endorsed': True, 'comments': 'Endorsed.',
                       'date': '2026-12-20', 'start_time': '09:00', 'end_time': '10:00',
                       'venue_or_link': 'Room 101'}, format='json')
         self.assertEqual(res.status_code, 200, body(res))
@@ -328,17 +336,18 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # Dean premature final approval must fail; DH premature recommendation too.
         self.auth(self.dean)
         res = c.post(f'/api/applications/{app_id}/final-approve/',
-                     {'approved': 'true'}, format='multipart')
+                     {'signature_consent': 'true', 'approved': 'true'}, format='multipart')
         self.assertEqual(res.status_code, 400, body(res))
         self.auth(self.dh)
         res = c.post(f'/api/applications/{app_id}/recommend/',
-                     {'approved': True}, format='json')
+                     {'signature_consent': 'true', 'approved': True}, format='json')
         self.assertEqual(res.status_code, 400, body(res))
 
         # 11. Each non-adviser panelist approves with signature (multipart).
         for user in (self.chair_user, self.p1_user, self.p2_user, self.p3_user):
             self.auth(user)
             res = c.post(f'/api/applications/{app_id}/approve/', {
+            'signature_consent': 'true',
                 'signature': sig(f'{user.email}.png'), 'comments': 'Approved.',
             }, format='multipart')
             self.assertEqual(res.status_code, 200, body(res))
@@ -350,21 +359,27 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # Ordinary Admin cannot give Dean final approval.
         self.auth(self.admin)
         res = c.post(f'/api/applications/{app_id}/final-approve/',
-                     {'approved': 'true'}, format='multipart')
+                     {'signature_consent': 'true', 'approved': 'true'}, format='multipart')
         self.assertEqual(res.status_code, 403, body(res))
 
         # 12. Department Head recommends.
         self.auth(self.dh)
+        self.assertTrue(body(c.get(f'/api/applications/{app_id}/'))['permissions']['can_recommend'])
+        res = c.post(f'/api/applications/{app_id}/recommend/', {'approved': True}, format='json')
+        self.assertEqual(body(res)['code'], 'signature_consent_required')
         res = c.post(f'/api/applications/{app_id}/recommend/',
-                     {'approved': True, 'comments': 'Recommended.'}, format='json')
+                     {'signature_consent': 'true', 'approved': True, 'comments': 'Recommended.'}, format='json')
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'recommended')
 
         # 13. Dean final approval with signature.
         self.auth(self.dean)
+        self.assertTrue(body(c.get(f'/api/applications/{app_id}/'))['permissions']['can_final_approve'])
+        res = c.post(f'/api/applications/{app_id}/final-approve/', {'approved': 'true'}, format='multipart')
+        self.assertEqual(body(res)['code'], 'signature_consent_required')
         res = c.post(f'/api/applications/{app_id}/final-approve/', {
+            'signature_consent': 'true',
             'approved': 'true', 'comments': 'Finally approved.',
-            'signature': sig('dean-final.png'),
         }, format='multipart')
         self.assertEqual(res.status_code, 200, body(res))
         data = body(res)
@@ -512,18 +527,19 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
             'proponents': [{'name': 'Stu Dent'}, {'name': 'A'}, {'name': 'B'}],
             'faculty_roster': self.nomination_roster(),
         }, submit=True)
-        adviser_review_nomination(nom, self.adviser_user, 'approved')
+        adviser_review_nomination(nom, self.adviser_user, 'approved', signature_consent=True)
         app2 = ApplicationDefense.objects.get(nomination=nom)
         for assignment in app2.panel_assignments.filter(is_active=True, source='nomination'):
-            respond_to_assignment(assignment, assignment.panelist.user, True)
-        department_head_review_nomination(nom, self.dh, 'approved')
+            respond_to_assignment(assignment, assignment.panelist.user, True, signature_consent=True)
+        department_head_review_nomination(nom, self.dh, 'approved', signature_consent=True)
         app2.status = 'submitted'
         app2.submitted_at = timezone.now()
         app2.save(update_fields=['status', 'submitted_at'])
         adviser_endorse_application(app2, self.adviser_user, endorsed=True, schedule={
             'date': f'2030-04-{app2.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
-        record_panel_decision(app2, self.chair_user, 'approved', file_obj=sig('chair.png'))
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
+        record_panel_decision(app2, self.chair_user, 'approved', file_obj=sig('chair.png'), signature_consent=True)
         old_attempt = app2.current_attempt
         self.assertTrue(PanelApproval.objects.filter(
             application=app2, attempt=old_attempt, status='approved').exists())
@@ -555,7 +571,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # DH recommendation is blocked on the new attempt.
         self.auth(self.dh)
         res = self.client.post(f'/api/applications/{app2.applicationID}/recommend/',
-                               {'approved': True}, format='json')
+                               {'signature_consent': 'true', 'approved': True}, format='json')
         self.assertEqual(res.status_code, 400, body(res))
 
     def test_signature_endpoints_require_authorization(self):

@@ -94,7 +94,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         payload.update(overrides)
         self.client.force_authenticate(user=actor or app.adviser.user)
         return self.client.post(
-            f'/api/applications/{app.applicationID}/endorse/', payload, format='json',
+            f'/api/applications/{app.applicationID}/endorse/', {'signature_consent': True, **payload}, format='json',
         )
 
     def reschedule(self, app, actor=None, **overrides):
@@ -120,16 +120,18 @@ class DefenseSchedulingTests(WorkflowTestBase):
                 file_obj=SimpleUploadedFile(
                     f'{assignment.panelist.facultyID}.png', _png(), content_type='image/png',
                 ),
+                signature_consent=True,
             )
 
     def full_approve(self, app):
         self.panel_approve_all(app)
         app.refresh_from_db()
-        department_head_recommend_application(app, self.head, approved=True)
+        department_head_recommend_application(app, self.head, approved=True, signature_consent=True)
         app.refresh_from_db()
         dean_final_approve_application(
             app, self.dean, approved=True,
             signature_file=SimpleUploadedFile('dean.png', _png(), content_type='image/png'),
+            signature_consent=True,
         )
         app.refresh_from_db()
         return app
@@ -153,7 +155,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.client.force_authenticate(user=app.adviser.user)
         missing = self.client.post(
             f'/api/applications/{app.applicationID}/endorse/',
-            {'endorsed': True}, format='json',
+            {'signature_consent': 'true', 'endorsed': True}, format='json',
         )
         self.assertEqual(missing.status_code, 400, _body(missing))
         app.refresh_from_db()
@@ -246,7 +248,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         }
         self.client.force_authenticate(user=app.adviser.user)
         response = self.client.post(
-            f'/api/applications/{app.applicationID}/endorse/', payload, format='json',
+            f'/api/applications/{app.applicationID}/endorse/', {'signature_consent': True, **payload}, format='json',
         )
         self.assertEqual(response.status_code, 200, _body(response))
         app.refresh_from_db()
@@ -273,6 +275,9 @@ class DefenseSchedulingTests(WorkflowTestBase):
         stale = self.client.post(path+'endorse/', {'attempt': 2, 'schedule': slot}, format='json')
         self.assertEqual(stale.status_code, 409)
         endorsed = self.client.post(path+'endorse/', {'attempt': 1, 'schedule': slot}, format='json')
+        self.assertEqual(_body(endorsed)['code'], 'signature_consent_required')
+        self.assertFalse(app.schedules.exists())
+        endorsed = self.client.post(path+'endorse/', {'attempt': 1, 'schedule': slot, 'signature_consent': True}, format='json')
         self.assertEqual(endorsed.status_code, 200, _body(endorsed))
         first = _body(endorsed)['schedule']['schedule_id']
         moved = self.reschedule(app)
@@ -644,11 +649,12 @@ class DefenseSchedulingTests(WorkflowTestBase):
             self.assert_locked(app)
             for assignment in app.panel_assignments.exclude(position='adviser'):
                 record_panel_decision(app, assignment.panelist.user, 'approved',
-                    file_obj=SimpleUploadedFile('vote.png', _png(), content_type='image/png'))
+                    file_obj=SimpleUploadedFile('vote.png', _png(), content_type='image/png'),
+                    signature_consent=True)
                 self.assert_locked(app)
-            department_head_recommend_application(app, self.head)
+            department_head_recommend_application(app, self.head, signature_consent=True)
             self.assert_locked(app)
-            dean_final_approve_application(app, self.dean)
+            dean_final_approve_application(app, self.dean, signature_consent=True)
             review = f'/api/review-document/application/{app.pk}/1/'
             self.client.force_authenticate(self.outsider.user)
             for url in (review, f'/api/applications/{app.pk}/form/'):
@@ -691,7 +697,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         app = self.ready_app('Returned defense')
         self.assertEqual(self.endorse(app).status_code, 200)
         self.panel_approve_all(app)
-        department_head_recommend_application(app, self.head)
+        department_head_recommend_application(app, self.head, signature_consent=True)
         dean_final_approve_application(app, self.dean, approved=False, comments='Revise')
         self.assertFalse(app.adviser_endorsed_at or app.panel_review_completed_at or app.dh_recommended_at)
         self.assertFalse(app.schedules.filter(is_active=True).exists())

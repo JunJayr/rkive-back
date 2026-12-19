@@ -803,7 +803,8 @@ class AdviserNominationReviewView(APIView):
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
             nomination = adviser_review_nomination(nomination, request.user, decision, comments,
-                                                  attempt=request.data.get('attempt'))
+                                                  attempt=request.data.get('attempt'),
+                                                  signature_consent=request.data.get('signature_consent'))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
@@ -818,7 +819,8 @@ class DepartmentHeadNominationReviewView(APIView):
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
             nomination = department_head_review_nomination(nomination, request.user, decision, comments,
-                                                          attempt=request.data.get('attempt'))
+                                                          attempt=request.data.get('attempt'),
+                                                          signature_consent=request.data.get('signature_consent'))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
@@ -838,6 +840,7 @@ class ApplicationAdviserEndorseView(APIView):
                 attempt=request.data.get('attempt'),
                 signature_file=request.FILES.get('signature'),
                 schedule=request.data,
+                signature_consent=request.data.get('signature_consent'),
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
@@ -857,6 +860,7 @@ class ApplicationDHRecommendView(APIView):
                 app, request.user, approved=approved, comments=comments,
                 attempt=request.data.get('attempt'),
                 signature_file=request.FILES.get('signature'),
+                signature_consent=request.data.get('signature_consent'),
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
@@ -873,7 +877,8 @@ class ApplicationDeanFinalApproveView(APIView):
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
             app = dean_final_approve_application(app, request.user, approved=approved, comments=comments,
-                                                signature_file=request.FILES.get('signature'), attempt=request.data.get('attempt'))
+                                                signature_file=request.FILES.get('signature'), attempt=request.data.get('attempt'),
+                                                signature_consent=request.data.get('signature_consent'))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
@@ -1161,6 +1166,7 @@ class PanelAssignmentRespondView(APIView):
                 assignment, request.user,
                 accept=decision in ('accept', 'accepted'),
                 reason=request.data.get('reason') or '',
+                signature_consent=request.data.get('signature_consent'),
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
@@ -1249,7 +1255,7 @@ class ApplicationSignatureView(APIView):
     def post(self, request, application_id):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         try:
-            approval = attach_signature(app, request.user, request.FILES.get('signature'))
+            approval = attach_signature(app, request.user, request.FILES.get('signature'), signature_consent=request.data.get('signature_consent'))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response({
@@ -1297,6 +1303,7 @@ class ApplicationDecisionView(APIView):
                 comments=request.data.get('comments') or '',
                 reason=request.data.get('reason') or '',
                 file_obj=request.FILES.get('signature'),
+                signature_consent=request.data.get('signature_consent'),
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)

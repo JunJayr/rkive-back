@@ -2359,8 +2359,7 @@ def save_nomination(user, data, nomination=None, submit=False):
     return nomination, created
 
 
-def _record_nomination_decision(nomination, actor, role, decision, comments, decided_at, faculty=None):
-    snapshot = _signature_snapshot_content(actor, faculty) if decision in ('accepted', 'approved') else None
+def _record_nomination_decision(nomination, actor, role, decision, comments, decided_at, faculty=None, snapshot=None):
     NominationDecision.objects.create(
         nomination=nomination, attempt=nomination.current_attempt, actor_id=actor.pk,
         role=role, reviewer=faculty.name if faculty else actor.email, decision=decision,
@@ -2422,7 +2421,7 @@ def revise_nomination(nomination, actor):
 
 
 @transaction.atomic
-def adviser_review_nomination(nomination, actor, decision, comments='', attempt=None):
+def adviser_review_nomination(nomination, actor, decision, comments='', attempt=None, *, signature_consent=False):
     # Lock the row inside the surrounding transaction while preserving the
     # caller's instance, whose status is read again after this service returns.
     PanelApplication.objects.select_for_update().only('pk').get(pk=nomination.pk)
@@ -2439,6 +2438,8 @@ def adviser_review_nomination(nomination, actor, decision, comments='', attempt=
         raise WorkflowError('Invalid nomination decision.', 'invalid')
     if decision != 'approved' and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning a nomination.', 'reason_required')
+    faculty = get_faculty_profile(actor)
+    snapshot = _consented_signature(actor, signature_consent, faculty) if decision == 'approved' else None
     if decision == 'approved':
         nomination.status = 'adviser_approved'
         nomination.adviser_approved_at = timezone.now()
@@ -2456,7 +2457,7 @@ def adviser_review_nomination(nomination, actor, decision, comments='', attempt=
         nomination.adviser_approved_by = None
         nomination.save(update_fields=['status','decision_reason','adviser_approved_at','adviser_approved_by'])
     _record_nomination_decision(nomination, actor, 'endorsement', decision, comments,
-                                nomination.adviser_approved_at or timezone.now(), get_faculty_profile(actor))
+                                nomination.adviser_approved_at or timezone.now(), faculty, snapshot)
     recipients = {nomination.user_id}
     recipients.update(nomination.group_members.values_list('userID', flat=True))
     for user in UserAccount.objects.filter(userID__in=recipients, is_active=True):
@@ -2471,7 +2472,7 @@ def adviser_review_nomination(nomination, actor, decision, comments='', attempt=
 
 
 @transaction.atomic
-def department_head_review_nomination(nomination, actor, decision, comments='', attempt=None):
+def department_head_review_nomination(nomination, actor, decision, comments='', attempt=None, *, signature_consent=False):
     PanelApplication.objects.select_for_update().only('pk').get(pk=nomination.pk)
     nomination.refresh_from_db()
     if not can_manage_department(actor, nomination.department):
@@ -2492,6 +2493,7 @@ def department_head_review_nomination(nomination, actor, decision, comments='', 
         pending = [a.panelist.name for a in assignments if a.response == 'pending' and a.panelist]
         raise WorkflowError('Pending responses: ' + ', '.join(pending) if pending else
                             'Every nominated member must accept before Department Head review.', 'blocked')
+    snapshot = _consented_signature(actor, signature_consent) if decision == 'approved' else None
     if decision == 'approved':
         nomination.status = 'approved'
         nomination.approved_at = timezone.now()
@@ -2512,7 +2514,7 @@ def department_head_review_nomination(nomination, actor, decision, comments='', 
             app.panel_assignments.filter(attempt=app.current_attempt, is_active=True).update(is_active=False)
     nomination.save(update_fields=['status','approved_at','department_head_approved_at','department_head_approved_by','decision_reason'])
     _record_nomination_decision(nomination, actor, 'department_head', decision, comments,
-                                nomination.department_head_approved_at or timezone.now())
+                                nomination.department_head_approved_at or timezone.now(), snapshot=snapshot)
     recipients = {nomination.user_id}
     recipients.update(nomination.group_members.values_list('userID', flat=True))
     for user in UserAccount.objects.filter(userID__in=recipients, is_active=True):
@@ -3559,7 +3561,7 @@ def _clone_active_assignments_to_attempt_keeping_source_attempt(app, source_atte
 
 
 @transaction.atomic
-def respond_to_assignment(assignment, user, accept, reason=''):
+def respond_to_assignment(assignment, user, accept, reason='', *, signature_consent=False):
     """A panelist accepts or declines their own assignment."""
     if assignment:
         if assignment.application.nomination_id:
@@ -3645,6 +3647,7 @@ def respond_to_assignment(assignment, user, accept, reason=''):
                 raise err
 
     # Keep invitation history independent of subsequent edits to the application.
+    snapshot = _consented_signature(user, signature_consent, faculty) if accept else None
     invitation_snapshot = {
         'research_title': app.research_title, 'lead_researcher': app.lead_researcher,
         'department': app.department, 'status': app.status,
@@ -3659,7 +3662,7 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     reviewing_nomination = nomination_in_progress(app)
     if reviewing_nomination:
         _record_nomination_decision(app.nomination, user, assignment.position, assignment.response,
-                                    assignment.response_reason, assignment.responded_at, faculty)
+                                    assignment.response_reason, assignment.responded_at, faculty, snapshot)
     if not accept and reviewing_nomination:
         app.nomination.status = 'replacement_required'
         app.nomination.save(update_fields=['status'])
@@ -3732,19 +3735,6 @@ def respond_to_assignment(assignment, user, accept, reason=''):
 # ---------------------------------------------------------------------------
 # Signature + panel approval
 # ---------------------------------------------------------------------------
-def _safe_signature_name(faculty, app):
-    return f'{app.applicationID}_{faculty.facultyID}_{uuid.uuid4().hex[:12]}'
-
-
-def save_signature(file_obj, faculty, app):
-    if not file_obj:
-        raise WorkflowError('Choose a signature image to attach.', 'signature_required')
-    detected, content = validate_signature_image(file_obj)
-    ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
-    from django.core.files.base import ContentFile
-    return ContentFile(content, name=f'{_safe_signature_name(faculty, app)}{ext}')
-
-
 def _assigned_panelist_assignment(app, user):
     """Resolve (faculty, assignment) by linked identity only.
 
@@ -3805,6 +3795,16 @@ def _signature_snapshot_content(user, faculty=None):
     return None
 
 
+def _consented_signature(user, consent, faculty=None):
+    # Multipart requests carry strings. Never treat arbitrary truthy values as consent.
+    if consent is not True and consent not in ('true', 'True'):
+        raise WorkflowError('Authorize use of your saved e-signature before signing.', 'signature_consent_required')
+    snapshot = _signature_snapshot_content(user, faculty)
+    if not snapshot:
+        raise WorkflowError('Please set up your e-signature in Profile', 'signature_required')
+    return snapshot
+
+
 def _registered_signature_content(faculty):
     """Return (name, bytes) of the panelist's registered e-signature, if usable."""
     if not faculty or not getattr(faculty, 'user_id', None):
@@ -3829,7 +3829,7 @@ def _registered_signature_content(faculty):
 
 
 @transaction.atomic
-def attach_signature(app, user, file_obj):
+def attach_signature(app, user, file_obj, *, signature_consent=False):
     """Attach the signed image to *this* panelist's approval for *this* app."""
     faculty, assignment = _assigned_panelist_assignment(app, user)
     if not assignment or assignment.response != 'accepted' or assignment.position == 'adviser':
@@ -3838,19 +3838,9 @@ def attach_signature(app, user, file_obj):
         ensure_panel_registration_approved(faculty.user)
     if app.status not in ('submitted', 'pending', 'panel_review'):
         raise WorkflowError('Signatures may only be attached during panel review.', 'locked')
-    snapshot = _signature_snapshot_content(user, faculty)
-    if snapshot:
-        from django.core.files.base import ContentFile
-        snap_name, snap_content, signature_source = snapshot
-        content = ContentFile(snap_content, name=snap_name)
-    elif file_obj is not None:
-        content = save_signature(file_obj, faculty, app)
-        signature_source = 'uploaded'
-    else:
-        raise WorkflowError(
-            'No signature is saved. Add your signature on your Profile page before attaching one.',
-            'signature_required',
-        )
+    from django.core.files.base import ContentFile
+    snap_name, snap_content, signature_source = _consented_signature(user, signature_consent, faculty)
+    content = ContentFile(snap_content, name=snap_name)
     approval, _ = PanelApproval.objects.get_or_create(
         application=app, panelist=faculty, attempt=app.current_attempt,
         defaults={'assignment': assignment, 'reviewer': user, 'status': 'pending'},
@@ -3883,16 +3873,6 @@ def other_reviewers_complete(app):
     if app.panel_chair_id and by_reviewer.get(app.panel_chair_id) != 'approved':
         return False, f'Waiting for {app.panel_chair.name} to approve.'
     return True, ''
-
-
-def _validated_signature_file(file_obj, prefix):
-    """Validate an optional signature upload; return a savable ContentFile."""
-    if file_obj is None:
-        return None
-    detected, content = validate_signature_image(file_obj)
-    ext = '.jpg' if detected == 'jpeg' else f'.{detected}'
-    from django.core.files.base import ContentFile
-    return ContentFile(content, name=f'{prefix}_{uuid.uuid4().hex[:12]}{ext}')
 
 
 def _group_member_names(app):
@@ -4721,7 +4701,7 @@ def _lock_attempt(app, attempt=None):
 
 @transaction.atomic
 def adviser_endorse_application(app, actor, endorsed=True, comments='', signature_file=None, attempt=None,
-                                schedule=None):
+                                schedule=None, *, signature_consent=False):
     _lock_attempt(app, attempt)
     if not _can_act_as_adviser_for_app(actor, app):
         raise WorkflowError('Only the assigned Adviser can endorse this application.', 'forbidden')
@@ -4756,13 +4736,7 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
             raise WorkflowError('This defense is already scheduled.', 'locked')
 
     # Positive endorsement snapshots the adviser's signature at this moment.
-    signature_snapshot = _signature_snapshot_content(actor, app.adviser) if endorsed else None
-    signature_upload = _validated_signature_file(signature_file, f'adviser_{app.applicationID}') if endorsed else None
-    if endorsed and not signature_snapshot and signature_upload is None:
-        raise WorkflowError(
-            'No signature is saved. Add your signature on your Profile page before endorsing.',
-            'signature_required',
-        )
+    signature_snapshot = _consented_signature(actor, signature_consent, app.adviser) if endorsed else None
 
     confirmed_schedule = None
     if endorsed and schedule_values:
@@ -4798,8 +4772,6 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
         from django.core.files.base import ContentFile as _SnapshotContentFile
         snap_name, snap_content, _source = signature_snapshot
         record.signature.save(snap_name, _SnapshotContentFile(snap_content), save=True)
-    elif signature_upload is not None:
-        record.signature.save(signature_upload.name, signature_upload, save=True)
     if endorsed:
         app.status = 'panel_review'
         app.adviser_endorsed_at = timezone.now()
@@ -4850,7 +4822,7 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
 
 
 @transaction.atomic
-def record_panel_decision(app, user, decision, comments='', reason='', file_obj=None, attempt=None):
+def record_panel_decision(app, user, decision, comments='', reason='', file_obj=None, attempt=None, *, signature_consent=False):
     """Panel member review/approval with required signature for approval."""
     _lock_attempt(app, attempt)
     if decision not in ('approved', 'rejected', 'revision_required'):
@@ -4876,25 +4848,9 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
 
     signature_source = None
     if decision == 'approved':
-        # The centralized profile signature is the authoritative source:
-        # formal approval snapshots its bytes onto this attempt's approval
-        # record (and thus the official defense form), so later profile
-        # updates never alter this approval. Legacy panel-registration
-        # signatures and per-application uploads are fallbacks only; a
-        # previously attached snapshot for this attempt is preserved.
-        snapshot = _signature_snapshot_content(user, faculty)
-        if snapshot:
-            snap_name, snap_content, signature_source = snapshot
-            from django.core.files.base import ContentFile
-            approval.signature.save(snap_name, ContentFile(snap_content), save=False)
-        elif file_obj is not None:
-            content = save_signature(file_obj, faculty, app)
-            approval.signature.save(content.name, content, save=False)
-            signature_source = 'uploaded'
-        elif approval.signature:
-            signature_source = 'previously_attached'
-        if not approval.signature:
-            raise WorkflowError('A signature is required before you can approve.', 'signature_required')
+        from django.core.files.base import ContentFile
+        snap_name, snap_content, signature_source = _consented_signature(user, signature_consent, faculty)
+        approval.signature.save(snap_name, ContentFile(snap_content), save=False)
     elif not (reason or comments or '').strip():
         raise WorkflowError('A reason is required for rejection or revision.', 'reason_required')
 
@@ -4943,7 +4899,7 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
 
 
 @transaction.atomic
-def department_head_recommend_application(app, actor, approved=True, comments='', signature_file=None, attempt=None):
+def department_head_recommend_application(app, actor, approved=True, comments='', signature_file=None, attempt=None, *, signature_consent=False):
     _lock_attempt(app, attempt)
     if not can_manage_department(actor, app.department):
         raise WorkflowError('You cannot recommend applications outside your department scope.', 'forbidden')
@@ -4953,13 +4909,7 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
         raise WorkflowError('Department Head recommendation requires completed panel approvals.', 'invalid')
     if not approved and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning an application.', 'reason_required')
-    dh_snapshot = _signature_snapshot_content(actor) if approved else None
-    dh_signature = _validated_signature_file(signature_file, f'dh_{app.applicationID}')
-    if approved and not dh_snapshot and dh_signature is None:
-        raise WorkflowError(
-            'No signature is saved. Add your signature on your Profile page before recommending.',
-            'signature_required',
-        )
+    dh_snapshot = _consented_signature(actor, signature_consent) if approved else None
     record = DefenseApprovalRecord.objects.create(
         application=app, actor=actor, role='department_head', attempt=app.current_attempt,
         action='dh_recommended' if approved else 'dh_returned', comments=comments or '',
@@ -4968,8 +4918,6 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
         from django.core.files.base import ContentFile as _DhContentFile
         snap_name, snap_content, _source = dh_snapshot
         record.signature.save(snap_name, _DhContentFile(snap_content), save=True)
-    elif dh_signature is not None:
-        record.signature.save(dh_signature.name, dh_signature, save=True)
     if approved:
         app.status = 'recommended'
         app.dh_recommended_at = timezone.now()
@@ -5001,7 +4949,7 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
 
 
 @transaction.atomic
-def dean_final_approve_application(app, actor, approved=True, comments='', signature_file=None, attempt=None):
+def dean_final_approve_application(app, actor, approved=True, comments='', signature_file=None, attempt=None, *, signature_consent=False):
     _lock_attempt(app, attempt)
     # Dean only. Admin (including legacy superuser accounts) can never
     # record final approval or substitute for the Dean.
@@ -5015,15 +4963,7 @@ def dean_final_approve_application(app, actor, approved=True, comments='', signa
         raise WorkflowError('Dean final approval requires Department Head recommendation.', 'invalid')
     if not approved and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning an application.', 'reason_required')
-    dean_snapshot = _signature_snapshot_content(actor) if approved else None
-    dean_uploaded = None
-    if signature_file is not None:
-        _detected, dean_uploaded = validate_signature_image(signature_file)
-    if approved and not dean_snapshot and dean_uploaded is None:
-        raise WorkflowError(
-            'No signature is saved. Add your signature on your Profile page before final approval.',
-            'signature_required',
-        )
+    dean_snapshot = _consented_signature(actor, signature_consent) if approved else None
     rec = DefenseApprovalRecord.objects.create(
         application=app, actor=actor, role='dean', attempt=app.current_attempt,
         action='dean_approved' if approved else 'dean_returned', comments=comments or '',
@@ -5032,10 +4972,6 @@ def dean_final_approve_application(app, actor, approved=True, comments='', signa
     dean_signature_bytes = None
     if dean_snapshot:
         dean_signature_name, dean_signature_bytes, _source = dean_snapshot
-    elif dean_uploaded is not None:
-        dean_signature_bytes = dean_uploaded
-        ext = '.jpg' if _detected == 'jpeg' else f'.{_detected}'
-        dean_signature_name = f'dean_{app.applicationID}_{uuid.uuid4().hex[:12]}{ext}'
     if dean_signature_bytes is not None:
         from django.core.files.base import ContentFile
         rec.signature.save(dean_signature_name, ContentFile(dean_signature_bytes), save=True)
@@ -6543,6 +6479,13 @@ def serialize_application(app, user=None, include_history=True, *, approval_queu
             'can_edit': can_edit_application(user, app),
             'can_submit': can_submit_for_group(user, app),
             'can_assign_panels': can_assign_panels(user, app),
+            'can_recommend': bool(app.status == 'panel_review' and app.panel_review_completed_at
+                and can_manage_department(user, app.department) and app.adviser_endorsed_by_id != user.pk
+                and not _is_own_submission(user, app)
+                and not _prior_application_actions(user, app).intersection({'adviser_endorsed', 'panel_approved'})),
+            'can_final_approve': bool(app.status == 'recommended' and app.dh_recommended_at
+                and dean_covers(user, app.department) and app.dh_recommended_by_id != user.pk
+                and not _is_own_submission(user, app) and not _prior_application_actions(user, app)),
             'can_reschedule': bool(data['schedule'] and data['schedule']['can_reschedule']),
         }
     return data

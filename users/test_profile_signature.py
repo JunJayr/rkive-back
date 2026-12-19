@@ -100,17 +100,18 @@ class ProfileSignatureTests(WorkflowTestBase):
         )
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
         for assignment in app.panel_assignments.filter(is_active=True, response='pending'):
-            respond_to_assignment(assignment, assignment.panelist.user, True)
+            respond_to_assignment(assignment, assignment.panelist.user, True, signature_consent=True)
 
         adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         endorsement_record = DefenseApprovalRecord.objects.get(
             application=app, action='adviser_endorsed',
         )
         self.assertEqual(self._read_file_field(endorsement_record.signature), marker_a)
 
-        approval, app = record_panel_decision(app, self.p3.user, 'approved')
+        approval, app = record_panel_decision(app, self.p3.user, 'approved', signature_consent=True)
         self.assertEqual(self._read_file_field(approval.signature), marker_a)
 
         # Updating the profile signatures afterwards must not alter the

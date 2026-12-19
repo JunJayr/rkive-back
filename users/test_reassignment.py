@@ -158,7 +158,8 @@ class ReassignmentTests(WorkflowTestBase):
         app.refresh_from_db()
         adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         app.refresh_from_db()
         previous_attempt = app.current_attempt
         approvals_before = DefenseApprovalRecord.objects.filter(application=app).count()
@@ -187,7 +188,7 @@ class ReassignmentTests(WorkflowTestBase):
         self.assertFalse(adviser_assignment.is_active)
         self.assertEqual(app.nomination.status, 'draft')
         with self.assertRaises(WorkflowError):
-            respond_to_assignment(adviser_assignment, self.p1.user, True)
+            respond_to_assignment(adviser_assignment, self.p1.user, True, signature_consent=True)
 
     def test_only_dean_can_reassign_after_final_approval(self):
         app = self._seeded_app('Final Approval Research')

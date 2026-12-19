@@ -186,7 +186,8 @@ class DefenseEndorsementView(APIView):
         comments = (request.data.get('comments') or request.data.get('reason') or '').strip()
         try:
             updated = adviser_endorse_application(app, request.user, endorsed=endorsed, comments=comments, schedule=request.data,
-                                                 attempt=request.data.get('attempt'))
+                                                 attempt=request.data.get('attempt'),
+                                                 signature_consent=request.data.get('signature_consent'))
         except WorkflowError as exc:
             code = {'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404}.get(exc.code, 400)
             return _error(exc.message, code, code=exc.code)

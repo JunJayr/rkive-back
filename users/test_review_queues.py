@@ -240,13 +240,13 @@ class ReviewQueueTests(WorkflowTestBase):
 
         url = f'panel-nominations/{nomination.pk}/'
         self.assertEqual(self.counts(self.p1)['nominations'], 1)
-        invited = post(self.p1.user, url + 'adviser-review/', decision='approved')
+        invited = post(self.p1.user, url + 'adviser-review/', signature_consent=True, decision='approved')
         self.assertEqual(len(invited['panel_invitations']), len(voters))
         self.assertEqual(self.counts(self.p1)['nominations'], 0)
         concept = nomination.defenses.get()
         self.assertEqual(self.respond(concept.panel_assignments.get(position='adviser')).status_code, 403)
         self.accept_all(concept)
-        post(self.head, url + 'department-head-review/', decision='approved')
+        post(self.head, url + 'department-head-review/', signature_consent=True, decision='approved')
         self.assertEqual(nomination.decisions.filter(role='endorsement').count(), 1)
         self.assertEqual(nomination.decisions.filter(decision='accepted').count(), len(voters))
         for stage in ('concept', 'proposal', 'final'):
@@ -272,7 +272,7 @@ class ReviewQueueTests(WorkflowTestBase):
                     self.client.force_authenticate(user=self.p1.user)
                     stale = self.client.post('/api/' + path + 'endorse/', {'attempt': 1}, format='json')
                     self.assertEqual(stale.status_code, 409)
-                post(self.p1.user, path + 'endorse/', endorsed=True, attempt=attempt,
+                post(self.p1.user, path + 'endorse/', signature_consent=True, endorsed=True, attempt=attempt,
                      date=f'2031-01-{app_id % 28 + 1:02}', start_time='09:00', end_time='10:00',
                      venue_or_link='Room 101')
                 self.assertEqual(self.counts(self.p1)[stage], 0)
@@ -284,7 +284,7 @@ class ReviewQueueTests(WorkflowTestBase):
                 self.assertEqual(Notification.objects.filter(recipient=self.p1.user,
                     metadata__application_id=app_id, category='application_review').count(), attempt)
                 self.assertEqual(self.counts(self.p2)[stage], 1)
-                post(self.p2.user, path + 'approve/', attempt=attempt)
+                post(self.p2.user, path + 'approve/', signature_consent=True, attempt=attempt)
                 self.assertEqual(self.counts(self.p2)[stage], 0)
                 if attempt == 1:
                     post(self.p3.user, path + 'revision/', reason='Update the schedule')
@@ -296,11 +296,11 @@ class ReviewQueueTests(WorkflowTestBase):
                     self.assertFalse(revised['panel_confirmations']['approved'])
                     self.assertTrue(any(d['has_signature'] for d in revised['approvals']))
             for member in voters[1:]:
-                result = post(member.user, path + 'approve/', attempt=2)['application']
+                result = post(member.user, path + 'approve/', signature_consent=True, attempt=2)['application']
             self.assertTrue(result['panel_confirmations']['all_approved'])
             self.assertEqual(len(result['panel_confirmations']['approved']), len(voters))
-            post(self.head, path + 'recommend/', approved=True)
-            final = post(dean, path + 'final-approve/', approved=True)
+            post(self.head, path + 'recommend/', signature_consent=True, approved=True)
+            final = post(dean, path + 'final-approve/', signature_consent=True, approved=True)
             self.assertEqual(final['status'], 'approved')
             self.assertTrue(final['signed_form_ready'])
         self.assertEqual(Notification.objects.filter(recipient=self.p1.user, category='panel_assignment').count(), 0)
@@ -351,6 +351,7 @@ class ReviewQueueTests(WorkflowTestBase):
         def endorse(attempt):
             self.client.force_authenticate(user=self.p1.user)
             return self.client.post(url + 'adviser-review/', {
+            'signature_consent': 'true',
                 'decision': 'approved', 'attempt': attempt,
             }, format='json')
 
@@ -384,7 +385,7 @@ class ReviewQueueTests(WorkflowTestBase):
             self.client.force_authenticate(user=user)
             return self.client.post(url + path + '/', body, format='json')
 
-        self.assertEqual(post(self.p1.user, 'adviser-review', decision='approved').status_code, 200)
+        self.assertEqual(post(self.p1.user, 'adviser-review', decision='approved', signature_consent=True).status_code, 200)
         app = nom.defenses.get()
         accepted = app.panel_assignments.get(position='panel1')
         self.assertEqual(self.respond(accepted).status_code, 200)
@@ -399,7 +400,7 @@ class ReviewQueueTests(WorkflowTestBase):
             self.assertEqual(post(self.other_student, 'submit', replacements=choices).status_code, 403)
             self.assertEqual(post(self.student, 'submit', replacements=choices).status_code, 403)
             self.assertTrue(Notification.objects.filter(recipient=self.p1.user, title='Panel replacement needed').exists())
-            self.assertEqual(post(self.head, 'department-head-review', decision='approved').status_code, 400)
+            self.assertEqual(post(self.head, 'department-head-review', decision='approved', signature_consent=True).status_code, 400)
             self.replace_declined(nom, chair, replacement)
             result = post(self.student, 'submit')
             self.assertEqual(result.status_code, 200, _body(result))
@@ -414,7 +415,7 @@ class ReviewQueueTests(WorkflowTestBase):
             self.assertEqual(self.counts(replacement)['nominations'], 0)
             self.assertGreaterEqual(self.counts(self.p1)['nominations'], 1)
             self.assertNotEqual(post(self.student, 'submit', replacements=choices).status_code, 200)
-            self.assertEqual(post(self.p1.user, 'adviser-review', decision='approved').status_code, 200)
+            self.assertEqual(post(self.p1.user, 'adviser-review', decision='approved', signature_consent=True).status_code, 200)
             self.assertEqual(self.counts(replacement)['nominations'], 1)
             self.assertEqual(app.panel_assignments.filter(is_active=True).count(), 5)
             accepted.refresh_from_db()
@@ -423,13 +424,13 @@ class ReviewQueueTests(WorkflowTestBase):
             self.assertEqual(app.panel_assignments.filter(is_active=True, response='pending',
                                                           responded_at=None).count(), 4)
             self.assertEqual(self.counts(self.p3)['nominations'], 1)
-            self.assertNotEqual(post(self.head, 'department-head-review', decision='approved').status_code, 200)
+            self.assertNotEqual(post(self.head, 'department-head-review', decision='approved', signature_consent=True).status_code, 200)
             self.assertEqual(self.respond(app.panel_assignments.get(position='panel1', is_active=True)).status_code, 200)
         self.assertEqual(nom.defenses.count(), 1)
         self.assertEqual(app.panel_assignments.filter(response='declined', response_reason='Unavailable', is_active=False).count(), 2)
         app.refresh_from_db()
         self.accept_all(app)
-        self.assertEqual(post(self.head, 'department-head-review', decision='approved').status_code, 200)
+        self.assertEqual(post(self.head, 'department-head-review', decision='approved', signature_consent=True).status_code, 200)
 
     def test_review_returns_restart_the_whole_roster_and_preserve_signed_history(self):
         nom = self.make_nomination('Review returns', status='submitted')
@@ -442,7 +443,7 @@ class ReviewQueueTests(WorkflowTestBase):
             return _body(response)
 
         self.p2.user.signature.save('chair.png', self.signature())
-        post(self.p1.user, 'adviser-review', decision='approved')
+        post(self.p1.user, 'adviser-review', decision='approved', signature_consent=True)
         app = nom.defenses.get()
         self.accept_all(app)
         signed = nom.decisions.get(role='panel_chair')
@@ -459,11 +460,11 @@ class ReviewQueueTests(WorkflowTestBase):
             self.assertTrue(any(d['comments'] == 'Revise title' for d in row['submission_history']))
             if attempt == 2:
                 post(self.p1.user, 'adviser-review', decision='rejected', comments='Please correct')
-        post(self.p1.user, 'adviser-review', decision='approved', attempt=3)
+        post(self.p1.user, 'adviser-review', decision='approved', signature_consent=True, attempt=3)
         app.refresh_from_db()
         self.assertEqual(app.panel_assignments.filter(is_active=True, response='pending').count(), 4)
         self.accept_all(app)
-        post(self.head, 'department-head-review', decision='approved', attempt=3)
+        post(self.head, 'department-head-review', decision='approved', signature_consent=True, attempt=3)
         self.assertEqual(nom.decisions.get(pk=signed.pk).signature, signed.signature)
         self.assertNotEqual(nom.decisions.get(role='panel_chair', attempt=3).signature, signed.signature)
 
@@ -575,7 +576,7 @@ class ReviewQueueTests(WorkflowTestBase):
         self.assertEqual(self.counts(self.p2)['nominations'], 0)
         self.assertEqual(self.counts(self.p1)['nominations'], 1)
         url = f'/api/panel-nominations/{nomination.pk}/'
-        approved = self.client.post(url + 'adviser-review/', {'decision': 'approved'}, format='json')
+        approved = self.client.post(url + 'adviser-review/', {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(approved.status_code, 200, _body(approved))
         self.assertEqual(self.counts(self.p2)['nominations'], 1)
         self.assertEqual(self.counts(self.p2)['concept'], 0)

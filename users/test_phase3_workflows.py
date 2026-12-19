@@ -153,29 +153,29 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(nom.status, 'submitted')
         # DH cannot approve before adviser
         with self.assertRaises(WorkflowError):
-            department_head_review_nomination(nom, self.dh, 'approved')
-        nom = adviser_review_nomination(nom, self.adviser_user, 'approved')
+            department_head_review_nomination(nom, self.dh, 'approved', signature_consent=True)
+        nom = adviser_review_nomination(nom, self.adviser_user, 'approved', signature_consent=True)
         self.assertEqual(nom.status, 'panel_invited')
         # invitations seeded
         app = ApplicationDefense.objects.get(nomination=nom)
         self.assertTrue(app.panel_assignments.filter(is_active=True).exists())
         # panel accepts but nomination still not auto-approved
         for a in app.panel_assignments.filter(is_active=True, source='nomination'):
-            respond_to_assignment(a, a.panelist.user, True)
+            respond_to_assignment(a, a.panelist.user, True, signature_consent=True)
         nom.refresh_from_db()
         self.assertEqual(nom.status, 'panel_invited')
-        nom = department_head_review_nomination(nom, self.dh, 'approved')
+        nom = department_head_review_nomination(nom, self.dh, 'approved', signature_consent=True)
         self.assertEqual(nom.status, 'approved')
         self.assertIsNotNone(nom.department_head_approved_at)
 
     def test_defense_chain_and_invalidations(self):
         nom = self.make_submitted_nomination()
-        adviser_review_nomination(nom, self.adviser_user, 'approved')
+        adviser_review_nomination(nom, self.adviser_user, 'approved', signature_consent=True)
         app = ApplicationDefense.objects.get(nomination=nom)
         # accept all invitations
         for a in app.panel_assignments.filter(is_active=True, source='nomination'):
-            respond_to_assignment(a, a.panelist.user, True)
-        department_head_review_nomination(nom, self.dh, 'approved')
+            respond_to_assignment(a, a.panelist.user, True, signature_consent=True)
+        department_head_review_nomination(nom, self.dh, 'approved', signature_consent=True)
 
         # move app to submitted-like state for endorsement
         app.status = 'submitted'
@@ -184,30 +184,31 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
 
         # panel cannot decide before endorsement
         with self.assertRaises(WorkflowError):
-            record_panel_decision(app, self.chair_user, 'approved', file_obj=sig('c.png'))
+            record_panel_decision(app, self.chair_user, 'approved', file_obj=sig('c.png'), signature_consent=True)
 
         app = adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         self.assertEqual(app.status, 'panel_review')
         self.assertTrue(is_endorsed_for_attempt(app))
 
         # panel approvals with signatures
         for u in [self.chair_user, self.p1_user, self.p2_user]:
-            record_panel_decision(app, u, 'approved', file_obj=sig(f'{u.userID}.png'))
+            record_panel_decision(app, u, 'approved', file_obj=sig(f'{u.userID}.png'), signature_consent=True)
         app.refresh_from_db()
         self.assertEqual(app.status, 'panel_review') # waiting last? p3 remaining
-        record_panel_decision(app, self.p3_user, 'approved', file_obj=sig('p3.png'))
+        record_panel_decision(app, self.p3_user, 'approved', file_obj=sig('p3.png'), signature_consent=True)
         app.refresh_from_db()
         self.assertEqual(app.status, 'panel_review')
         self.assertIsNotNone(app.panel_review_completed_at)
 
         # dean cannot approve before DH recommendation
         with self.assertRaises(WorkflowError):
-            dean_final_approve_application(app, self.dean, approved=True)
-        app = department_head_recommend_application(app, self.dh, approved=True)
+            dean_final_approve_application(app, self.dean, approved=True, signature_consent=True)
+        app = department_head_recommend_application(app, self.dh, approved=True, signature_consent=True)
         self.assertEqual(app.status, 'recommended')
-        app = dean_final_approve_application(app, self.dean, approved=True, comments='ok')
+        app = dean_final_approve_application(app, self.dean, approved=True, comments='ok', signature_consent=True)
         self.assertEqual(app.status, 'approved')
         self.assertIsNotNone(app.dean_approved_at)
         self.assertTrue(DefenseApprovalRecord.objects.filter(application=app, action='dean_approved').exists())
@@ -244,17 +245,18 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
 
     def test_old_panel_approvals_do_not_satisfy_new_attempt(self):
         nom = self.make_submitted_nomination()
-        adviser_review_nomination(nom, self.adviser_user, 'approved')
+        adviser_review_nomination(nom, self.adviser_user, 'approved', signature_consent=True)
         app = ApplicationDefense.objects.get(nomination=nom)
         for a in app.panel_assignments.filter(is_active=True, source='nomination'):
-            respond_to_assignment(a, a.panelist.user, True)
-        department_head_review_nomination(nom, self.dh, 'approved')
+            respond_to_assignment(a, a.panelist.user, True, signature_consent=True)
+        department_head_review_nomination(nom, self.dh, 'approved', signature_consent=True)
         app.status='submitted'; app.submitted_at=timezone.now(); app.save(update_fields=['status','submitted_at'])
         adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         for u in [self.chair_user, self.p1_user, self.p2_user, self.p3_user]:
-            record_panel_decision(app, u, 'approved', file_obj=sig(f'old-{u.userID}.png'))
+            record_panel_decision(app, u, 'approved', file_obj=sig(f'old-{u.userID}.png'), signature_consent=True)
         app.refresh_from_db()
         self.assertIsNotNone(app.panel_review_completed_at)
 
@@ -272,18 +274,19 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         self.assertTrue(PanelApproval.objects.filter(application=app, attempt=old_attempt).exists())
         self.assertIsNone(app.panel_review_completed_at)
         with self.assertRaises(WorkflowError):
-            department_head_recommend_application(app, self.dh, approved=True)
+            department_head_recommend_application(app, self.dh, approved=True, signature_consent=True)
     def test_decline_after_endorsement_invalidates_and_requires_reendorsement(self):
         nom = self.make_submitted_nomination()
-        adviser_review_nomination(nom, self.adviser_user, 'approved')
+        adviser_review_nomination(nom, self.adviser_user, 'approved', signature_consent=True)
         app = ApplicationDefense.objects.get(nomination=nom)
         for a in app.panel_assignments.filter(is_active=True, source='nomination'):
-            respond_to_assignment(a, a.panelist.user, True)
-        department_head_review_nomination(nom, self.dh, 'approved')
+            respond_to_assignment(a, a.panelist.user, True, signature_consent=True)
+        department_head_review_nomination(nom, self.dh, 'approved', signature_consent=True)
         app.status = 'submitted'; app.submitted_at = timezone.now(); app.save(update_fields=['status','submitted_at'])
         adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
             'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
-            'end_time': '10:00', 'venue_or_link': 'Room 100'})
+            'end_time': '10:00', 'venue_or_link': 'Room 100'},
+            signature_consent=True)
         app.refresh_from_db()
         old_attempt = app.current_attempt
         # create a replacement scenario: mark p2 assignment pending to simulate decline action, then decline
@@ -304,4 +307,4 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         self.assertTrue(PanelAssignment.objects.filter(application=app, panelist=self.p2, attempt=old_attempt).exists())
         # cannot proceed to panel review without new endorsement
         with self.assertRaises(WorkflowError):
-            record_panel_decision(app, self.chair_user, 'approved', file_obj=sig('c2.png'))
+            record_panel_decision(app, self.chair_user, 'approved', file_obj=sig('c2.png'), signature_consent=True)

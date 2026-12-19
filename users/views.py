@@ -1318,12 +1318,12 @@ class FacultyApplicationReviewView(APIView):
                 else:
                     if review_status == 'approved':
                         # Final nomination approval is DH-only and requires adviser/invitation flow.
-                        obj = department_head_review_nomination(obj, request.user, 'approved', comments)
+                        obj = department_head_review_nomination(obj, request.user, 'approved', comments, signature_consent=request.data.get('signature_consent'))
                     elif can_manage_department(request.user, obj.department) and obj.status in ('adviser_approved', 'panel_invited'):
-                        obj = department_head_review_nomination(obj, request.user, review_status, comments)
+                        obj = department_head_review_nomination(obj, request.user, review_status, comments, signature_consent=request.data.get('signature_consent'))
                     else:
                         # Adviser (or authorized legacy reviewer) handles pre-DH decisions.
-                        obj = adviser_review_nomination(obj, request.user, review_status, comments)
+                        obj = adviser_review_nomination(obj, request.user, review_status, comments, signature_consent=request.data.get('signature_consent'))
                     review = record_application_review(obj, review_status, request.user, comments, committee_decision=committee_decision)
             except WorkflowError as exc:
                 return JsonResponse({'error': exc.message, 'code': exc.code}, status=409 if exc.code in ('locked','conflict') else 403 if exc.code=='forbidden' else 400)
@@ -1336,6 +1336,7 @@ class FacultyApplicationReviewView(APIView):
             try:
                 review, obj = record_panel_decision(
                     obj, request.user, review_status, comments=comments, reason=comments,
+                    signature_consent=request.data.get('signature_consent'),
                 )
             except WorkflowError as exc:
                 return JsonResponse({'error': exc.message, 'code': exc.code}, status=409 if exc.code in ('locked','conflict') else 403 if exc.code=='forbidden' else 400)

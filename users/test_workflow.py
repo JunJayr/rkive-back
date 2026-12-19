@@ -299,7 +299,7 @@ class WorkflowTestBase(MediaIsolatedTestCase, APITestCase):
         self.client.force_authenticate(user=assignment.panelist.user)
         return self.client.post(
             f'/api/panel/assignments/{assignment.assignmentID}/respond/',
-            {'decision': 'accept' if accept else 'decline', 'reason': reason},
+            {'signature_consent': accept, 'decision': 'accept' if accept else 'decline', 'reason': reason},
             format='json',
         )
 
@@ -592,6 +592,7 @@ class ApprovalSignatureTests(WorkflowTestBase):
         # Move to panel_review via adviser endorsement.
         self.client.force_authenticate(user=self.p5.user)
         endorse = self.client.post(f'/api/applications/{self.app.applicationID}/endorse/', {
+            'signature_consent': 'true',
             'endorsed': True, 'date': '2026-12-20', 'start_time': '09:00',
             'end_time': '10:00', 'venue_or_link': 'Room 101',
         }, format='json')
@@ -600,7 +601,7 @@ class ApprovalSignatureTests(WorkflowTestBase):
 
     def test_approval_requires_own_accepted_assignment_and_signature(self):
         approval = self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{self.app.applicationID}/approve/', {'signature_consent': 'true'}, format='multipart'
         )
         self.assertEqual(approval.status_code, 403, _body(approval))
 
@@ -610,18 +611,24 @@ class ApprovalSignatureTests(WorkflowTestBase):
         UserAccount.objects.filter(pk=self.p1.user.pk).update(signature='')
         PanelRegistration.objects.filter(user=self.p1.user).update(signature='')
         no_signature = self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{self.app.applicationID}/approve/', {'signature_consent': 'true'}, format='multipart'
         )
         self.assertEqual(no_signature.status_code, 400, _body(no_signature))
         self.assertEqual(_body(no_signature)['code'], 'signature_required')
 
+        bypass = self.client.post(
+            f'/api/applications/{self.app.applicationID}/approve/',
+            {'signature_consent': 'true', 'signature': self.signature()}, format='multipart',
+        )
+        self.assertEqual(_body(bypass)['code'], 'signature_required')
+        self._give_signature(self.p1.user)
         attached = self.client.post(
             f'/api/applications/{self.app.applicationID}/signature/',
-            {'signature': self.signature((0, 0, 255), 'alice.png')}, format='multipart',
+            {'signature_consent': 'true', 'signature': self.signature((0, 0, 255), 'alice.png')}, format='multipart',
         )
         self.assertEqual(attached.status_code, 201, _body(attached))
         approved = self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{self.app.applicationID}/approve/', {'signature_consent': 'true'}, format='multipart'
         )
         self.assertEqual(approved.status_code, 200, _body(approved))
         record = PanelApproval.objects.get(
@@ -630,6 +637,14 @@ class ApprovalSignatureTests(WorkflowTestBase):
         self.assertEqual(record.status, 'approved')
         self.assertTrue(record.signature)
         self.assertEqual(record.attempt, self.app.current_attempt)
+
+    def test_signing_requires_explicit_consent(self):
+        self.client.force_authenticate(user=self.p1.user)
+        for action in ('signature', 'approve'):
+            for payload in ({}, {'signature_consent': 'false'}, {'signature_consent': '1'}):
+                response = self.client.post(f'/api/applications/{self.app.pk}/{action}/', payload, format='multipart')
+                self.assertEqual(_body(response)['code'], 'signature_consent_required')
+        self.assertFalse(PanelApproval.objects.filter(application=self.app, panelist=self.p1, status='approved').exists())
 
     def test_rejection_reason_is_required_and_visible(self):
         self.client.force_authenticate(user=self.p3.user)
@@ -656,10 +671,10 @@ class ApprovalSignatureTests(WorkflowTestBase):
         self.client.force_authenticate(user=self.p1.user)
         self.client.post(
             f'/api/applications/{self.app.applicationID}/signature/',
-            {'signature': self.signature((0, 0, 255), 'alice.png')}, format='multipart',
+            {'signature_consent': 'true', 'signature': self.signature((0, 0, 255), 'alice.png')}, format='multipart',
         )
         self.assertEqual(self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{self.app.applicationID}/approve/', {'signature_consent': 'true'}, format='multipart'
         ).status_code, 200)
 
         self.client.force_authenticate(user=self.p2.user)
@@ -696,12 +711,12 @@ class ApprovalSignatureTests(WorkflowTestBase):
 
         self.client.force_authenticate(user=self.p1.user)
         self.assertEqual(self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{self.app.applicationID}/approve/', {'signature_consent': 'true'}, format='multipart'
         ).status_code, 200)
 
         self.client.force_authenticate(user=self.p2.user)
         self.assertEqual(self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{self.app.applicationID}/approve/', {'signature_consent': 'true'}, format='multipart'
         ).status_code, 200)
 
         # The signed form is gated until every assigned panelist approves.
@@ -711,17 +726,17 @@ class ApprovalSignatureTests(WorkflowTestBase):
 
         self.client.force_authenticate(user=self.p3.user)
         self.assertEqual(self.client.post(
-            f'/api/applications/{self.app.applicationID}/approve/', {}, format='multipart'
+            f'/api/applications/{self.app.applicationID}/approve/', {'signature_consent': 'true'}, format='multipart'
         ).status_code, 200)
 
         # Complete chain: DH recommendation + Dean final approval required for signed form.
         self.client.force_authenticate(user=self.head)
-        rec = self.client.post(f'/api/applications/{self.app.applicationID}/recommend/', {'approved': True}, format='json')
+        rec = self.client.post(f'/api/applications/{self.app.applicationID}/recommend/', {'signature_consent': 'true', 'approved': True}, format='json')
         self.assertEqual(rec.status_code, 200, _body(rec))
         dean = UserAccount.objects.create_user(email='deansig@example.com', password='pass12345', first_name='Dean', last_name='Sig', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
         self._give_signature(dean)
         self.client.force_authenticate(user=dean)
-        fin = self.client.post(f'/api/applications/{self.app.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        fin = self.client.post(f'/api/applications/{self.app.applicationID}/final-approve/', {'signature_consent': 'true', 'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))
 
         self.client.force_authenticate(user=self.student)
@@ -781,6 +796,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
             self.assertIsNotNone(app.adviser_id, 'Test setup error: application needs assigned adviser before endorsement.')
             self.client.force_authenticate(user=app.adviser.user)
             endorse = self.client.post(f'/api/applications/{app.applicationID}/endorse/', {
+            'signature_consent': 'true',
                 'endorsed': True, 'date': '2026-12-20', 'start_time': '09:00',
                 'end_time': '10:00', 'venue_or_link': 'Room 101',
             }, format='json')
@@ -789,13 +805,13 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.client.force_authenticate(user=faculty.user)
         attached = self.client.post(
             f'/api/applications/{app.applicationID}/signature/',
-            {'signature': self.signature(color=(0, 0, faculty.facultyID), name=f'sig-{faculty.facultyID}.png')},
+            {'signature_consent': 'true', 'signature': self.signature(color=(0, 0, faculty.facultyID), name=f'sig-{faculty.facultyID}.png')},
             format='multipart',
         )
         self.assertIn(attached.status_code, (201, 400), _body(attached))  # may fail if already attached/locked; decision call below carries signature
         approved = self.client.post(
             f'/api/applications/{app.applicationID}/approve/',
-            {'signature': self.signature(color=(0, 0, faculty.facultyID), name=f'sig2-{faculty.facultyID}.png')},
+            {'signature_consent': 'true', 'signature': self.signature(color=(0, 0, faculty.facultyID), name=f'sig2-{faculty.facultyID}.png')},
             format='multipart'
         )
         self.assertEqual(approved.status_code, 200, _body(approved))
@@ -863,7 +879,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         # New flow: adviser review is required before invitations are sent.
         record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
         self.client.force_authenticate(user=self.p1.user)
-        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'decision': 'approved'}, format='json')
+        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(adv.status_code, 200, _body(adv))
 
         draft = ApplicationDefense.objects.get(
@@ -898,7 +914,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.accept_all(draft)
         record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
         self.client.force_authenticate(user=self.head)
-        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'decision': 'approved'}, format='json')
+        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(dh.status_code, 200, _body(dh))
         self.client.force_authenticate(user=self.student)
         opened = self.client.post('/api/applications/', {
@@ -918,7 +934,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         # Adviser review is required before invitations are sent.
         record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
         self.client.force_authenticate(user=self.p1.user)
-        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'decision': 'approved'}, format='json')
+        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(adv.status_code, 200, _body(adv))
 
         draft = ApplicationDefense.objects.get(
@@ -938,7 +954,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
         # Department Head final approval is required.
         self.client.force_authenticate(user=self.head)
-        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'decision': 'approved'}, format='json')
+        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(dh.status_code, 200, _body(dh))
         record.refresh_from_db()
         self.assertEqual(record.status, 'approved')
@@ -956,7 +972,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         nomination = self.create_nomination(title, submit=True)
         record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
         self.client.force_authenticate(user=self.p1.user)
-        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'decision': 'approved'}, format='json')
+        adv = self.client.post(f'/api/panel-nominations/{record.panelID}/adviser-review/', {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(adv.status_code, 200, _body(adv))
 
         concept = ApplicationDefense.objects.get(
@@ -965,7 +981,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.accept_all(concept)
         # DH must approve nomination before concept stage gate is satisfied.
         self.client.force_authenticate(user=self.head)
-        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'decision': 'approved'}, format='json')
+        dh = self.client.post(f'/api/panel-nominations/{record.panelID}/department-head-review/', {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(dh.status_code, 200, _body(dh))
         concept.refresh_from_db()
         concept.datetime_defense = '2026-12-20 09:00 AM'
@@ -978,14 +994,14 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         concept.refresh_from_db()
         # Panel reviews complete -> DH recommendation -> Dean final approval.
         self.client.force_authenticate(user=self.head)
-        rec = self.client.post(f'/api/applications/{concept.applicationID}/recommend/', {'approved': True}, format='json')
+        rec = self.client.post(f'/api/applications/{concept.applicationID}/recommend/', {'signature_consent': 'true', 'approved': True}, format='json')
         self.assertEqual(rec.status_code, 200, _body(rec))
         concept.refresh_from_db()
         self.assertEqual(concept.status, 'recommended')
         dean = UserAccount.objects.create_user(email='deanstage@example.com', password='pass12345', first_name='Dean', last_name='Stage', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
         self._give_signature(dean)
         self.client.force_authenticate(user=dean)
-        fin = self.client.post(f'/api/applications/{concept.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        fin = self.client.post(f'/api/applications/{concept.applicationID}/final-approve/', {'signature_consent': 'true', 'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))
         concept.refresh_from_db()
         self.assertEqual(concept.status, 'approved')
@@ -1077,6 +1093,8 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertEqual([n['nomination_id'] for n in _body(self.client.get(queue))], [key])
         url = f'/api/panel-nominations/{key}/adviser-review/'
         result = self.client.post(url, {'decision': 'approved'}, format='json')
+        self.assertEqual(_body(result)['code'], 'signature_consent_required')
+        result = self.client.post(url, {'decision': 'approved', 'signature_consent': True}, format='json')
         self.assertEqual(result.status_code, 200, _body(result))
         rows = _body(self.client.get(queue))
         # The decided nomination remains in the adviser's reviewed history
@@ -1102,7 +1120,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.p5.user.save(update_fields=['is_active'])
         self.client.force_authenticate(user=self.p1.user)
         result = self.client.post(f'/api/panel-nominations/{key}/adviser-review/',
-                                  {'decision': 'approved'}, format='json')
+                                  {'signature_consent': 'true', 'decision': 'approved'}, format='json')
         self.assertEqual(_body(result)['code'], 'blocked')
         self.assertEqual(PanelApplication.objects.get(pk=key).status, 'submitted')
         self.assertFalse(ApplicationDefense.objects.filter(nomination_id=key).exists())
@@ -1220,12 +1238,12 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
         # DH recommendation + Dean final approval are required before signed form release.
         self.client.force_authenticate(user=self.head)
-        rec = self.client.post(f'/api/applications/{app.applicationID}/recommend/', {'approved': True}, format='json')
+        rec = self.client.post(f'/api/applications/{app.applicationID}/recommend/', {'signature_consent': 'true', 'approved': True}, format='json')
         self.assertEqual(rec.status_code, 200, _body(rec))
         dean = UserAccount.objects.create_user(email='deanroster@example.com', password='pass12345', first_name='Dean', last_name='Roster', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
         self._give_signature(dean)
         self.client.force_authenticate(user=dean)
-        fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'signature_consent': 'true', 'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))
 
         self.client.force_authenticate(user=self.student)
@@ -1271,7 +1289,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
         # Explicit DH recommendation required.
         self.client.force_authenticate(user=self.head)
-        rec = self.client.post(f'/api/applications/{app.applicationID}/recommend/', {'approved': True}, format='json')
+        rec = self.client.post(f'/api/applications/{app.applicationID}/recommend/', {'signature_consent': 'true', 'approved': True}, format='json')
         self.assertEqual(rec.status_code, 200, _body(rec))
         app.refresh_from_db()
         self.assertEqual(app.status, 'recommended')
@@ -1279,7 +1297,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         dean = UserAccount.objects.create_user(email='deangate@example.com', password='pass12345', first_name='Dean', last_name='Gate', account_type='dean', is_dean=True, is_faculty=False, is_student=False)
         self._give_signature(dean)
         self.client.force_authenticate(user=dean)
-        fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'approved': True}, format='multipart')
+        fin = self.client.post(f'/api/applications/{app.applicationID}/final-approve/', {'signature_consent': 'true', 'approved': True}, format='multipart')
         self.assertEqual(fin.status_code, 200, _body(fin))
         app.refresh_from_db()
         self.assertEqual(app.status, 'approved')
@@ -1304,6 +1322,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         # Endorsement required before panel review decisions.
         self.client.force_authenticate(user=self.p1.user)
         endorse = self.client.post(f'/api/applications/{rejected_app.applicationID}/endorse/', {
+            'signature_consent': True,
             'endorsed': True, 'date': '2026-12-21', 'start_time': '10:00',
             'end_time': '11:00', 'venue_or_link': 'Room 102',
         }, format='json')

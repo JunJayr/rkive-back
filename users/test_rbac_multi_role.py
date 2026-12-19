@@ -180,7 +180,7 @@ class MultiRoleRBACTests(APITestCase):
             dh_recommended_at=timezone.now(), dh_recommended_by=actor,
         )
         with self.assertRaises(WorkflowError) as ctx:
-            dean_final_approve_application(app, actor, approved=True, comments='ok')
+            dean_final_approve_application(app, actor, approved=True, comments='ok', signature_consent=True)
         self.assertEqual(ctx.exception.code, 'forbidden')
 
         app2 = ApplicationDefense.objects.create(
@@ -191,5 +191,5 @@ class MultiRoleRBACTests(APITestCase):
             adviser_endorsed_by=actor,
         )
         with self.assertRaises(WorkflowError) as ctx:
-            department_head_recommend_application(app2, actor, approved=True, comments='ok')
+            department_head_recommend_application(app2, actor, approved=True, comments='ok', signature_consent=True)
         self.assertEqual(ctx.exception.code, 'forbidden')
