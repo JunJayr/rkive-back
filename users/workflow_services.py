@@ -600,10 +600,10 @@ def validate_registration_adviser(adviser_id):
     adviser = Faculty.objects.filter(facultyID=adviser_id).select_related('user').first()
     if not adviser or not adviser.user_id:
         raise WorkflowError('Select a valid Adviser account for registration approval.', 'invalid')
-    if not has_role(adviser.user, 'panel') or is_admin(adviser.user):
-        raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
     if not adviser.user.is_active:
         raise WorkflowError('Selected adviser account is inactive.', 'invalid')
+    if not has_role(adviser.user, 'panel') or is_admin(adviser.user):
+        raise WorkflowError('Selected adviser must be a Panel/Adviser account.', 'invalid')
     return adviser
 
 
@@ -1142,8 +1142,9 @@ def reconcile_admin_created_panel_registrations(actor=None, apply=False, user_id
         Q(account_type='panel') | Q(is_faculty=True)
         | Q(role_assignments__role='panel', role_assignments__revoked_at__isnull=True),
     ).select_related('faculty_profile').order_by('userID')
+    from . import rbac as _rbac
     for user in panel_users:
-        if not has_role(user, 'panel'):
+        if 'panel' not in _rbac.get_assigned_roles(user):
             continue
         if wanted is not None and user.userID not in wanted:
             continue
@@ -1724,7 +1725,8 @@ def review_pending_registration(pending, actor, decision, reason=''):
     """
     decision = _normalize_pending_decision(decision)
     pending = PendingRegistration.objects.select_for_update().get(pk=pending.pk)
-    if is_admin(actor) or not actor.is_active:
+    if (is_admin(actor) or getattr(actor, 'is_staff', False)
+            or getattr(actor, 'is_superuser', False) or not actor.is_active):
         raise WorkflowError('Only the assigned academic reviewer may decide.', 'forbidden')
     if pending.status != 'submitted':
         raise WorkflowError('This registration is not awaiting review.', 'invalid')
@@ -2449,7 +2451,7 @@ def department_head_review_nomination(nomination, actor, decision, comments='', 
     if not can_manage_department(actor, nomination.department):
         raise WorkflowError('You cannot review nominations outside your department scope.', 'forbidden')
     if _is_own_submission(actor, nomination) or getattr(nomination, 'adviser_approved_by_id', None) == actor.pk or NominationDecision.objects.filter(
-        nomination=nomination, attempt=nomination.current_attempt, actor=actor, role='endorsement',
+        nomination=nomination, attempt=nomination.current_attempt, actor_id=actor.pk, role='endorsement',
     ).exists():
         raise WorkflowError('You cannot approve a nomination you submitted or endorsed.', 'forbidden')
     if attempt is not None and str(attempt) != str(nomination.current_attempt):

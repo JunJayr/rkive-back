@@ -9,7 +9,7 @@ def sync_panel_faculty_profile(sender, instance, **kwargs):
     try:
         from .services import ensure_faculty_profile
         from . import rbac
-        if rbac.has_role(instance, 'panel'):
+        if 'panel' in rbac.get_assigned_roles(instance):
             ensure_faculty_profile(instance)
     except Exception:
         # Profile sync should not block account saves.

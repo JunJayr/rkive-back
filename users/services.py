@@ -131,7 +131,7 @@ def ensure_faculty_profile(user):
     keep stable identity by ``Faculty.user`` and sync display name/department
     from the user account.
     """
-    if not user or not has_role(user, 'panel'):
+    if not user or 'panel' not in rbac.get_assigned_roles(user):
         return None
 
     department = (getattr(user, 'department', '') or '').strip() or None

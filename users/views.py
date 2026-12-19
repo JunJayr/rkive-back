@@ -203,8 +203,10 @@ class UserRoleView(APIView):
             'faculty_id': getattr(faculty_profile, 'facultyID', None),
             'is_staff': bool(request.user.is_staff),
             'is_superuser': bool(request.user.is_superuser),
-            'is_dean': rbac.has_role(request.user, 'dean'),
-            'is_headdept': rbac.has_role(request.user, 'department_head'),
+            'is_dean': (account_type == 'admin' and bool(getattr(request.user, 'is_dean', False)))
+                       or rbac.has_role(request.user, 'dean'),
+            'is_headdept': (account_type == 'admin' and bool(getattr(request.user, 'is_headdept', False)))
+                           or rbac.has_role(request.user, 'department_head'),
             'is_student': rbac.has_role(request.user, 'student'),
             'program_scope': getattr(request.user, 'program_scope', None) or [],
             'can_manage_system': can_manage_system(request.user),
