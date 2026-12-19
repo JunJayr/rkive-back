@@ -739,7 +739,7 @@ def submit_student_registration(user, data):
     ])
     notify(adviser.user, 'Student registration submitted',
            f'{full_name(user) or user.email} submitted academic registration and selected you as Adviser.',
-           'registration', '/panel', {'student_id': user.userID, 'department': dept, 'attempt': user.registration_attempts})
+           'registration', '/panel/reviews?queue=registrations', {'student_id': user.userID, 'department': dept, 'attempt': user.registration_attempts})
     log_audit(user, 'registration.submitted', target=user,
               summary='Submitted student academic registration.',
               metadata={
@@ -1058,7 +1058,7 @@ def review_panel_registration(registration, actor, decision, reason=''):
     registration.save()
     notify(registration.user, 'Panel registration decision',
            f'Your panel registration was {decision.replace("_", " ")}.' + (f' Reason: {registration.decision_reason}' if registration.decision_reason else ''),
-           'panel_registration', '/panel', {'status': decision})
+           'panel_registration', '/panel/dashboard', {'status': decision})
     log_audit(actor, f'panel_registration.{decision}', target=registration,
               summary=f'Panel registration {decision}.',
               metadata={'user_id': registration.user_id, 'reason': registration.decision_reason})
@@ -1436,7 +1436,7 @@ def submit_pending_student_registration(data):
         )
     notify(adviser.user, 'Student registration submitted',
            f'{pending.full_name or email} submitted a registration and selected you as Adviser.',
-           'registration', '/panel', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
+           'registration', '/panel/reviews?queue=registrations', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
     log_audit(None, 'pending_registration.submitted', target=pending,
               summary='Submitted pending student registration.',
               metadata={'kind': 'student', 'department': department.name,
@@ -1566,7 +1566,7 @@ def resubmit_pending_registration(pending, data, signature_file=None):
     if pending.kind == 'student' and pending.adviser_id and pending.adviser.user:
         notify(pending.adviser.user, 'Student registration resubmitted',
                f'{pending.full_name or pending.email} corrected and resubmitted their registration.',
-               'registration', '/panel', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
+               'registration', '/panel/reviews?queue=registrations', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
     elif pending.kind == 'panel':
         notify_registration_heads(pending.department, 'Panel registration resubmitted',
                                 f'{pending.full_name or pending.email} corrected and resubmitted their panel registration.',
@@ -1772,7 +1772,7 @@ def review_pending_registration(pending, actor, decision, reason=''):
               metadata={'kind': pending.kind, 'reason': pending.decision_reason,
                         'user_id': created_user.userID if created_user else None})
     if created_user is not None:
-        link = '/user' if pending.kind == 'student' else '/panel'
+        link = '/user' if pending.kind == 'student' else '/panel/dashboard'
         notify(created_user, 'Registration approved',
                f'Your RKIVE {pending.kind} registration was approved. You can now sign in.',
                'registration', link, {'pending_registration_id': pending.pendingID, 'kind': pending.kind})
@@ -3222,7 +3222,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
                 f'You were replaced as {assignment.get_position_display()} for '
                 f'{app.research_title or "a defense application"}.'
                 + (f' Reason: {reason.strip()}' if (reason or '').strip() else ''),
-                'panel_assignment', '/panel',
+                'panel_assignment', '/panel/dashboard',
                 {'assignment_id': old.assignmentID, 'application_id': app.applicationID},
             )
     link_user = faculty.user
@@ -3302,7 +3302,7 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
             f'You were removed as {assignment.get_position_display()} for '
             f'{app.research_title or "a defense application"}.'
             + (f' Reason: {reason.strip()}' if (reason or '').strip() else ''),
-            'panel_assignment', '/panel',
+            'panel_assignment', '/panel/dashboard',
             {'assignment_id': assignment_id, 'application_id': app.applicationID},
         )
     return assignment
@@ -3378,7 +3378,7 @@ def request_assignment_change(app, assignment, actor, faculty, reason=''):
         notify(
             app.adviser.user, 'Panel reassignment requested',
             f'A reassignment was requested for {app.research_title or "a defense application"}. Reason: {reason.strip()}',
-            'workflow', '/panel', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
+            'workflow', '/panel/dashboard', {'application_id': app.applicationID, 'assignment_id': assignment.assignmentID},
         )
     log_audit(
         actor, 'application.reassignment_requested', target=app,
@@ -4286,7 +4286,7 @@ def list_panel_students(user, params):
         'total_students': len({r['student']['user_id'] for r in results}),
         'active_research_groups': sum(active(r) for r in results),
         'active_advisees': sum(active(r) and r['my_role'].startswith('adviser') for r in results),
-        'panel_assignments': sum('panelist' in r['my_role'] for r in results),
+        'panel_assignments': sum(active(r) and 'panelist' in r['my_role'] for r in results),
         'students_with_upcoming_defenses': len(schedule_map),
         'completed_defenses': sum(r['status'] == 'approved' for r in results),
     }
@@ -4322,13 +4322,8 @@ def list_panel_students(user, params):
         rows.sort(key=lambda r: (r['lead_researcher'] or r['student']['name']).casefold())
     elif sort in ('defense_date', 'next_defense'):
         rows.sort(key=lambda r: (r['next_defense'] or {}).get('date') or '9999')
-    # The Students tab shows pre-application groups above its paginated table.
-    sections = {}
-    if params.get('tab') == 'students':
-        sections['initial_groups'] = [row for row in rows if row['application_id'] is None]
-        rows = [row for row in rows if row['application_id'] is not None]
     items, meta = paginate_queryset(rows, params.get('page'), params.get('page_size'), default_size=10, max_size=50)
-    return {**meta, **sections, 'results': items, 'stats': stats}
+    return {**meta, 'results': items, 'stats': stats}
 
 
 def panel_faculty_can_view_student(app, faculty):
@@ -4409,7 +4404,6 @@ def get_panel_student_detail(user, application_id):
     previous = ApplicationDefense.objects.filter(related).exclude(pk=app.pk).prefetch_related('panel_assignments')
     history = []
     from .academic_admin_views import _assigned_panelist, _assigned_adviser, _can_access_record
-    from .models import GradingRubric
     for other in [app, *previous]:
         if _research_group_key(other) != group_key or not panel_faculty_can_view_student(other, faculty):
             continue
@@ -4427,8 +4421,6 @@ def get_panel_student_detail(user, application_id):
                     attempt__lt=other.current_attempt).filter(Q(stage=stage_of(other)) | Q(stage='')).order_by('pk')],
                 *reversed(row.get('schedule_history') or []),
             ],
-            'can_score': panel and other.status != 'draft' and GradingRubric.objects.filter(is_active=True).exists(),
-            'has_scores': accessible and other.panel_scores.exists(),
             'has_revisions': accessible and bool(panel or _assigned_adviser(user, other)) and other.revision_items.exists(),
         })
     history.sort(key=lambda row: row['created_at'] or '')
@@ -5706,10 +5698,10 @@ def notify_schedule_conflicts(schedule, conflicts, actor):
     for faculty in Faculty.objects.filter(facultyID__in=faculty_ids):
         if faculty.user and getattr(faculty.user, 'is_active', False):
             notify(faculty.user, 'Defense schedule conflict', message, 'schedule_conflict',
-                   '/panel/schedule', {'schedule_id': schedule.scheduleID, 'conflicts': conflicts})
+                   '/panel/schedules', {'schedule_id': schedule.scheduleID, 'conflicts': conflicts})
     if actor and getattr(actor, 'is_authenticated', False):
         notify(actor, 'Defense schedule conflict', message, 'schedule_conflict',
-               '/panel/schedule', {'schedule_id': schedule.scheduleID, 'conflicts': conflicts})
+               '/panel/schedules', {'schedule_id': schedule.scheduleID, 'conflicts': conflicts})
     log_audit(actor, 'schedule.conflict', target=schedule, summary=message,
               metadata={'conflicts': conflicts})
 

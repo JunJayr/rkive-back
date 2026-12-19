@@ -142,10 +142,9 @@ class PanelWorkspaceTests(TestCase):
         row = self.students('?status=awaiting_submission')['results'][0]
         self.assertEqual(row['id'], f'group-{student.pk}-new')
         self.assertEqual(row['stage'], 'panel_nomination')
-        split = self.students('?tab=students&page_size=1')
-        self.assertEqual(split['initial_groups'], [row])
-        self.assertEqual(split['count'], 1)
-        self.assertEqual(split['results'][0]['id'], self.app1.pk)
+        unified = self.students('?role=adviser&status=active')
+        self.assertEqual(unified['count'], 2)
+        self.assertIn(row, unified['results'])
         self.assertEqual(self.students()['stats']['active_advisees'], 2)
         self.assertTrue(any(g['student_id'] == student.pk for g in body(self.client.get('/api/panel/rosters/'))))
         for stage in ('concept', 'proposal', 'final'):
@@ -163,6 +162,15 @@ class PanelWorkspaceTests(TestCase):
         self.auth(self.p1_user)
         self.assertEqual(self.students()['stats']['panel_assignments'], 2)
         self.assertEqual(self.students('?q=Group%20Project')['count'], 0)
+        latest.research_title = self.app1.research_title
+        latest.user = self.student
+        latest.save()
+        PanelAssignment.objects.create(application=latest, panelist=self.p1, position='panel1',
+                                       attempt=1, response='accepted', assigned_by=self.dh)
+        active = self.students('?role=panelist&status=active')
+        self.assertEqual(active['stats']['panel_assignments'], 1)
+        self.assertEqual(active['count'], 1)
+        self.assertEqual(active['results'][0]['id'], self.app2.pk)
 
     def test_students_scoped_to_adviser_and_accepted_panelists(self):
         self.auth(self.adviser_user)

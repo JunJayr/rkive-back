@@ -179,7 +179,7 @@ def update_roster(actor, data):
         if user.pk in recipients:
             message += ' Review and submit the nomination.'
         notify(user, 'Panel roster updated', message, 'workflow',
-               f'/user/panel-nomination?nomination_id={nom.pk}' if user.pk in recipients else '/panel',
+               f'/user/panel-nomination?nomination_id={nom.pk}' if user.pk in recipients else '/panel/dashboard',
                {'nomination_id': nom.pk, 'attempt': nom.current_attempt})
     return _group(student, nom, role)
 
