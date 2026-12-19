@@ -31,14 +31,14 @@ from .workflow_services import (
     adviser_review_nomination, apply_application_data,
     assign_panelist, attach_signature, can_assign_panels, can_edit_application,
     can_manage_department, can_manage_settings, can_submit_for_group,
-    can_view_application, confirm_schedule, dean_final_approve_application,
+    can_view_application, convert_defense_pdf, revision_needs_authorization, dean_covers, dean_final_approve_application,
     department_head_recommend_application, department_head_review_nomination,
-    find_schedule_conflicts,
+    find_schedule_conflicts, current_attempt_active_schedule, current_attempt_schedules,
+    reschedule_schedule, validate_schedule_fields, _can_act_as_adviser_for_app,
     approved_stages, is_department_head, is_group_member, is_nomination_adviser,
     latest_nomination, defense_prefill,
     nomination_blockers, nomination_for_application, nomination_roster,
     nomination_status_reason, normalize_proponents, notify, panelist_schedules,
-    propose_schedule,
     record_panel_decision, refresh_panel_lock, remove_panelist,
     replace_assignment, replace_nomination_assignment, reassignment_role,
     request_assignment_change,
@@ -73,7 +73,7 @@ def _workflow_error_response(exc, request=None):
     # previously uncovered by clients, maps to 403.
     code = {
         'forbidden': 403, 'registration_required': 403,
-        'locked': 409, 'conflict': 409, 'not_found': 404,
+        'locked': 409, 'conflict': 409, 'not_found': 404, 'unavailable': 503,
     }.get(exc.code, 400)
     # Audit denied sensitive workflow attempts (authorization failures,
     # sequencing blocks, conflicts) so bypass attempts leave a trail.
@@ -162,12 +162,13 @@ class ApplicationListCreateView(APIView):
         elif scope == 'department':
             if not is_department_head(user):
                 return _error('Department scope is restricted to Department Heads.', 403)
-            qs = qs.filter(department__iexact=user_department(user))
+            qs = qs.filter(pk__in=[a.pk for a in qs if can_manage_department(user, a.department)])
         elif scope == 'all':
             if not can_administer_academics(user) and not is_department_head(user) and not is_dean(user):
                 return _error('Not authorized to list all applications.', 403)
-            if is_department_head(user) and not can_administer_academics(user) and not is_dean(user):
-                qs = qs.filter(department__iexact=user_department(user))
+            if not is_admin(user):
+                qs = qs.filter(pk__in=[a.pk for a in qs if dean_covers(user, a.department)
+                                       or can_manage_department(user, a.department)])
         else:
             ids = [a.applicationID for a in qs if can_view_application(user, a)]
             qs = qs.filter(applicationID__in=ids)
@@ -835,6 +836,7 @@ class ApplicationAdviserEndorseView(APIView):
                 app, request.user, endorsed=endorsed, comments=comments,
                 attempt=request.data.get('attempt'),
                 signature_file=request.FILES.get('signature'),
+                schedule=request.data,
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
@@ -1206,6 +1208,14 @@ class ReviewDocumentView(APIView):
             item = get_object_or_404(ApplicationDefense, pk=pk)
             allowed = can_view_application(request.user, item)
             document = item.pdf_file
+            if allowed and item.current_attempt == attempt and current_attempt_schedules(item, False).filter(status='confirmed').exists():
+                try:
+                    path, _ = render_signed_form(item, unsigned=True)
+                    response = FileResponse(open(convert_defense_pdf(path), 'rb'), content_type='application/pdf')
+                    response['Cache-Control'] = 'no-store'
+                    return response
+                except WorkflowError as exc:
+                    return _workflow_error_response(exc, request)
         else:
             raise Http404
         if not allowed or item.current_attempt != attempt or not document:
@@ -1375,19 +1385,23 @@ class ApplicationFormView(APIView):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         if not can_view_application(request.user, app):
             return _error('You do not have access to this signed form.', 403)
+        schedule = current_attempt_active_schedule(app)
         ready, reason = signed_download_gate(app)
         if not ready:
             return JsonResponse({'error': reason, 'code': 'locked'}, status=409)
         try:
             path, count = render_signed_form(app)
+            path = convert_defense_pdf(path)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
-        response = FileResponse(open(path, 'rb'), content_type=(
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-        ))
-        response['Content-Disposition'] = (
-            f'inline; filename="defense_application_{app.applicationID}_attempt_{app.current_attempt}.docx"'
-        )
+        app.refresh_from_db()
+        if not schedule or schedule != current_attempt_active_schedule(app) or not signed_download_gate(app)[0]:
+            return _error('The defense changed during PDF export. Refresh and try again.', 409)
+        if not log_audit(request.user, 'schedule.pdf_issued', target=schedule,
+                         metadata={'file': os.path.basename(path), 'application_id': app.pk}):
+            return _error('Could not record PDF issuance.', 503)
+        response = FileResponse(open(path, 'rb'), content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="defense_{app.pk}_{schedule.pk}.pdf"'
         response['X-Signature-Count'] = str(count)
         response['Cache-Control'] = 'no-store'
         return response
@@ -1396,62 +1410,80 @@ class ApplicationFormView(APIView):
 class ApplicationScheduleView(APIView):
     permission_classes = [IsAuthenticated]
 
-    def _authorize(self, user, app):
-        return (
-            can_administer_academics(user)
-            or can_manage_department(user, app.department)
-            or (get_faculty_profile(user) is not None
-                and active_assignment_for_panelist(app, get_faculty_profile(user)) is not None)
-        )
-
     def get(self, request, application_id):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         if not can_view_application(request.user, app):
             return _error('You do not have access to this schedule.', 403)
-        schedule = app.schedules.filter(is_active=True).order_by('-scheduleID').first()
+        schedule = current_attempt_active_schedule(app)
         if not schedule:
             return Response(None)
         conflicts = find_schedule_conflicts(
             app, schedule.defense_date, schedule.start_time, schedule.end_time,
-            exclude_schedule_id=schedule.scheduleID,
-        )
-        return Response(serialize_schedule(schedule, conflicts))
+            exclude_schedule_id=schedule.scheduleID, venue=schedule.venue_or_link,
+        ) if schedule.status == 'confirmed' else []
+        payload = serialize_schedule(schedule, conflicts)
+        history = current_attempt_schedules(app, include_inactive=True)
+        payload['history'] = [
+            serialize_schedule(row) for row in sorted(
+                history, key=lambda item: item.scheduleID, reverse=True,
+            )
+        ]
+        return Response(payload)
 
     def post(self, request, application_id):
-        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
-        if not self._authorize(request.user, app):
-            return _error('You are not authorized to schedule this defense.', 403)
+        app = get_object_or_404(ApplicationDefense, pk=application_id)
+        if not _can_act_as_adviser_for_app(request.user, app) or not request.data.get('check_only'):
+            return _error('Only the assigned adviser can schedule during endorsement or reschedule.', 403)
         try:
-            schedule, conflicts = propose_schedule(
-                app, request.data, request.user,
-                schedule_id=request.data.get('schedule_id') or None,
+            day, start, end, venue = validate_schedule_fields(request.data)
+            conflicts = find_schedule_conflicts(app, day, start, end, venue=venue)
+            return Response({'conflicts': [c['conflict_identifier'] for c in conflicts]})
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+
+
+class ApplicationRescheduleView(APIView):
+    """Assigned Adviser-only reschedule of an endorsed defense."""
+    permission_classes = [IsAuthenticated]
+    parser_classes = (MultiPartParser, FormParser, JSONParser,)
+
+    @transaction.atomic
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense.objects.select_for_update(), applicationID=application_id)
+        try:
+            schedule, _conflicts = reschedule_schedule(app, request.user, request.data)
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        payload = serialize_schedule(schedule)
+        payload['message'] = 'Defense schedule rescheduled successfully.'
+        return Response(payload, status=200)
+
+    def get(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if not can_view_application(request.user, app):
+            return _error('You do not have access to this schedule history.', 403)
+        history = list(current_attempt_schedules(app, include_inactive=True))
+        return Response([
+            serialize_schedule(row) for row in sorted(
+                history, key=lambda item: item.scheduleID, reverse=True,
             )
-        except (WorkflowError, ValueError) as exc:
-            if isinstance(exc, WorkflowError):
-                return _workflow_error_response(exc, request)
-            return _error(str(exc))
-        payload = serialize_schedule(schedule, conflicts)
-        payload['message'] = (
-            'Schedule proposed with conflicts.' if conflicts else 'Schedule proposed successfully.'
-        )
-        return Response(payload, status=201)
+        ])
 
 
 class ScheduleConfirmView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, schedule_id):
-        schedule = get_object_or_404(DefenseSchedule, scheduleID=schedule_id)
-        if not (
-            can_administer_academics(request.user)
-            or can_manage_department(request.user, schedule.application.department)
-        ):
-            return _error('You are not authorized to confirm this schedule.', 403)
-        try:
-            confirmed = confirm_schedule(schedule, request.user)
-        except WorkflowError as exc:
-            return _workflow_error_response(exc, request)
-        return Response(serialize_schedule(confirmed))
+        schedule = get_object_or_404(DefenseSchedule, pk=schedule_id, is_active=True)
+        app = schedule.application
+        if (str(request.data.get('authorize_reissue')).lower() != 'true' or not dean_covers(request.user, app.department)
+                or app.dean_approved_by_id != request.user.pk or app.status != 'approved'
+                or schedule != current_attempt_active_schedule(app)
+                or not revision_needs_authorization(app, schedule)):
+            return _error('Only the approving Dean may authorize a revised signed PDF.', 403)
+        if not log_audit(request.user, 'schedule.reissue_authorized', target=schedule):
+            return _error('Authorization could not be recorded.', 409)
+        return Response(serialize_schedule(schedule))
 
 
 class MyGroupsView(APIView):

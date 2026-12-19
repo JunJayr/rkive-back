@@ -22,9 +22,9 @@ from .services import ACCOUNT_TYPES, get_account_type, normalize_account_type
 from .test_workflow import WorkflowTestBase, _body, _signature_bytes
 from .workflow_services import (
     WorkflowError, admin_intervention, adviser_endorse_application,
-    assign_panelist, confirm_schedule, dean_final_approve_application,
+    assign_panelist, reschedule_schedule, dean_final_approve_application,
     department_head_recommend_application, find_schedule_conflicts,
-    is_endorsed_for_attempt, propose_schedule, record_panel_decision,
+    is_endorsed_for_attempt, record_panel_decision,
     respond_to_assignment, review_panel_registration, review_student_registration,
     seed_assignments_from_roster, submit_panel_registration,
     submit_student_registration, validate_signature_image,
@@ -384,7 +384,9 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         )
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
         self.assertFalse(app.panel_assignments.filter(response='pending').exists())
-        adviser_endorse_application(app, self.p1.user, endorsed=True, comments='Endorse.')
+        adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'}, comments='Endorse.')
         app.refresh_from_db()
         return nom, app
 
@@ -443,7 +445,9 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
         self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         with self.assertRaises(WorkflowError):
             record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
-        adviser_endorse_application(app, self.p1.user, endorsed=True)
+        adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         app.refresh_from_db()
         approval, app = record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
         self.assertEqual(approval.status, 'approved')
@@ -477,7 +481,9 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
     def test_admin_cannot_endorse_or_panel_decide(self):
         _nom, app = self._endorsed_app('Admin Exclusion Research')
         with self.assertRaises(WorkflowError):
-            adviser_endorse_application(app, self.admin, endorsed=True)
+            adviser_endorse_application(app, self.admin, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         with self.assertRaises(WorkflowError):
             record_panel_decision(app, self.admin, 'approved', file_obj=self.signature())
 
@@ -574,7 +580,9 @@ class ScheduleConflictTests(WorkflowTestBase):
         )
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
         self.assertFalse(app.panel_assignments.filter(response='pending').exists())
-        adviser_endorse_application(app, self.p1.user, endorsed=True)
+        adviser_endorse_application(app, self.p1.user, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         app.refresh_from_db()
         for faculty in (self.p2, self.p3, self.p4, self.p5):
             record_panel_decision(
@@ -588,47 +596,25 @@ class ScheduleConflictTests(WorkflowTestBase):
         app.refresh_from_db()
         return app
 
+    def move(self, app, day, start, end):
+        return reschedule_schedule(app, self.p1.user, {
+            'date': day, 'start_time': start, 'end_time': end, 'reason': 'New slot',
+            'venue_or_link': 'Room 101', 'schedule_id': app.schedules.get(is_active=True).pk,
+        })
+
     def test_half_open_interval_and_confirm_race(self):
-        app1 = self._approved_app('Conflict One Research')
-        sched1, conflicts1 = propose_schedule(app1, {
-            'date': '2026-12-20', 'start_time': '09:00', 'end_time': '11:00',
-            'venue_or_link': 'Room 101',
-        }, self.head)
-        self.assertEqual(conflicts1, [])
-        confirm_schedule(sched1, self.head)
-
-        app2 = self._approved_app('Conflict Two Research')
-        # Overlapping proposed schedule is detected at proposal time.
-        sched2, conflicts2 = propose_schedule(app2, {
-            'date': '2026-12-20', 'start_time': '10:00', 'end_time': '12:00',
-            'venue_or_link': 'Room 102',
-        }, self.head)
-        self.assertTrue(conflicts2)
-        # Confirmation of the overlapping schedule is blocked.
-        with self.assertRaises(WorkflowError):
-            confirm_schedule(sched2, self.head)
-        sched2.refresh_from_db()
-        self.assertNotEqual(sched2.status, 'confirmed')
-
-        # Back-to-back (11:00 start == 11:00 end) is not a conflict.
-        app3 = self._approved_app('Conflict Three Research')
-        direct = find_schedule_conflicts(app3, '2026-12-20', '11:00', '12:00')
-        self.assertEqual(direct, [])
-        sched3, _ = propose_schedule(app3, {
-            'date': '2026-12-20', 'start_time': '11:00', 'end_time': '12:00',
-            'venue_or_link': 'Room 103',
-        }, self.head)
-        confirm_schedule(sched3, self.head)
-        sched3.refresh_from_db()
-        self.assertEqual(sched3.status, 'confirmed')
+        first = self._approved_app('Conflict One Research')
+        other = self._approved_app('Conflict Two Research')
+        self.move(first, '2026-12-20', '09:00', '11:00')
+        with self.assertRaisesRegex(WorkflowError, 'conflict'):
+            self.move(other, '2026-12-20', '10:00', '12:00')
+        self.assertEqual(other.schedules.count(), 1)
+        self.assertEqual(find_schedule_conflicts(other, '2026-12-20', '11:00', '12:00'), [])
+        self.move(other, '2026-12-20', '11:00', '12:00')
 
     def test_acceptance_blocked_by_confirmed_conflict(self):
         app1 = self._approved_app('Accept Conflict One')
-        sched1, _ = propose_schedule(app1, {
-            'date': '2026-12-21', 'start_time': '09:00', 'end_time': '11:00',
-            'venue_or_link': 'Room 201',
-        }, self.head)
-        confirm_schedule(sched1, self.head)
+        self.move(app1, '2026-12-21', '09:00', '11:00')
 
         nom = self.make_nomination('Accept Conflict Two', status='approved')
         app2 = ApplicationDefense.objects.create(

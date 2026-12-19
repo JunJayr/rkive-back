@@ -1,0 +1,603 @@
+"""Adviser-owned defense scheduling: endorsement, reschedule, isolation, PDFs."""
+from pathlib import Path
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
+
+from .models import (
+    ApplicationDefense, AuditLog, DefenseApprovalRecord, DefenseSchedule,
+    Notification, UserAccount,
+)
+from .test_workflow import WorkflowTestBase, _body, _docx_text, _signature_bytes
+from .workflow_services import (
+    dean_final_approve_application,
+    department_head_recommend_application, find_schedule_conflicts,
+    record_panel_decision, render_application_preview, render_signed_form,
+    seed_assignments_from_roster,
+)
+
+DEPT = 'Information Technology'
+
+
+def pdf_text(content):
+    import fitz
+    assert content.startswith(b'%PDF-')
+    with fitz.open(stream=content, filetype='pdf') as doc:
+        return ' '.join(' '.join(page.get_text() for page in doc).split())
+
+
+def _png(color=(30, 120, 220)):
+    return _signature_bytes(color)
+
+
+class DefenseSchedulingTests(WorkflowTestBase):
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.dean = UserAccount.objects.create_user(
+            email='sched-dean@example.com', password='pass12345',
+            first_name='Dee', last_name='Dean', account_type='dean',
+            is_dean=True, is_student=False, department=DEPT,
+        )
+        # Separate panel for venue-only conflict scenarios.
+        cls.adv2 = cls._make_faculty('Dr. Vera Advisor', DEPT)
+        cls.chair2 = cls._make_faculty('Dr. Clara Chair', DEPT)
+        cls.mem2a = cls._make_faculty('Dr. Mia Member', DEPT)
+        cls.mem2b = cls._make_faculty('Dr. Noah Member', DEPT)
+
+    # -- helpers -------------------------------------------------------------
+    def ready_app(self, title, stage='concept', roster=None):
+        nom = self.make_nomination(title, status='approved', roster=roster)
+        roster = roster or nom.faculty_roster
+        if roster[0]['faculty_id'] == self.p1.pk:
+            adviser, chair, m1, m2, m3 = self.p1, self.p2, self.p3, self.p4, self.p5
+        else:
+            adviser = next(e['faculty_id'] for e in roster if e['role'] == 'adviser')
+            adviser = self.p1 if adviser == self.p1.facultyID else self.adv2
+            chair = next(e['faculty_id'] for e in roster if e['role'] == 'panel_chair')
+            chair = self.p2 if chair == self.p2.facultyID else self.chair2
+            m1 = next(e['faculty_id'] for e in roster if e['role'] == 'panel1')
+            m1 = self.p3 if m1 == self.p3.facultyID else self.mem2a
+            m2 = next(e['faculty_id'] for e in roster if e['role'] == 'panel2')
+            m2 = self.p4 if m2 == self.p4.facultyID else self.mem2b
+            m3 = None
+        app = ApplicationDefense.objects.create(
+            user=self.student, nomination=nom, defense_type=stage,
+            status='submitted', submitted_at=timezone.now(), department=DEPT,
+            research_title=title, lead_researcher='Juan Dela Cruz',
+            lead_contactno='09171234567',
+            datetime_defense='2026-12-20 09:00 AM', place_defense='Room 101',
+            adviser=adviser, panel_chair=chair, panel1=m1, panel2=m2, panel3=m3,
+            proponents=[
+                {'name': 'Juan Dela Cruz'}, {'name': 'Maria Santos'}, {'name': 'Ana Reyes'},
+            ],
+            faculty_roster=roster,
+        )
+        seed_assignments_from_roster(app, roster, self.head)
+        self.assertFalse(app.panel_assignments.filter(response='pending').exists())
+        app.refresh_from_db()
+        return app
+
+    def alternate_roster(self):
+        return [
+            {'role': 'adviser', 'faculty_id': self.adv2.facultyID},
+            {'role': 'panel_chair', 'faculty_id': self.chair2.facultyID},
+            {'role': 'panel1', 'faculty_id': self.mem2a.facultyID},
+            {'role': 'panel2', 'faculty_id': self.mem2b.facultyID},
+        ]
+
+    def endorse(self, app, actor=None, **overrides):
+        payload = {
+            'endorsed': True, 'date': '2026-12-20', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 101',
+        }
+        payload.update(overrides)
+        self.client.force_authenticate(user=actor or app.adviser.user)
+        return self.client.post(
+            f'/api/applications/{app.applicationID}/endorse/', payload, format='json',
+        )
+
+    def reschedule(self, app, actor=None, **overrides):
+        payload = {
+            'schedule_id': app.schedules.get(is_active=True).pk, 'attempt': app.current_attempt,
+            'date': '2026-12-21', 'start_time': '09:00', 'end_time': '10:00',
+            'venue_or_link': 'Room 202', 'reason': 'Panel requested a new schedule.',
+        }
+        payload.update(overrides)
+        self.client.force_authenticate(user=actor or app.adviser.user)
+        return self.client.post(
+            f'/api/applications/{app.applicationID}/schedule/reschedule/',
+            payload, format='json',
+        )
+
+    def panel_approve_all(self, app):
+        app.refresh_from_db()
+        for assignment in app.panel_assignments.filter(is_active=True, attempt=app.current_attempt):
+            if assignment.position == 'adviser':
+                continue
+            record_panel_decision(
+                app, assignment.panelist.user, 'approved',
+                file_obj=SimpleUploadedFile(
+                    f'{assignment.panelist.facultyID}.png', _png(), content_type='image/png',
+                ),
+            )
+
+    def full_approve(self, app):
+        self.panel_approve_all(app)
+        app.refresh_from_db()
+        department_head_recommend_application(app, self.head, approved=True)
+        app.refresh_from_db()
+        dean_final_approve_application(
+            app, self.dean, approved=True,
+            signature_file=SimpleUploadedFile('dean.png', _png(), content_type='image/png'),
+        )
+        app.refresh_from_db()
+        return app
+
+    # -- endorsement + schedule validation -----------------------------------
+    def test_endorsement_requires_valid_schedule_fields_and_stays_atomic(self):
+        app = self.ready_app('Schedule Validation Research')
+        bad_payloads = [
+            {'date': ''},
+            {'start_time': ''},
+            {'end_time': ''},
+            {'venue_or_link': '   '},
+            {'date': 'not-a-date'},
+            {'start_time': '25:99'},
+            {'start_time': '10:00', 'end_time': '09:00'},
+        ]
+        for override in bad_payloads:
+            response = self.endorse(app, **override)
+            self.assertEqual(response.status_code, 400, _body(response))
+        # Missing schedule entirely is rejected by the API.
+        self.client.force_authenticate(user=app.adviser.user)
+        missing = self.client.post(
+            f'/api/applications/{app.applicationID}/endorse/',
+            {'endorsed': True}, format='json',
+        )
+        self.assertEqual(missing.status_code, 400, _body(missing))
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'submitted')
+        self.assertEqual(DefenseSchedule.objects.filter(application=app).count(), 0)
+        self.assertFalse(DefenseApprovalRecord.objects.filter(
+            application=app, action='adviser_endorsed',
+        ).exists())
+
+        ok = self.endorse(app, venue_or_link='  Room 305  ')
+        self.assertEqual(ok.status_code, 200, _body(ok))
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'panel_review')
+        schedules = list(DefenseSchedule.objects.filter(application=app))
+        self.assertEqual(len(schedules), 1)
+        schedule = schedules[0]
+        self.assertEqual(schedule.status, 'confirmed')
+        self.assertTrue(schedule.is_active)
+        self.assertEqual(schedule.stage, 'concept')
+        self.assertEqual(schedule.attempt, app.current_attempt)
+        self.assertEqual(schedule.venue_or_link, 'Room 305')
+        self.assertEqual(schedule.confirmed_by_id, app.adviser.user_id)
+        self.assertIn('2026-12-20', app.datetime_defense)
+        self.assertIn('09:00', app.datetime_defense)
+        self.assertEqual(app.place_defense, 'Room 305')
+        # Repeat endorsement must not duplicate schedule or approval records.
+        repeat = self.endorse(app)
+        self.assertIn(repeat.status_code, (400, 409), _body(repeat))
+        self.assertEqual(DefenseSchedule.objects.filter(application=app).count(), 1)
+        self.assertEqual(DefenseApprovalRecord.objects.filter(
+            application=app, action='adviser_endorsed',
+        ).count(), 1)
+
+    def test_endorsement_schedule_summary_visibility_all_roles(self):
+        app = self.ready_app('Visibility Research')
+        response = self.endorse(app)
+        self.assertEqual(response.status_code, 200, _body(response))
+        data = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
+        schedule = data['schedule']
+        self.assertEqual(schedule['research_title'], 'Visibility Research')
+        self.assertEqual(schedule['stage_label'], 'Concept Defense')
+        self.assertEqual(schedule['date'], '2026-12-20')
+        self.assertEqual(schedule['start_time'], '09:00')
+        self.assertEqual(schedule['end_time'], '10:00')
+        self.assertEqual(schedule['venue_or_link'], 'Room 101')
+        self.assertEqual(schedule['group'], 'Juan Dela Cruz')
+        self.assertEqual(schedule['adviser'], self.p1.name)
+        self.assertEqual(schedule['panel_chair'], self.p2.name)
+        self.assertEqual(schedule['panel_members'], [self.p3.name, self.p4.name, self.p5.name])
+        self.assertEqual(schedule['department'], DEPT)
+        self.assertEqual(schedule['scheduling_status'], 'schedule_confirmed')
+        self.assertEqual(schedule['scheduling_status_label'], 'Schedule Confirmed by Adviser')
+        self.assertEqual(schedule['approval_status_label'], 'Pending Panel Approval')
+        self.assertTrue(data['permissions']['can_reschedule'])
+        self.assertEqual(data['scheduling_status_label'], 'Schedule Confirmed by Adviser')
+
+        expected = [
+            (self.student, 200), (self.p1.user, 200), (self.p2.user, 200),
+            (self.p3.user, 200), (self.head, 200), (self.dean, 200),
+            (self.outsider.user, 403), (self.other_head, 403), (self.adv2.user, 403),
+        ]
+        for user, status_code in expected:
+            self.client.force_authenticate(user=user)
+            detail = self.client.get(f'/api/applications/{app.applicationID}/')
+            self.assertEqual(detail.status_code, status_code, f'{user.email}: {_body(detail)}')
+            sched = self.client.get(f'/api/applications/{app.applicationID}/schedule/')
+            self.assertEqual(sched.status_code, status_code, f'{user.email}: {_body(sched)}')
+            if status_code == 200:
+                self.assertEqual(_body(sched)['schedule_id'], schedule['schedule_id'])
+
+        # Notifications: student, panelists, DH, Dean.
+        recipients = set(
+            Notification.objects.filter(title='Defense schedule confirmed by Adviser')
+            .values_list('recipient__email', flat=True)
+        )
+        for email in (
+            self.student.email, self.p2.user.email, self.p3.user.email,
+            self.p4.user.email, self.p5.user.email, self.head.email, self.dean.email,
+        ):
+            self.assertIn(email, recipients)
+
+    def test_rejection_does_not_publish_schedule(self):
+        app = self.ready_app('Rejected Schedule Research')
+        payload = {
+            'endorsed': False, 'comments': 'Methods need work.',
+            'date': '2026-12-20', 'start_time': '09:00', 'end_time': '10:00',
+            'venue_or_link': 'Room 909',
+        }
+        self.client.force_authenticate(user=app.adviser.user)
+        response = self.client.post(
+            f'/api/applications/{app.applicationID}/endorse/', payload, format='json',
+        )
+        self.assertEqual(response.status_code, 200, _body(response))
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'revision_required')
+        self.assertEqual(DefenseSchedule.objects.filter(application=app).count(), 0)
+        self.assertFalse(app.datetime_defense or app.place_defense)
+        data = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
+        self.assertIsNone(data['schedule'])
+        self.assertEqual(data['scheduling_status'], 'awaiting_adviser_schedule')
+        self.assertEqual(data['scheduling_status_label'], 'Awaiting Adviser Schedule')
+        self.assertEqual(data['approval_status_label'], 'Revision Required')
+
+    def test_check_is_read_only_and_calendars_follow_revisions(self):
+        app = self.ready_app('Calendar sync')
+        path = f'/api/applications/{app.pk}/'
+        slot = {'date': '2030-06-12', 'start_time': '08:00', 'end_time': '10:00', 'venue_or_link': 'Hall'}
+        self.client.force_authenticate(self.student)
+        self.assertEqual(self.client.post(path+'endorse/', slot).status_code, 403)
+        self.client.force_authenticate(self.p1.user)
+        checked = self.client.post(path+'schedule/', {'check_only': True, 'schedule': slot}, format='json')
+        self.assertEqual(_body(checked)['conflicts'], [])
+        self.assertFalse(app.schedules.exists())
+        stale = self.client.post(path+'endorse/', {'attempt': 2, 'schedule': slot}, format='json')
+        self.assertEqual(stale.status_code, 409)
+        endorsed = self.client.post(path+'endorse/', {'attempt': 1, 'schedule': slot}, format='json')
+        self.assertEqual(endorsed.status_code, 200, _body(endorsed))
+        first = _body(endorsed)['schedule']['schedule_id']
+        moved = self.reschedule(app)
+        self.assertEqual(moved.status_code, 200, _body(moved))
+        self.assertEqual(self.reschedule(app, schedule_id=first).status_code, 409)
+        for actor in (self.p1.user, self.p2.user, self.p3.user):
+            self.client.force_authenticate(actor)
+            rows = _body(self.client.get('/api/panel/schedule/'))
+            self.assertEqual([r['schedule_id'] for r in rows], [_body(moved)['schedule_id']])
+            self.assertEqual(rows[0]['can_reschedule'], actor.pk == self.p1.user_id)
+        for actor, scope in ((self.student, 'mine'), (self.head, 'department'), (self.dean, 'all')):
+            self.client.force_authenticate(actor)
+            rows = _body(self.client.get('/api/applications/?scope='+scope))
+            self.assertEqual(rows[0]['schedule']['schedule_id'], _body(moved)['schedule_id'])
+        with self.settings(DEAN_DEPARTMENTS={self.dean.email: ['Computer Science']}):
+            self.assertEqual(_body(self.client.get('/api/applications/?scope=all')), [])
+            self.assertEqual(self.client.get(path+'schedule/').status_code, 403)
+
+    def test_student_fields_and_failed_notification_cannot_publish_a_schedule(self):
+        from unittest.mock import patch
+        draft = self.make_app(pre_endorsed=False, datetime_defense='', place_defense='')
+        self.client.force_authenticate(self.student)
+        changed = self.client.patch(f'/api/applications/{draft.pk}/', {
+            'datetime_defense': '2030-01-01', 'place_defense': 'Unapproved venue',
+        }, format='json')
+        self.assertEqual(changed.status_code, 200)
+        draft.refresh_from_db()
+        self.assertFalse(draft.datetime_defense or draft.place_defense)
+        app = self.ready_app('Rollback')
+        with patch('users.workflow_services._notify_schedule_recorded', side_effect=RuntimeError('abort')):
+            with self.assertRaisesRegex(RuntimeError, 'abort'):
+                self.endorse(app)
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'submitted')
+        self.assertFalse(app.schedules.exists() or app.endorsements.exists() or app.approval_records.exists())
+
+    def test_conflicts_block_endorsement_for_people_and_venue(self):
+        first = self.ready_app('Conflict First Research')
+        self.assertEqual(self.endorse(first).status_code, 200)
+
+        # Same panelists, overlapping time, different venue -> person conflict.
+        second = self.ready_app('Conflict Second Research', stage='proposal')
+        conflict = self.endorse(
+            second, date='2026-12-20', start_time='09:30', end_time='10:30',
+            venue_or_link='Room 777',
+        )
+        self.assertEqual(conflict.status_code, 409, _body(conflict))
+        payload = _body(conflict)
+        self.assertEqual(payload['code'], 'conflict')
+        self.assertTrue(payload['conflicts'])
+        detected = payload['conflicts'][0]
+        self.assertEqual(detected['conflict_type'], 'faculty')
+        self.assertIn(self.p2.name, detected['conflicting_panelists'])
+        self.assertIn(self.p1.name, detected['conflicting_panelists'])
+        second.refresh_from_db()
+        self.assertEqual(second.status, 'submitted')
+        self.assertEqual(DefenseSchedule.objects.filter(application=second).count(), 0)
+
+        # Different faculty but the same venue (case/space-insensitive) -> venue conflict.
+        venue_app = self.ready_app('Venue Conflict Research', stage='final',
+                                   roster=self.alternate_roster())
+        venue_conflict = self.endorse(
+            venue_app, actor=self.adv2.user,
+            date='2026-12-20', start_time='09:15', end_time='09:45',
+            venue_or_link='  room   101 ',
+        )
+        self.assertEqual(venue_conflict.status_code, 409, _body(venue_conflict))
+        detected = _body(venue_conflict)['conflicts'][0]
+        self.assertEqual(detected['conflict_type'], 'venue')
+        self.assertTrue(detected['venue_conflict'])
+        self.assertEqual(detected['conflicting_venue'], 'Room 101')
+        self.assertEqual(detected['conflicting_panelists'], [])
+        self.assertEqual(DefenseSchedule.objects.filter(application=venue_app).count(), 0)
+
+        # Back-to-back intervals at the same venue are allowed.
+        ok = self.endorse(
+            venue_app, actor=self.adv2.user,
+            date='2026-12-20', start_time='10:00', end_time='11:00',
+            venue_or_link='Room 101',
+        )
+        self.assertEqual(ok.status_code, 200, _body(ok))
+
+        direct = find_schedule_conflicts(
+            venue_app, '2026-12-20', '09:30', '10:30', venue='room 101',
+        )
+        self.assertTrue(direct)
+        self.assertTrue(any(c['venue_conflict'] for c in direct))
+
+    # -- reschedule -----------------------------------------------------------
+    def test_reschedule_authorization_reason_history_and_notifications(self):
+        app = self.ready_app('Reschedule Research')
+        self.assertEqual(self.endorse(app).status_code, 200)
+        original = DefenseSchedule.objects.get(application=app, is_active=True)
+
+        # Unauthorized roles cannot reschedule.
+        for actor in (self.student, self.p2.user, self.head, self.dean, self.adv2.user):
+            response = self.reschedule(app, actor=actor)
+            self.assertEqual(response.status_code, 403, f'{actor.email}: {_body(response)}')
+
+        # Reason is mandatory, and fields are validated.
+        missing_reason = self.reschedule(app, reason='   ')
+        self.assertEqual(missing_reason.status_code, 400, _body(missing_reason))
+        self.assertEqual(_body(missing_reason)['code'], 'reason_required')
+        invalid_time = self.reschedule(app, start_time='12:00', end_time='11:00')
+        self.assertEqual(invalid_time.status_code, 400, _body(invalid_time))
+
+        response = self.reschedule(
+            app, date='2026-12-21', start_time='13:00', end_time='14:30',
+            venue_or_link='Room 202', reason='Panel requested a new schedule.',
+        )
+        self.assertEqual(response.status_code, 200, _body(response))
+        payload = _body(response)
+        self.assertEqual(payload['scheduling_status'], 'rescheduled')
+        self.assertEqual(payload['scheduling_status_label'], 'Rescheduled')
+        self.assertEqual(payload['revision_number'], 2)
+        self.assertEqual(payload['reschedule_reason'], 'Panel requested a new schedule.')
+        self.assertEqual(payload['date'], '2026-12-21')
+
+        original.refresh_from_db()
+        self.assertFalse(original.is_active)
+        self.assertEqual(original.defense_date.isoformat(), '2026-12-20')
+        new_schedules = DefenseSchedule.objects.filter(application=app).order_by('scheduleID')
+        self.assertEqual(new_schedules.count(), 2)
+        active = new_schedules.last()
+        self.assertTrue(active.is_active)
+        self.assertEqual(active.status, 'confirmed')
+        self.assertEqual(active.venue_or_link, 'Room 202')
+
+        app.refresh_from_db()
+        self.assertIn('2026-12-21', app.datetime_defense)
+        self.assertIn('13:00', app.datetime_defense)
+        self.assertEqual(app.place_defense, 'Room 202')
+        self.assertEqual(app.form_data.get('place_defense'), 'Room 202')
+        self.assertEqual(app.status, 'panel_review')
+
+        audit = AuditLog.objects.filter(
+            action='schedule.rescheduled', target_id=str(active.scheduleID),
+        ).first()
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit.metadata.get('reason'), 'Panel requested a new schedule.')
+        self.assertEqual(audit.metadata.get('previous_schedule_id'), original.scheduleID)
+
+        detail = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
+        self.assertEqual(detail['schedule']['schedule_id'], active.scheduleID)
+        self.assertEqual(len(detail['schedule_history']), 2)
+        old_row = next(r for r in detail['schedule_history'] if r['schedule_id'] == original.scheduleID)
+        self.assertTrue(old_row['superseded'])
+        self.assertFalse(old_row['is_active'])
+        schedule_response = _body(self.client.get(
+            f'/api/applications/{app.applicationID}/schedule/'
+        ))
+        self.assertEqual(len(schedule_response['history']), 2)
+
+        recipients = set(
+            Notification.objects.filter(title='Defense schedule rescheduled')
+            .values_list('recipient__email', flat=True)
+        )
+        for email in (
+            self.student.email, self.p2.user.email, self.p3.user.email,
+            self.p4.user.email, self.p5.user.email, self.head.email, self.dean.email,
+        ):
+            self.assertIn(email, recipients)
+
+    def test_reschedule_conflict_is_atomic_and_reports_venue_or_person(self):
+        app = self.ready_app('Reschedule Conflict Research')
+        self.assertEqual(self.endorse(app).status_code, 200)
+        active_before = DefenseSchedule.objects.get(application=app, is_active=True)
+
+        other = self.ready_app('Other Confirmed Defense', roster=self.alternate_roster())
+        DefenseSchedule.objects.create(
+            application=other, stage='concept', attempt=other.current_attempt,
+            defense_date='2026-12-22', start_time='09:00', end_time='10:00',
+            venue_or_link='Room 303', status='confirmed', is_active=True,
+            created_by=self.head, confirmed_by=self.head, confirmed_at=timezone.now(),
+        )
+        blocked = self.reschedule(
+            app, date='2026-12-22', start_time='09:30', end_time='10:30',
+            venue_or_link='  room 303 ', reason='Try another slot.',
+        )
+        self.assertEqual(blocked.status_code, 409, _body(blocked))
+        self.assertEqual(_body(blocked)['code'], 'conflict')
+        detected = _body(blocked)['conflicts'][0]
+        self.assertEqual(detected['conflict_type'], 'venue')
+        self.assertEqual(len(DefenseSchedule.objects.filter(application=app)), 1)
+        app.refresh_from_db()
+        self.assertIn('2026-12-20', app.datetime_defense)
+        active_before.refresh_from_db()
+        self.assertTrue(active_before.is_active)
+
+        # Person conflict: another confirmed defense with a shared panelist.
+        other2 = self.ready_app('Other Person Defense', stage='proposal')
+        DefenseSchedule.objects.create(
+            application=other2, stage='proposal', attempt=other2.current_attempt,
+            defense_date='2026-12-23', start_time='09:00', end_time='10:00',
+            venue_or_link='Room 404', status='confirmed', is_active=True,
+            created_by=self.head, confirmed_by=self.head, confirmed_at=timezone.now(),
+        )
+        blocked2 = self.reschedule(
+            app, date='2026-12-23', start_time='09:30', end_time='10:30',
+            venue_or_link='Room 505', reason='Try another slot.',
+        )
+        self.assertEqual(blocked2.status_code, 409, _body(blocked2))
+        detected2 = _body(blocked2)['conflicts'][0]
+        self.assertEqual(detected2['conflict_type'], 'faculty')
+        self.assertIn(self.p3.name, detected2['conflicting_panelists'])
+        self.assertEqual(len(DefenseSchedule.objects.filter(application=app)), 1)
+
+    # -- stage/attempt isolation ---------------------------------------------
+    def test_stage_and_attempt_isolation_for_all_three_stages(self):
+        concept = self.ready_app('Isolation Concept', stage='concept')
+        proposal = self.ready_app('Isolation Proposal', stage='proposal')
+        final = self.ready_app('Isolation Final', stage='final')
+        plans = [
+            (concept, '2026-12-01', 'Room A', 'Concept Defense'),
+            (proposal, '2026-12-02', 'Room B', 'Proposal Defense'),
+            (final, '2026-12-03', 'Room C', 'Final Defense'),
+        ]
+        created = {}
+        for app, day, venue, label in plans:
+            response = self.endorse(app, date=day, start_time='09:00', end_time='10:00',
+                                    venue_or_link=venue)
+            self.assertEqual(response.status_code, 200, _body(response))
+            created[app.pk] = DefenseSchedule.objects.get(application=app, is_active=True)
+
+        # Deliberately add a wrong-stage schedule and a future-attempt schedule
+        # to prove the serializer never leaks across stage/attempt boundaries.
+        DefenseSchedule.objects.create(
+            application=proposal, stage='concept', attempt=proposal.current_attempt,
+            defense_date='2027-01-01', start_time='08:00', end_time='09:00',
+            venue_or_link='Wrong Stage Room', status='confirmed', is_active=True,
+            created_by=self.head, confirmed_by=self.head, confirmed_at=timezone.now(),
+        )
+        DefenseSchedule.objects.create(
+            application=final, stage='final', attempt=final.current_attempt + 1,
+            defense_date='2027-01-02', start_time='08:00', end_time='09:00',
+            venue_or_link='Future Attempt Room', status='confirmed', is_active=True,
+            created_by=self.head, confirmed_by=self.head, confirmed_at=timezone.now(),
+        )
+
+        self.client.force_authenticate(user=self.student)
+        for app, day, venue, label in plans:
+            detail = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
+            schedule = detail['schedule']
+            self.assertEqual(schedule['schedule_id'], created[app.pk].scheduleID)
+            self.assertEqual(schedule['stage'], app.defense_type)
+            self.assertEqual(schedule['stage_label'], label)
+            self.assertEqual(schedule['date'], day)
+            self.assertEqual(schedule['venue_or_link'], venue)
+            self.assertEqual(len(detail['schedule_history']), 1)
+            by_id = _body(self.client.get(f'/api/applications/{app.applicationID}/schedule/'))
+            self.assertEqual(by_id['schedule_id'], created[app.pk].scheduleID)
+
+        # Advancing the attempt switches to the new attempt's schedule only.
+        final.status = 'submitted'
+        final.current_attempt += 1
+        final.save(update_fields=['status', 'current_attempt'])
+        final_detail = _body(self.client.get(f'/api/applications/{final.applicationID}/'))
+        self.assertEqual(final_detail['schedule']['venue_or_link'], 'Future Attempt Room')
+        self.assertEqual(final_detail['schedule']['attempt'], final.current_attempt)
+
+    # -- documents / PDFs ----------------------------------------------------
+    def test_official_documents_use_authoritative_schedule_and_mark_revisions(self):
+        app = self.ready_app('Schedule Document Research')
+        self.assertEqual(self.endorse(app).status_code, 200)
+        self.client.force_authenticate(user=self.student)
+        locked = self.client.get(f'/api/applications/{app.applicationID}/form/')
+        self.assertEqual(locked.status_code, 409, _body(locked))
+
+        self.full_approve(app)
+        self.client.force_authenticate(user=self.student)
+        form = self.client.get(f'/api/applications/{app.applicationID}/form/')
+        self.assertEqual(form.status_code, 200)
+        text = pdf_text(b''.join(form.streaming_content))
+        form.close()
+        self.assertIn('2026-12-20 09:00-10:00', text)
+        self.assertIn('Room 101', text)
+        self.assertNotIn('{{datetime_defense}}', text)
+        self.assertNotIn('{{place_defense}}', text)
+        self.assertNotIn('REVISED DEFENSE SCHEDULE', text)
+
+        path1, count1 = render_signed_form(app)
+        bytes1 = Path(path1).read_bytes()
+        self.assertGreaterEqual(count1, 3)
+
+        resched = self.reschedule(
+            app, date='2026-12-23', start_time='13:00', end_time='14:30',
+            venue_or_link='Room 505', reason='Venue double booking resolved.',
+        )
+        self.assertEqual(resched.status_code, 200, _body(resched))
+
+        sid = _body(resched)['schedule_id']
+        self.assertEqual(self.client.get(f'/api/applications/{app.pk}/form/').status_code, 409)
+        self.client.force_authenticate(self.dean)
+        self.assertEqual(self.client.post(f'/api/schedules/{sid}/confirm/', {'authorize_reissue': True}).status_code, 200)
+        path2, count2 = render_signed_form(app)
+        self.assertNotEqual(path1, path2)
+        self.assertTrue(Path(path1).exists())
+        self.assertEqual(Path(path1).read_bytes(), bytes1)  # historical file preserved
+        self.assertGreaterEqual(count2, 3)
+        text2 = _docx_text(Path(path2).read_bytes())
+        self.assertIn('REVISED DEFENSE SCHEDULE', text2)
+        self.assertIn('2026-12-23 13:00-14:30', text2)
+        self.assertIn('Room 505', text2)
+        self.assertIn('Venue double booking resolved.', text2)
+
+        # Historical file content is untouched and still shows the old schedule.
+        old_text = _docx_text(bytes1)
+        self.assertIn('2026-12-20 09:00-10:00', old_text)
+        self.assertNotIn('REVISED DEFENSE SCHEDULE', old_text)
+
+    def test_application_preview_templates_render_schedule_for_all_stages(self):
+        for stage in ('concept', 'proposal', 'final'):
+            title = f'Preview Schedule {stage.title()}'
+            app = self.make_app(stage, title=title, status='draft', adviser=self.p1,
+                                pre_endorsed=False)
+            DefenseSchedule.objects.create(
+                application=app, stage=stage, attempt=app.current_attempt,
+                defense_date='2026-12-28', start_time='14:00', end_time='15:30',
+                venue_or_link=f'{stage.title()} Hall', status='confirmed',
+                is_active=True, created_by=self.p1.user,
+                confirmed_by=self.p1.user, confirmed_at=timezone.now(),
+            )
+            path, filename, content_type, saved = render_application_preview(
+                self.student, {}, stage, application_id=app.applicationID,
+            )
+            content = Path(path).read_bytes()
+            text = pdf_text(content)
+            self.assertIn('2026-12-28 14:00-15:30', text, f'{stage} schedule missing')
+            self.assertIn(f'{stage.title()} Hall', text, f'{stage} venue missing')
+            self.assertNotIn('{{datetime_defense}}', text)
+            self.assertNotIn('{{place_defense}}', text)

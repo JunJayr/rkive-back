@@ -186,7 +186,9 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         with self.assertRaises(WorkflowError):
             record_panel_decision(app, self.chair_user, 'approved', file_obj=sig('c.png'))
 
-        app = adviser_endorse_application(app, self.adviser_user, endorsed=True)
+        app = adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         self.assertEqual(app.status, 'panel_review')
         self.assertTrue(is_endorsed_for_attempt(app))
 
@@ -248,7 +250,9 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
             respond_to_assignment(a, a.panelist.user, True)
         department_head_review_nomination(nom, self.dh, 'approved')
         app.status='submitted'; app.submitted_at=timezone.now(); app.save(update_fields=['status','submitted_at'])
-        adviser_endorse_application(app, self.adviser_user, endorsed=True)
+        adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         for u in [self.chair_user, self.p1_user, self.p2_user, self.p3_user]:
             record_panel_decision(app, u, 'approved', file_obj=sig(f'old-{u.userID}.png'))
         app.refresh_from_db()
@@ -277,7 +281,9 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
             respond_to_assignment(a, a.panelist.user, True)
         department_head_review_nomination(nom, self.dh, 'approved')
         app.status = 'submitted'; app.submitted_at = timezone.now(); app.save(update_fields=['status','submitted_at'])
-        adviser_endorse_application(app, self.adviser_user, endorsed=True)
+        adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         app.refresh_from_db()
         old_attempt = app.current_attempt
         # create a replacement scenario: mark p2 assignment pending to simulate decline action, then decline

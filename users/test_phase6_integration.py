@@ -179,7 +179,9 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         app.status = 'submitted'
         app.submitted_at = timezone.now()
         app.save(update_fields=['status', 'submitted_at'])
-        adviser_endorse_application(app, self.adviser_user, endorsed=True)
+        adviser_endorse_application(app, self.adviser_user, endorsed=True, schedule={
+            'date': f'2030-04-{app.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         for user in (self.chair_user, self.p1_user, self.p2_user, self.p3_user):
             record_panel_decision(app, user, 'approved', file_obj=sig(f'{user.email}.png'))
         department_head_recommend_application(app, self.dh, approved=True)
@@ -316,7 +318,9 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         # 10. Adviser endorses.
         self.auth(self.adviser_user)
         res = c.post(f'/api/applications/{app_id}/endorse/',
-                     {'endorsed': True, 'comments': 'Endorsed.'}, format='json')
+                     {'endorsed': True, 'comments': 'Endorsed.',
+                      'date': '2026-12-20', 'start_time': '09:00', 'end_time': '10:00',
+                      'venue_or_link': 'Room 101'}, format='json')
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'panel_review')
         self.assertIsNotNone(body(res)['adviser_endorsed_at'])
@@ -375,7 +379,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         res = c.get(f'/api/applications/{app_id}/form/')
         self.assertEqual(res.status_code, 200)
         form_bytes = b''.join(res.streaming_content) if hasattr(res, 'streaming_content') else res.content
-        self.assertEqual(form_bytes[:2], b'PK')  # DOCX zip signature
+        self.assertEqual(form_bytes[:5], b'%PDF-')
         self.assertEqual(c.get(f'/api/applications/{app_id}/final-signature/').status_code, 200)
         res = c.get(f"/api/applications/{app_id}/approval-records/{dean_record['record_id']}/signature/")
         self.assertEqual(res.status_code, 200)
@@ -516,7 +520,9 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         app2.status = 'submitted'
         app2.submitted_at = timezone.now()
         app2.save(update_fields=['status', 'submitted_at'])
-        adviser_endorse_application(app2, self.adviser_user, endorsed=True)
+        adviser_endorse_application(app2, self.adviser_user, endorsed=True, schedule={
+            'date': f'2030-04-{app2.pk % 28 + 1:02}', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 100'})
         record_panel_decision(app2, self.chair_user, 'approved', file_obj=sig('chair.png'))
         old_attempt = app2.current_attempt
         self.assertTrue(PanelApproval.objects.filter(
@@ -589,31 +595,18 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         first = self.make_approved_application_service(student, 'Schedule Study One', stage='concept')
         second = self.make_approved_application_service(student, 'Schedule Study Two', stage='proposal')
 
-        def propose(app, start, end, schedule_id=None):
-            self.auth(self.dh)
-            payload = {
+        def move(app, start, end):
+            self.auth(self.adviser_user)
+            return self.client.post(f'/api/applications/{app.pk}/schedule/reschedule/', {
                 'date': '2026-12-22', 'start_time': start, 'end_time': end,
-                'venue_or_link': 'Room 202',
-            }
-            if schedule_id:
-                payload['schedule_id'] = schedule_id
-            return self.client.post(f'/api/applications/{app.applicationID}/schedule/', payload, format='json')
+                'venue_or_link': 'Room 202', 'reason': 'Changed availability',
+                'schedule_id': app.schedules.get(is_active=True).pk, 'attempt': app.current_attempt,
+            }, format='json')
 
-        def confirm(schedule_id):
-            self.auth(self.dh)
-            return self.client.post(f'/api/schedules/{schedule_id}/confirm/', {}, format='json')
-
-        res = propose(first, '09:00', '10:00')
-        self.assertEqual(res.status_code, 201, body(res))
-        self.assertEqual(confirm(body(res)['schedule_id']).status_code, 200)
-
-        overlapping = propose(second, '09:30', '10:30')
-        self.assertEqual(overlapping.status_code, 201, body(overlapping))
+        self.assertEqual(move(first, '09:00', '10:00').status_code, 200)
+        overlapping = move(second, '09:30', '10:30')
+        self.assertEqual(overlapping.status_code, 409, body(overlapping))
         self.assertTrue(body(overlapping)['conflicts'])
-        blocked = confirm(body(overlapping)['schedule_id'])
-        self.assertEqual(blocked.status_code, 409, body(blocked))
-
-        adjacent = propose(second, '10:00', '11:00', schedule_id=body(overlapping)['schedule_id'])
-        self.assertEqual(adjacent.status_code, 201, body(adjacent))
+        adjacent = move(second, '10:00', '11:00')
+        self.assertEqual(adjacent.status_code, 200, body(adjacent))
         self.assertEqual(body(adjacent)['conflicts'], [])
-        self.assertEqual(confirm(body(adjacent)['schedule_id']).status_code, 200)

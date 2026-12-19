@@ -9,6 +9,7 @@ https://docs.djangoproject.com/en/5.1/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.1/ref/settings/
 """
+import json
 import os
 from pathlib import Path
 
@@ -17,6 +18,10 @@ from dotenv import load_dotenv
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / '.env')
+
+# Optional multi-college scope, e.g. {"dean@example.edu":["BSIT","BSCS"]}.
+# When configured, unlisted Deans have no college-wide application access.
+DEAN_DEPARTMENTS = json.loads(os.environ.get('DEAN_DEPARTMENTS', 'null'))
 
 
 def env(name: str, default: str | None = None) -> str | None:

@@ -6,7 +6,7 @@ checks on top of the original document-generation records.
 """
 import os
 import uuid
-from datetime import date, time
+from datetime import date, datetime, time
 from io import BytesIO
 
 from django.conf import settings
@@ -54,7 +54,7 @@ NOMINATION_FIELDS = (
 )
 APPLICATION_FIELDS = (
     'department', 'research_title', 'lead_researcher', 'lead_contactno',
-    'datetime_defense', 'place_defense', 'documenter',
+    'documenter',
 )
 
 
@@ -214,6 +214,15 @@ def is_group_member(user, app):
     return False
 
 
+def dean_covers(user, department):
+    # RKIVE defaults to a single college. Multi-college deployments can
+    # restrict each Dean to an explicit set of department names or codes.
+    scopes = getattr(settings, 'DEAN_DEPARTMENTS', None)
+    return is_dean(user) and (scopes is None or any(
+        departments_match(department, name) for name in scopes.get(user.email, [])
+    ))
+
+
 def can_view_application(user, app):
     if not user or not getattr(user, 'is_authenticated', False):
         return False
@@ -221,7 +230,7 @@ def can_view_application(user, app):
     # viewing never grants any academic approval action.
     if is_admin(user):
         return True
-    if is_dean(user):
+    if dean_covers(user, app.department):
         # The Dean gives final approval and must be able to review the
         # complete record (panel signatures, endorsements, recommendations).
         return True
@@ -2121,7 +2130,7 @@ def pending_evaluations(faculty):
     # All three predicates must match the same approval on this attempt.
     decided = PanelApproval.objects.filter(
         application_id=OuterRef('pk'), panelist=faculty,
-        attempt=OuterRef('current_attempt'), status__in=PANEL_DECIDED_STATUSES,
+        attempt=F('application__current_attempt'), status__in=PANEL_DECIDED_STATUSES,
     )
     return ApplicationDefense.objects.filter(
         _panelist_assignment_q(faculty.pk), status='panel_review',
@@ -2197,7 +2206,7 @@ def review_counts(user):
         status__in=('submitted', 'pending'),
     )
     current = PanelAssignment.objects.filter(
-        application_id=OuterRef('pk'), attempt=OuterRef('current_attempt'), is_active=True,
+        application_id=OuterRef('pk'), attempt=F('application__current_attempt'), is_active=True,
     )
     pending = pending.exclude(Exists(current.exclude(position='adviser').exclude(panelist=faculty).exclude(response='accepted')))
     for qs in (pending, pending_evaluations(faculty)):
@@ -2351,6 +2360,7 @@ def _start_nomination_attempt(nomination, actor):
         notices |= Q(metadata__assignment_id__in=ids)
         app.panel_assignments.filter(is_active=True).update(is_active=False)
         # Keep signed approvals and endorsements bound to their original attempt.
+        cancel_schedule(app)
         app.current_attempt += 1
         app.panel_locked = False
         app.adviser_endorsed_at = app.adviser_endorsed_by = None
@@ -3003,10 +3013,6 @@ def submission_blockers(app):
         reasons.append('At least one research proponent is required.')
     if not (app.department or '').strip():
         reasons.append('Department is required.')
-    if not (app.datetime_defense or '').strip():
-        reasons.append('Proposed defense schedule is required.')
-    if not (app.place_defense or '').strip():
-        reasons.append('Venue or meeting link is required.')
 
     confirmations = panel_confirmations(app)
     if not app.adviser_id and not getattr(nomination_for_application(app, approved_only=True), 'adviser_id', None):
@@ -3442,6 +3448,7 @@ def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
     Preserves all previous decisions/signatures by moving to a new attempt and
     cloning assignments; old attempt retains PanelApproval/DefenseApprovalRecord history.
     """
+    cancel_schedule(app)
     latest = DefenseEndorsement.objects.filter(application=app).order_by('-created_at', '-endorsementID').first()
     if latest and latest.endorsed:
         latest.endorsed = False
@@ -4043,8 +4050,10 @@ def _next_schedule_subquery(ref_field='pk', output='scheduleID'):
     return Subquery(
         DefenseSchedule.objects.filter(
             application=OuterRef(ref_field), is_active=True,
+            attempt=F('application__current_attempt'),
             status__in=('proposed', 'confirmed'), defense_date__gte=today,
-        ).order_by('defense_date', 'start_time').values(output)[:1]
+        ).filter(Q(stage=F('application__defense_type')) | Q(stage=''))
+        .order_by('defense_date', 'start_time').values(output)[:1]
     )
 
 
@@ -4301,7 +4310,8 @@ def get_panel_student_detail(user, application_id):
             documents.append({'label': 'Panel nomination form (PDF)', 'file_name': nomination.pdf_file.name, 'has_file': True})
     schedules = [
         serialize_schedule(schedule)
-        for schedule in app.schedules.filter(is_active=True).order_by('defense_date', 'start_time')
+        for schedule in current_attempt_schedules(app, include_inactive=False)
+        .order_by('defense_date', 'start_time')
     ]
     return {
         'application': serialize_application(app, user),
@@ -4559,7 +4569,7 @@ def _prior_application_actions(actor, app):
 
 
 def _can_act_as_adviser_for_app(user, app):
-    if has_role(user, 'admin'):
+    if not has_role(user, 'panel') or has_role(user, 'admin'):
         return False
     faculty = get_faculty_profile(user)
     if app.adviser_id:
@@ -4578,12 +4588,18 @@ def _lock_attempt(app, attempt=None):
 
 
 @transaction.atomic
-def adviser_endorse_application(app, actor, endorsed=True, comments='', signature_file=None, attempt=None):
+def adviser_endorse_application(app, actor, endorsed=True, comments='', signature_file=None, attempt=None,
+                                schedule=None):
     _lock_attempt(app, attempt)
     if not _can_act_as_adviser_for_app(actor, app):
         raise WorkflowError('Only the assigned Adviser can endorse this application.', 'forbidden')
     if _is_own_submission(actor, app):
         raise WorkflowError('You cannot endorse or approve your own submission.', 'forbidden')
+    if app.current_attempt > 1 and attempt is None:
+        raise WorkflowError('Review the latest submission before deciding.', 'locked')
+    if app.defense_type not in ('concept', 'proposal', 'final') or (
+            schedule and schedule.get('stage', stage_of(app)) != stage_of(app)):
+        raise WorkflowError('Invalid defense stage.')
     if app.status not in ('submitted', 'pending'):
         raise WorkflowError('Application must be submitted before Adviser endorsement.', 'invalid')
     if not endorsed and not (comments or '').strip():
@@ -4594,6 +4610,19 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
         raise WorkflowError('Resolve outstanding panel invitations before endorsement.', 'blocked')
     if reg_reasons:
         raise WorkflowError(' '.join(reg_reasons), 'panel_registration_required')
+
+    schedule_values = None
+    if endorsed:
+        # Repeated endorsement for the same attempt must never duplicate
+        # approval records or schedules.
+        if DefenseApprovalRecord.objects.filter(
+            application=app, attempt=app.current_attempt, action='adviser_endorsed',
+        ).exists():
+            raise WorkflowError('This application has already been endorsed for this attempt.', 'locked')
+        schedule_values = validate_schedule_fields(schedule)
+        if current_attempt_schedules(app, False).filter(status='confirmed').exists():
+            raise WorkflowError('This defense is already scheduled.', 'locked')
+
     # Positive endorsement snapshots the adviser's signature at this moment.
     signature_snapshot = _signature_snapshot_content(actor, app.adviser) if endorsed else None
     signature_upload = _validated_signature_file(signature_file, f'adviser_{app.applicationID}') if endorsed else None
@@ -4602,6 +4631,25 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
             'No signature is saved. Add your signature on your Profile page before endorsing.',
             'signature_required',
         )
+
+    confirmed_schedule = None
+    if endorsed and schedule_values:
+        sched_date, sched_start, sched_end, sched_venue = schedule_values
+        _lock_schedule_resources(app, sched_date, sched_start, sched_end)
+        conflicts = find_schedule_conflicts(
+            app, sched_date, sched_start, sched_end, venue=sched_venue,
+        )
+        if conflicts:
+            err = WorkflowError(
+                'Cannot endorse: the proposed defense schedule conflicts with another confirmed defense: '
+                + describe_schedule_conflicts(conflicts),
+                'conflict',
+            )
+            err.conflicts = conflicts
+            raise err
+    else:
+        sched_date = sched_start = sched_end = sched_venue = None
+
     endorsement, _ = DefenseEndorsement.objects.get_or_create(application=app, defaults={'adviser': app.adviser})
     endorsement.adviser = app.adviser
     endorsement.reviewer = actor
@@ -4626,13 +4674,36 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
         app.adviser_endorsed_by = actor
         app.decision_reason = ''
     else:
+        cancel_schedule(app)
         app.status = 'revision_required'
         app.decision_reason = comments or 'Returned by Adviser.'
         app.adviser_endorsed_at = None
         app.adviser_endorsed_by = None
-    app.save(update_fields=['status','adviser_endorsed_at','adviser_endorsed_by','decision_reason'])
+    if endorsed and schedule_values:
+        confirmed_schedule = _save_confirmed_schedule(
+            app, actor, sched_date, sched_start, sched_end, sched_venue,
+        )
+        _apply_authoritative_schedule_to_app(app, confirmed_schedule)
+        app.save(update_fields=[
+            'status', 'adviser_endorsed_at', 'adviser_endorsed_by', 'decision_reason',
+            'datetime_defense', 'place_defense', 'form_data',
+        ])
+    else:
+        app.save(update_fields=['status', 'adviser_endorsed_at', 'adviser_endorsed_by', 'decision_reason'])
     log_audit(actor, 'application.adviser_endorsed' if endorsed else 'application.adviser_returned', target=app,
               summary=f'Adviser {"endorsed" if endorsed else "returned"} application.', metadata={'attempt': app.current_attempt})
+    if confirmed_schedule is not None:
+        log_audit(actor, 'schedule.adviser_confirmed', target=confirmed_schedule,
+                  summary=f'Adviser confirmed {stage_of(app)} defense schedule for endorsement.',
+                  metadata={
+                      'schedule_id': confirmed_schedule.scheduleID,
+                      'application_id': app.applicationID,
+                      'stage': stage_of(app), 'attempt': app.current_attempt,
+                      'date': confirmed_schedule.defense_date.isoformat(),
+                      'start_time': confirmed_schedule.start_time.strftime('%H:%M'),
+                      'end_time': confirmed_schedule.end_time.strftime('%H:%M'),
+                      'venue_or_link': confirmed_schedule.venue_or_link,
+                  })
     notify(app.user, 'Adviser endorsement decision',
            f'Your {stage_of(app)} defense application was {"endorsed by the Adviser" if endorsed else "returned by the Adviser"}.' + (f' Reason: {comments}' if comments else ''),
            'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
@@ -4643,6 +4714,16 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
             notify(a.panelist.user, 'Application ready for panel review',
                    f'{app.research_title or "A defense application"} is ready for your review/signature.',
                    'workflow', f'/panel/reviews?queue={stage_of(app)}', {'application_id': app.applicationID, 'attempt': app.current_attempt})
+    if confirmed_schedule is not None:
+        message = (
+            f'{STAGE_LABELS.get(stage_of(app), stage_of(app))} defense '
+            f'{app.research_title or "scheduled"} schedule confirmed by the Adviser: '
+            f'{confirmed_schedule.defense_date.isoformat()} '
+            f'{confirmed_schedule.start_time.strftime("%H:%M")}-{confirmed_schedule.end_time.strftime("%H:%M")} '
+            f'at {confirmed_schedule.venue_or_link}.'
+        )
+        _notify_schedule_recorded(app, confirmed_schedule, 'Defense schedule confirmed by Adviser',
+                                  message, exclude_user_id=actor.pk)
     return app
 
 
@@ -4715,6 +4796,7 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
     }
     rejected = any(status in ('rejected', 'revision_required') for status in decisions.values())
     if rejected:
+        cancel_schedule(app)
         app.status = 'revision_required'
         app.decision_reason = (reason or comments or 'A panel member requested revision/rejected.').strip()
         app.panel_review_completed_at = None
@@ -4772,6 +4854,7 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
         app.dh_recommended_by = actor
         app.decision_reason = ''
     else:
+        cancel_schedule(app)
         app.status = 'revision_required'
         app.decision_reason = comments or 'Returned by Department Head.'
         app.dh_recommended_at = None
@@ -4785,8 +4868,10 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
     # Only an actual recommendation awaits Dean final approval; a return
     # must not notify the Dean as if final approval were pending.
     if approved:
-        for dean in UserAccount.objects.filter(is_active=True):
-            if is_dean(dean):
+        for dean in UserAccount.objects.filter(is_active=True).filter(
+            Q(is_dean=True) | Q(account_type='dean') | Q(role_assignments__role='dean')
+        ).distinct():
+            if dean_covers(dean, app.department):
                 notify(dean, 'Application awaiting final approval',
                        f'{app.research_title or "A defense application"} is awaiting Dean final approval.',
                        'workflow', '/faculty', {'application_id': app.applicationID})
@@ -4798,7 +4883,7 @@ def dean_final_approve_application(app, actor, approved=True, comments='', signa
     _lock_attempt(app, attempt)
     # Dean only. Admin (including legacy superuser accounts) can never
     # record final approval or substitute for the Dean.
-    if not is_dean(actor):
+    if not dean_covers(actor, app.department):
         raise WorkflowError('Only the Dean can record final approval.', 'forbidden')
     if _is_own_submission(actor, app) or 'dh_recommended' in _prior_application_actions(actor, app) or getattr(app, 'dh_recommended_by_id', None) == actor.pk:
         raise WorkflowError('You cannot finally approve an application you submitted or recommended.', 'forbidden')
@@ -4844,6 +4929,7 @@ def dean_final_approve_application(app, actor, approved=True, comments='', signa
                 dean_signature_name, ContentFile(dean_signature_bytes), save=False
             )
     else:
+        cancel_schedule(app)
         app.status = 'revision_required'
         app.decision_reason = comments or 'Returned by Dean.'
         app.dean_approved_at = None
@@ -4875,6 +4961,7 @@ def revise_application(app, actor):
     _lock_attempt(app)
     if app.status not in ('rejected', 'revision_required'):
         raise WorkflowError('Only a rejected application can be revised.', 'invalid')
+    cancel_schedule(app)
     app.status = 'draft'
     app.current_attempt += 1
     app.submitted_at = None
@@ -4905,16 +4992,142 @@ def revise_application(app, actor):
 # ---------------------------------------------------------------------------
 # Scheduling and conflicts
 # ---------------------------------------------------------------------------
+SCHEDULING_STATUS_LABELS = {
+    'awaiting_adviser_schedule': 'Awaiting Adviser Schedule',
+    'schedule_confirmed': 'Schedule Confirmed by Adviser',
+    'rescheduled': 'Rescheduled',
+    'cancelled': 'Cancelled',
+}
+
+APPROVAL_STATUS_LABELS = {
+    'draft': 'Draft',
+    'submitted': 'Pending Adviser Endorsement',
+    'pending': 'Pending Adviser Endorsement',
+    'adviser_endorsed': 'Pending Panel Approval',
+    'panel_review': 'Pending Panel Approval',
+    'recommended': 'Pending Dean Final Approval',
+    'approved': 'Fully Approved',
+    'rejected': 'Rejected',
+    'revision_required': 'Revision Required',
+}
+
+
+def approval_status_label(app):
+    status = (getattr(app, 'status', '') or 'draft').lower()
+    if status == 'panel_review' and getattr(app, 'panel_review_completed_at', None):
+        return 'Pending Department Head Approval'
+    if status == 'adviser_endorsed':
+        return 'Pending Panel Approval'
+    return APPROVAL_STATUS_LABELS.get(status, (status or 'draft').replace('_', ' ').title())
+
+
+def current_attempt_schedules(app, include_inactive=True):
+    """Schedules belonging only to this defense stage and current attempt."""
+    qs = DefenseSchedule.objects.filter(
+        application=app, attempt=app.current_attempt,
+    ).filter(Q(stage=stage_of(app)) | Q(stage=''))
+    if not include_inactive:
+        qs = qs.filter(is_active=True)
+    return qs.order_by('scheduleID')
+
+
+def cancel_schedule(app):
+    current_attempt_schedules(app, False).update(status='cancelled', is_active=False)
+    app.datetime_defense = app.place_defense = ''
+    app.form_data = {k: v for k, v in (app.form_data or {}).items()
+                     if k not in ('datetime_defense', 'place_defense')}
+    app.save(update_fields=['datetime_defense', 'place_defense', 'form_data'])
+
+
+def current_attempt_active_schedule(app):
+    """The single authoritative schedule for the current stage/attempt."""
+    schedules = list(current_attempt_schedules(app, include_inactive=False))
+    if not schedules:
+        return None
+    # Prefer a confirmed schedule; otherwise the newest active row.
+    confirmed = [s for s in schedules if s.status == 'confirmed']
+    return (confirmed or schedules)[-1]
+
+
+def _schedule_reschedule_reason(schedule):
+    logs = AuditLog.objects.filter(
+        action='schedule.rescheduled', target_type__endswith='defenseschedule',
+        target_id=str(schedule.scheduleID),
+    ).order_by('-logID')
+    for log in logs:
+        meta = log.metadata if isinstance(log.metadata, dict) else {}
+        reason = (meta.get('reason') or '').strip()
+        if reason:
+            return reason
+    return ''
+
+
+def _schedule_superseded(schedule):
+    if schedule.is_active:
+        return False
+    return not schedule.status == 'cancelled'
+
+
+def scheduling_status_for(schedule):
+    if not schedule:
+        return 'awaiting_adviser_schedule'
+    if schedule.status == 'cancelled':
+        return 'cancelled'
+    if schedule.status == 'confirmed':
+        if _schedule_reschedule_reason(schedule) or DefenseSchedule.objects.filter(
+            application=schedule.application, stage=schedule.stage,
+            attempt=schedule.attempt, scheduleID__lt=schedule.scheduleID,
+            status='confirmed',
+        ).exists():
+            return 'rescheduled'
+        return 'schedule_confirmed'
+    return 'awaiting_adviser_schedule'
+
+
+def _format_schedule_datetime(schedule):
+    return (
+        f'{schedule.defense_date.isoformat()} '
+        f'{schedule.start_time.strftime("%H:%M")}-{schedule.end_time.strftime("%H:%M")}'
+    )
+
+
+def _schedule_people(app, attempt):
+    chair = ''
+    members = []
+    rows = list(
+        app.panel_assignments.filter(attempt=attempt, is_active=True).exclude(response='declined')
+        .select_related('panelist').order_by('slot', 'assignmentID')
+    )
+    for row in rows:
+        if not row.panelist:
+            continue
+        if row.position == 'adviser':
+            continue
+        if row.position == 'panel_chair':
+            chair = chair or row.panelist.name
+        else:
+            members.append(row.panelist.name)
+    if not rows:
+        chair_faculty = getattr(app, 'panel_chair', None)
+        chair = chair_faculty.name if chair_faculty else ''
+        for field in ('panel1', 'panel2', 'panel3'):
+            faculty = getattr(app, field, None)
+            if faculty:
+                members.append(faculty.name)
+    if not chair and getattr(app, 'panel_chair', None):
+        chair = app.panel_chair.name
+    return chair, members, ([chair] if chair else []) + members
+
+
 def _schedule_faculty_ids(app, attempt):
     # All non-declined active assignees (adviser included via assignment or
     # legacy FK) count for conflicts; declined panelists never do.
     ids = set(app.panel_assignments.filter(
         attempt=attempt, is_active=True,
     ).exclude(response='declined').values_list('panelist_id', flat=True))
-    ids.update([
-        app.adviser_id, app.panel_chair_id, app.panel1_id,
-        app.panel2_id, app.panel3_id,
-    ])
+    ids.add(app.adviser_id)
+    if not app.panel_assignments.filter(attempt=attempt, is_active=True).exclude(position='adviser').exists():
+        ids.update([app.panel_chair_id, app.panel1_id, app.panel2_id, app.panel3_id])
     return {pk for pk in ids if pk}
 
 
@@ -4937,10 +5150,17 @@ def parse_schedule_time(value):
     return time.fromisoformat(text)
 
 
-def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_schedule_id=None):
-    """Confirmed defenses of assigned panelists overlapping the given range.
+def _normalize_venue(value):
+    return ' '.join(str(value or '').strip().casefold().split())
 
-    Back-to-back times (end == start) are deliberately not conflicts.
+
+def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_schedule_id=None, venue=None):
+    """Confirmed defenses of assigned panelists or the same venue overlapping.
+
+    Back-to-back times (end == start) are deliberately not conflicts. Venue
+    matching is normalized (trimmed, case-insensitive) across every defense
+    stage and application. Existing return keys are preserved; additive keys
+    identify whether the conflict is a person, venue, or both.
     """
     d = parse_schedule_date(defense_date)
     start = parse_schedule_time(start_time)
@@ -4948,28 +5168,42 @@ def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_sch
     if end <= start:
         raise WorkflowError('End time must be after start time.', 'invalid')
 
+    if venue is None:
+        active = current_attempt_active_schedule(app)
+        venue = active.venue_or_link if active else ''
+    venue_norm = _normalize_venue(venue)
+
     faculty_ids = schedule_faculty_ids_for_application(app)
-    if not faculty_ids:
-        return []
 
     queryset = DefenseSchedule.objects.filter(
         status='confirmed', is_active=True, defense_date=d,
         start_time__lt=end, end_time__gt=start,
-    ).exclude(application=app).select_related('application', 'created_by')
+        attempt=F('application__current_attempt'),
+    ).filter(Q(stage='') | Q(stage=F('application__defense_type'))).exclude(application=app).select_related('application', 'created_by')
     if exclude_schedule_id:
         queryset = queryset.exclude(scheduleID=exclude_schedule_id)
 
     names = dict(Faculty.objects.filter(facultyID__in=faculty_ids).values_list('facultyID', 'name'))
     conflicts = []
-    seen = set()
     for other in queryset:
         overlap_ids = faculty_ids & schedule_faculty_ids(other)
-        if not overlap_ids:
+        other_venue_norm = _normalize_venue(other.venue_or_link)
+        venue_match = bool(venue_norm and other_venue_norm and venue_norm == other_venue_norm)
+        if not overlap_ids and not venue_match:
             continue
-        key = (other.scheduleID,)
-        if key in seen:
-            continue
-        seen.add(key)
+        people = [names.get(pk, str(pk)) for pk in sorted(overlap_ids)]
+        if overlap_ids and venue_match:
+            conflict_type = 'faculty_and_venue'
+        elif venue_match:
+            conflict_type = 'venue'
+        else:
+            conflict_type = 'faculty'
+        conflicting_venue = other.venue_or_link if venue_match else ''
+        identifier_parts = []
+        if people:
+            identifier_parts.append('Person(s): ' + ', '.join(people))
+        if venue_match:
+            identifier_parts.append(f'Venue: {other.venue_or_link}')
         conflicts.append({
             'schedule_id': other.scheduleID,
             'application_id': other.application_id,
@@ -4983,10 +5217,31 @@ def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_sch
             'end_time': other.end_time.strftime('%H:%M'),
             'venue_or_link': other.venue_or_link,
             'status': other.status,
-            'conflicting_panelists': [names.get(pk, str(pk)) for pk in sorted(overlap_ids)],
+            'conflicting_panelists': people,
             'conflicting_faculty_ids': sorted(overlap_ids),
+            'conflict_type': conflict_type,
+            'venue_conflict': venue_match,
+            'conflicting_venue': conflicting_venue,
+            'conflicting_people': people,
+            'conflict_identifier': '; '.join(identifier_parts),
+            'reason': '; '.join(identifier_parts),
         })
     return conflicts
+
+
+def describe_schedule_conflicts(conflicts):
+    parts = []
+    for c in conflicts or []:
+        who = []
+        if c.get('conflicting_panelists'):
+            who.append('panelist/adviser ' + ', '.join(c['conflicting_panelists']))
+        if c.get('venue_conflict'):
+            who.append(f'venue {c.get("conflicting_venue") or c.get("venue_or_link")}')
+        parts.append(
+            f'{c.get("stage_label", "Defense")} {c.get("group", "")} on {c.get("date")} '
+            f'{c.get("start_time")}-{c.get("end_time")} ({"; ".join(who) or "conflict"})'
+        )
+    return '; '.join(parts)
 
 
 def schedule_faculty_ids_for_application(app):
@@ -4995,16 +5250,14 @@ def schedule_faculty_ids_for_application(app):
 
 def serialize_schedule(schedule, conflicts=None):
     app = schedule.application
-    panelist_names = [
-        a.panelist.name for a in app.panel_assignments.filter(
-            attempt=schedule.attempt, is_active=True,
-        ).exclude(position='adviser').select_related('panelist') if a.panelist
-    ]
-    if not panelist_names:
-        for field in ('panel_chair', 'panel1', 'panel2', 'panel3'):
-            faculty = getattr(app, field, None)
-            if faculty:
-                panelist_names.append(faculty.name)
+    chair, panel_members, panelist_names = _schedule_people(app, schedule.attempt)
+    reason = _schedule_reschedule_reason(schedule)
+    scheduling_status = scheduling_status_for(schedule)
+    prior_count = DefenseSchedule.objects.filter(
+        application=app, stage=schedule.stage, attempt=schedule.attempt,
+        scheduleID__lt=schedule.scheduleID,
+    ).count()
+    # Keep the existing keys intact and add authoritative display fields.
     return {
         'schedule_id': schedule.scheduleID,
         'application_id': schedule.application_id,
@@ -5012,16 +5265,30 @@ def serialize_schedule(schedule, conflicts=None):
         'stage_label': STAGE_LABELS.get(schedule.stage or stage_of(app), schedule.stage),
         'research_title': app.research_title or '',
         'lead_researcher': app.lead_researcher or '',
-        'group': app.lead_researcher or app.research_title or f'Group {app.application_id}',
+        'group': app.lead_researcher or app.research_title or f'Group {app.pk}',
         'department': app.department or '',
         'panelists': panelist_names,
+        'panel_chair': chair,
+        'panel_members': panel_members,
         'adviser': app.adviser.name if app.adviser else '',
         'date': schedule.defense_date.isoformat(),
         'start_time': schedule.start_time.strftime('%H:%M'),
         'end_time': schedule.end_time.strftime('%H:%M'),
         'venue_or_link': schedule.venue_or_link,
         'status': schedule.status,
+        'is_active': schedule.is_active,
+        'superseded': _schedule_superseded(schedule),
         'attempt': schedule.attempt,
+        'scheduling_status': scheduling_status,
+        'scheduling_status_label': SCHEDULING_STATUS_LABELS.get(scheduling_status, scheduling_status),
+        'schedule_state': scheduling_status,
+        'schedule_state_label': SCHEDULING_STATUS_LABELS.get(scheduling_status, scheduling_status),
+        'approval_status': (app.status or 'draft'),
+        'approval_status_label': approval_status_label(app),
+        'revised': scheduling_status == 'rescheduled',
+        'reschedule_reason': reason,
+        'revision_number': prior_count + 1,
+        'confirmed_at': schedule.confirmed_at.isoformat() if schedule.confirmed_at else None,
         'conflicts': conflicts or [],
     }
 
@@ -5040,67 +5307,251 @@ def panelist_schedules(user):
     ).select_related('application').order_by('defense_date', 'start_time')
     result = []
     for schedule in schedules:
+        app = schedule.application
+        # Only surface the active schedule for the current stage/attempt.
+        if not can_view_application(user, app) or schedule.attempt != app.current_attempt:
+            continue
+        if (schedule.stage or stage_of(app)) != stage_of(app):
+            continue
         conflicts = find_schedule_conflicts(
-            schedule.application, schedule.defense_date, schedule.start_time,
+            app, schedule.defense_date, schedule.start_time,
             schedule.end_time, exclude_schedule_id=schedule.scheduleID,
+            venue=schedule.venue_or_link,
         ) if schedule.status == 'confirmed' else []
-        result.append(serialize_schedule(schedule, conflicts))
+        result.append({**serialize_schedule(schedule, conflicts),
+                       'can_reschedule': _can_act_as_adviser_for_app(user, app)
+                       and schedule.status == 'confirmed' and is_endorsed_for_attempt(app)})
     return result
 
 
-@transaction.atomic
-def propose_schedule(app, data, actor, schedule_id=None):
-    # Adviser endorsement is required before scheduling (all paths).
-    if not is_endorsed_for_attempt(app):
-        raise WorkflowError('Adviser endorsement is required before scheduling.', 'endorsement_required')
-    if schedule_id:
-        schedule = DefenseSchedule.objects.filter(
-            scheduleID=schedule_id, application=app, is_active=True,
-        ).first()
-        if not schedule:
-            raise WorkflowError('Schedule not found.', 'invalid')
-    else:
-        schedule = DefenseSchedule(application=app, stage=stage_of(app),
-                                   attempt=app.current_attempt, created_by=actor)
-    schedule.defense_date = parse_schedule_date(data.get('date') or data.get('defense_date'))
-    schedule.start_time = parse_schedule_time(data.get('start_time'))
-    schedule.end_time = parse_schedule_time(data.get('end_time'))
-    schedule.venue_or_link = (data.get('venue_or_link') or data.get('venue') or '').strip()
-    if not schedule.venue_or_link:
+def _schedule_payload(data):
+    """Accept flattened fields or a nested ``schedule`` object."""
+    data = data or {}
+    nested = None
+    getter = getattr(data, 'get', None)
+    if callable(getter):
+        nested = getter('schedule')
+    if isinstance(nested, str):
+        try:
+            import json as _json
+            nested = _json.loads(nested)
+        except Exception:
+            nested = None
+    merged = {}
+    if isinstance(nested, dict):
+        merged.update(nested)
+    for key in ('date', 'defense_date', 'start_time', 'end_time', 'venue_or_link', 'venue'):
+        if callable(getter):
+            value = getter(key)
+        else:
+            value = data.get(key) if isinstance(data, dict) else None
+        if value not in (None, ''):
+            merged[key] = value
+    return merged
+
+
+def validate_schedule_fields(data):
+    """Return ``(date, start_time, end_time, venue)`` or raise WorkflowError."""
+    payload = _schedule_payload(data)
+    raw_date = payload.get('date') or payload.get('defense_date')
+    raw_start = payload.get('start_time')
+    raw_end = payload.get('end_time')
+    raw_venue = payload.get('venue_or_link') if payload.get('venue_or_link') not in (None, '') else payload.get('venue')
+    if not str(raw_date or '').strip():
+        raise WorkflowError('Defense date is required.', 'invalid')
+    if not str(raw_start or '').strip():
+        raise WorkflowError('Defense start time is required.', 'invalid')
+    if not str(raw_end or '').strip():
+        raise WorkflowError('Defense end time is required.', 'invalid')
+    venue = str(raw_venue or '').strip()
+    if not venue:
         raise WorkflowError('Venue or meeting link is required.', 'invalid')
-    if schedule.end_time <= schedule.start_time:
+    if not isinstance(raw_venue, str) or len(venue) > 255:
+        raise WorkflowError('Venue or meeting link must be 255 characters or fewer.', 'invalid')
+    try:
+        parsed_date = parse_schedule_date(str(raw_date).strip())
+    except (ValueError, TypeError):
+        raise WorkflowError('Enter a valid defense date (YYYY-MM-DD).', 'invalid')
+    try:
+        start = parse_schedule_time(str(raw_start).strip())
+    except (ValueError, TypeError):
+        raise WorkflowError('Enter a valid defense start time (HH:MM).', 'invalid')
+    try:
+        end = parse_schedule_time(str(raw_end).strip())
+    except (ValueError, TypeError):
+        raise WorkflowError('Enter a valid defense end time (HH:MM).', 'invalid')
+    if any(t.tzinfo or t.second or t.microsecond for t in (start, end)):
+        raise WorkflowError('Use local hours and minutes.')
+    if end <= start:
         raise WorkflowError('End time must be after start time.', 'invalid')
-    if schedule.status == 'confirmed':
-        schedule.status = 'proposed'
-        schedule.confirmed_at = None
-        schedule.confirmed_by = None
-    schedule.save()
-    conflicts = find_schedule_conflicts(
-        app, schedule.defense_date, schedule.start_time, schedule.end_time,
-        exclude_schedule_id=schedule.scheduleID,
-    )
-    notify_schedule_conflicts(schedule, conflicts, actor)
-    if not conflicts:
-        log_audit(actor, 'schedule.proposed', target=schedule,
-                  summary=f'Proposed {schedule.stage} defense on {schedule.defense_date} '
-                          f'{schedule.start_time}-{schedule.end_time}.',
-                  metadata={'schedule_id': schedule.scheduleID, 'application_id': app.applicationID,
-                            'attempt': schedule.attempt})
-        message = (
-            f'{STAGE_LABELS.get(schedule.stage or stage_of(app), schedule.stage)} defense '
-            f'{app.research_title or "scheduled"} proposed on {schedule.defense_date} '
-            f'{schedule.start_time.strftime("%H:%M")}-{schedule.end_time.strftime("%H:%M")} '
-            f'at {schedule.venue_or_link}.'
+    return parsed_date, start, end, venue
+
+
+def _lock_schedule_resources(app, d, start, end, faculty_ids=None):
+    # Serialize venue reservations even when there are no bookings yet.
+    # Updating a shared row also obtains the SQLite write lock.
+    guard, _ = SystemSetting.objects.get_or_create(key='defense_booking_lock')
+    SystemSetting.objects.filter(pk=guard.pk).update(value=F('value'))
+    ids = sorted(faculty_ids if faculty_ids is not None else schedule_faculty_ids_for_application(app))
+    if ids:
+        list(Faculty.objects.select_for_update().filter(facultyID__in=ids).order_by('facultyID'))
+    list(DefenseSchedule.objects.select_for_update().filter(
+        status='confirmed', is_active=True, defense_date=d,
+        start_time__lt=end, end_time__gt=start,
+    ).order_by('scheduleID'))
+
+
+def _notify_schedule_recorded(app, schedule, title, message, metadata=None, exclude_user_id=None):
+    """Notify student, panelists, Department Head and Dean of the schedule."""
+    meta = dict(metadata or {})
+    meta.update({
+        'schedule_id': schedule.scheduleID, 'application_id': app.applicationID,
+        'stage': schedule.stage, 'attempt': schedule.attempt,
+    })
+    notified = set()
+    for student in [app.user, *app.group_members.filter(is_active=True)]:
+        if student and student.pk not in notified and student.pk != exclude_user_id:
+            notify(student, title, message, 'workflow',
+                   f'/user/defense-application/{stage_of(app)}', meta)
+            notified.add(student.pk)
+    for faculty in Faculty.objects.filter(facultyID__in=schedule_faculty_ids(schedule)).select_related('user'):
+        if faculty.user and getattr(faculty.user, 'is_active', False) and faculty.user_id not in notified \
+                and faculty.user_id != exclude_user_id:
+            notify(faculty.user, title, message, 'workflow', '/panel/schedules', meta)
+            notified.add(faculty.user_id)
+    for reviewer in UserAccount.objects.filter(is_active=True).filter(
+        Q(is_dean=True) | Q(is_department_head=True) | Q(is_headdept=True)
+        | Q(account_type__in=['department_head', 'dean'])
+        | Q(role_assignments__role__in=['department_head', 'dean'])
+    ).exclude(pk__in=notified).distinct():
+        if dean_covers(reviewer, app.department) or can_manage_department(reviewer, app.department):
+            notify(reviewer, title, message, 'workflow', '/faculty', meta)
+
+
+def _apply_authoritative_schedule_to_app(app, schedule):
+    app.datetime_defense = _format_schedule_datetime(schedule)
+    app.place_defense = schedule.venue_or_link
+    form_data = dict(app.form_data or {})
+    form_data['datetime_defense'] = app.datetime_defense
+    form_data['place_defense'] = app.place_defense
+    app.form_data = form_data
+
+
+def _save_confirmed_schedule(app, actor, d, start, end, venue, existing=None):
+    """Create/update the single active confirmed schedule for this attempt."""
+    active_rows = list(current_attempt_schedules(app, include_inactive=False))
+    schedule = existing
+    if schedule is None and active_rows:
+        schedule = active_rows[-1]
+    if schedule is None:
+        schedule = DefenseSchedule(
+            application=app, stage=stage_of(app), attempt=app.current_attempt,
+            created_by=actor,
         )
-        for faculty in Faculty.objects.filter(facultyID__in=schedule_faculty_ids(schedule)):
-            if faculty.user and getattr(faculty.user, 'is_active', False):
-                notify(faculty.user, 'Defense schedule proposed', message, 'workflow',
-                       '/panel/schedule', {'schedule_id': schedule.scheduleID,
-                                           'application_id': app.applicationID})
-        notify(app.user, 'Defense schedule proposed', message, 'workflow',
-               f'/user/defense-application/{stage_of(app)}',
-               {'schedule_id': schedule.scheduleID, 'application_id': app.applicationID})
-    return schedule, conflicts
+    schedule.application = app
+    schedule.stage = stage_of(app)
+    schedule.attempt = app.current_attempt
+    schedule.defense_date = d
+    schedule.start_time = start
+    schedule.end_time = end
+    schedule.venue_or_link = venue
+    schedule.status = 'confirmed'
+    schedule.confirmed_by = actor
+    schedule.confirmed_at = timezone.now()
+    schedule.is_active = True
+    schedule.save()
+    # Defensive: never leave more than one active schedule for this attempt.
+    DefenseSchedule.objects.filter(
+        application=app, attempt=app.current_attempt, is_active=True,
+    ).filter(Q(stage=stage_of(app)) | Q(stage='')).exclude(scheduleID=schedule.scheduleID).update(
+        is_active=False,
+    )
+    return schedule
+
+
+@transaction.atomic
+def reschedule_schedule(app, actor, data):
+    """Assigned Adviser-only reschedule after endorsement.
+
+    Preserves the previous schedule row as an inactive revision, records the
+    mandatory reason in the audit trail, conflict-checks both faculty and venue,
+    updates the authoritative document data, and notifies all stakeholders.
+    """
+    data = data or {}
+    _lock_attempt(app, data.get('attempt'))
+    if not _can_act_as_adviser_for_app(actor, app):
+        raise WorkflowError('Only the assigned Adviser may reschedule this defense.', 'forbidden')
+    if _is_own_submission(actor, app):
+        raise WorkflowError('You cannot reschedule your own submission.', 'forbidden')
+    if not is_endorsed_for_attempt(app):
+        raise WorkflowError('A defense schedule can only be rescheduled after Adviser endorsement.', 'endorsement_required')
+    current = current_attempt_active_schedule(app)
+    if not current or current.status != 'confirmed':
+        raise WorkflowError('No confirmed defense schedule exists to reschedule.', 'invalid')
+    if str(data.get('schedule_id')) != str(current.pk) or app.status not in ('panel_review', 'recommended', 'approved', 'adviser_endorsed'):
+        raise WorkflowError('Refresh the schedule before rescheduling.', 'locked')
+    reason = data.get('reason')
+    if not isinstance(reason, str) or not reason.strip():
+        raise WorkflowError('A reason is required to reschedule the defense.', 'reason_required')
+    reason = reason.strip()
+    d, start, end, venue = validate_schedule_fields(data)
+    if (d, start, end, venue) == (current.defense_date, current.start_time, current.end_time, current.venue_or_link):
+        raise WorkflowError('Change the defense time, date or venue.')
+    _lock_schedule_resources(app, d, start, end)
+    conflicts = find_schedule_conflicts(
+        app, d, start, end, exclude_schedule_id=current.scheduleID, venue=venue,
+    )
+    if conflicts:
+        err = WorkflowError(
+            'Cannot reschedule while another confirmed defense conflicts: '
+            + describe_schedule_conflicts(conflicts),
+            'conflict',
+        )
+        err.conflicts = conflicts
+        raise err
+    previous_snapshot = {
+        'schedule_id': current.scheduleID,
+        'date': current.defense_date.isoformat(),
+        'start_time': current.start_time.strftime('%H:%M'),
+        'end_time': current.end_time.strftime('%H:%M'),
+        'venue_or_link': current.venue_or_link,
+    }
+    # Preserve the previous revision; never delete or rewrite its row.
+    current.is_active = False
+    current.save(update_fields=['is_active'])
+    new_schedule = DefenseSchedule(
+        application=app, stage=stage_of(app), attempt=app.current_attempt,
+        defense_date=d, start_time=start, end_time=end, venue_or_link=venue,
+        status='confirmed', created_by=actor, confirmed_by=actor,
+        confirmed_at=timezone.now(), is_active=True,
+    )
+    new_schedule.save()
+    _apply_authoritative_schedule_to_app(app, new_schedule)
+    app.save(update_fields=['datetime_defense', 'place_defense', 'form_data'])
+    audit = log_audit(actor, 'schedule.rescheduled', target=new_schedule,
+              summary=f'Rescheduled {stage_of(app)} defense to {d.isoformat()} '
+                      f'{start.strftime("%H:%M")}-{end.strftime("%H:%M")} at {venue}. Reason: {reason}',
+              metadata={
+                  'reason': reason, 'previous_schedule_id': current.scheduleID,
+                  'previous': previous_snapshot,
+                  'new': {'schedule_id': new_schedule.scheduleID, 'date': d.isoformat(),
+                          'start_time': start.strftime('%H:%M'), 'end_time': end.strftime('%H:%M'),
+                          'venue_or_link': venue},
+                  'application_id': app.applicationID, 'stage': stage_of(app),
+                  'attempt': app.current_attempt,
+                  'previous_pdf_file': app.pdf_file.name if app.pdf_file else '',
+              })
+    if not audit:
+        raise WorkflowError('Unable to record the schedule revision.', 'locked')
+    message = (
+        f'{STAGE_LABELS.get(stage_of(app), stage_of(app))} defense '
+        f'{app.research_title or "scheduled"} was RESCHEDULED by the Adviser to '
+        f'{d.isoformat()} {start.strftime("%H:%M")}-{end.strftime("%H:%M")} at {venue}. '
+        f'Reason: {reason}'
+    )
+    _notify_schedule_recorded(app, new_schedule, 'Defense schedule rescheduled', message,
+                              {'previous_schedule_id': current.scheduleID, 'reason': reason})
+    return new_schedule, conflicts
 
 
 def notify_schedule_conflicts(schedule, conflicts, actor):
@@ -5121,70 +5572,6 @@ def notify_schedule_conflicts(schedule, conflicts, actor):
                '/panel/schedule', {'schedule_id': schedule.scheduleID, 'conflicts': conflicts})
     log_audit(actor, 'schedule.conflict', target=schedule, summary=message,
               metadata={'conflicts': conflicts})
-
-
-@transaction.atomic
-def confirm_schedule(schedule, actor):
-    """Re-check conflicts at confirmation time to prevent simultaneous bookings.
-
-    Concurrency: besides locking the schedule row, lock the Faculty rows of
-    every assigned panelist/adviser (in ID order to avoid deadlocks) for the
-    duration of the check-and-confirm transaction. A concurrent confirmation
-    involving the same panelist serializes behind these locks and then sees
-    the first confirmed schedule, so overlapping commitments cannot both
-    confirm. Back-to-back intervals (end == start) remain valid.
-    """
-    schedule = DefenseSchedule.objects.select_for_update().get(scheduleID=schedule.scheduleID)
-    if not schedule.is_active or schedule.status == 'cancelled':
-        raise WorkflowError('This schedule is no longer active.', 'invalid')
-    if schedule.application.status != 'approved':
-        raise WorkflowError('The application must be approved before confirmation.', 'invalid')
-    faculty_ids = sorted(schedule_faculty_ids(schedule))
-    if faculty_ids:
-        list(Faculty.objects.select_for_update().filter(facultyID__in=faculty_ids).order_by('facultyID'))
-    conflicts = find_schedule_conflicts(
-        schedule.application, schedule.defense_date, schedule.start_time,
-        schedule.end_time, exclude_schedule_id=schedule.scheduleID,
-    )
-    if conflicts:
-        # Persist the conflict notification even though this transaction
-        # rolls back when the error is raised.
-        transaction.on_commit(
-            lambda: notify_schedule_conflicts(schedule, conflicts, actor)
-        )
-        err = WorkflowError(
-            'Cannot confirm while a panelist has an overlapping confirmed defense: '
-            + '; '.join(
-                f'{c["stage_label"]} {c["group"]} on {c["date"]} '
-                f'{c["start_time"]}-{c["end_time"]}'
-                for c in conflicts
-            ),
-            'conflict',
-        )
-        err.conflicts = conflicts
-        raise err
-    schedule.status = 'confirmed'
-    schedule.confirmed_by = actor
-    schedule.confirmed_at = timezone.now()
-    schedule.save(update_fields=['status', 'confirmed_by', 'confirmed_at'])
-    log_audit(actor, 'schedule.confirmed', target=schedule,
-              summary=f'Confirmed {schedule.stage} defense on {schedule.defense_date}.',
-              metadata={'schedule_id': schedule.scheduleID})
-    message = (
-        f'{STAGE_LABELS.get(schedule.stage or stage_of(schedule.application), schedule.stage)} defense '
-        f'{schedule.application.research_title or "scheduled"} confirmed on {schedule.defense_date} '
-        f'{schedule.start_time.strftime("%H:%M")}-{schedule.end_time.strftime("%H:%M")} '
-        f'at {schedule.venue_or_link}.'
-    )
-    notify(schedule.application.user, 'Defense schedule confirmed', message, 'workflow',
-           f'/user/defense-application/{stage_of(schedule.application)}',
-           {'schedule_id': schedule.scheduleID, 'application_id': schedule.application_id})
-    for faculty in Faculty.objects.filter(facultyID__in=faculty_ids):
-        if faculty.user and getattr(faculty.user, 'is_active', False):
-            notify(faculty.user, 'Defense schedule confirmed', message, 'workflow',
-                   '/panel/schedule', {'schedule_id': schedule.scheduleID,
-                                       'application_id': schedule.application_id})
-    return schedule
 
 
 @transaction.atomic
@@ -5396,6 +5783,60 @@ def _get_or_create_defense_draft(user, context, stage, roster, nomination):
     return app, created
 
 
+def _prepend_revision_notice(path, text):
+    """Add a visible notice at the top of a generated DOCX (never edits old files)."""
+    try:
+        from docx import Document
+        from docx.shared import Pt
+        document = Document(path)
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run(text)
+        run.bold = True
+        run.font.size = Pt(11)
+        body = document.element.body
+        body.remove(paragraph._p)
+        body.insert(0, paragraph._p)
+        document.save(path)
+    except Exception as exc:
+        raise WorkflowError('Could not mark the revised document.', 'locked') from exc
+
+
+def _official_signers(path, app, unsigned):
+    """Replace printed names in the built-in sign-off row with verified signers."""
+    from docx import Document
+    from docx.shared import Inches
+    document = Document(path)
+    for table in document.tables:
+        rows = table.rows
+        for index, row in enumerate(rows):
+            if index == 0 or 'Name and Signature of Department Chair' not in row.cells[0].text:
+                continue
+            cells = rows[index - 1].cells
+            for cell, action in ((cells[0], 'dh_recommended'), (cells[-1], 'dean_approved')):
+                cell.text = ''
+                if unsigned:
+                    continue
+                record = app.approval_records.filter(attempt=app.current_attempt, action=action).first()
+                if not record or not record.signature or not record.actor:
+                    raise WorkflowError('Missing official approval signature.', 'locked')
+                p = cell.paragraphs[0]
+                p.add_run().add_picture(record.signature.path, width=Inches(1.05))
+                p.add_run(' ' + full_name(record.actor))
+    document.save(path)
+
+
+def _authoritative_schedule_text(app):
+    """Return (datetime_text, venue_text, schedule) for document rendering."""
+    schedule = current_attempt_active_schedule(app)
+    if schedule and schedule.status == 'confirmed':
+        return (
+            _format_schedule_datetime(schedule),
+            schedule.venue_or_link or '',
+            schedule,
+        )
+    return '', '', schedule
+
+
 @transaction.atomic
 def render_application_preview(user, data, stage, application_id=None):
     """Render the student's unsigned application preview (DOCX or PDF).
@@ -5456,6 +5897,13 @@ def render_application_preview(user, data, stage, application_id=None):
         roster = app.faculty_roster
         context.update(app.form_data)
 
+    # The authoritative confirmed schedule (when present) overrides any
+    # submitted schedule values so previews never drift from the schedule record.
+    sched_datetime, sched_place, schedule = _authoritative_schedule_text(app)
+    rescheduled = bool(schedule and scheduling_status_for(schedule) == 'rescheduled')
+    context['datetime_defense'] = sched_datetime or 'To be scheduled by the Research Adviser'
+    context['place_defense'] = sched_place or 'To be scheduled by the Research Adviser'
+
     for index in range(1, 6):
         field = 'co_researcher' if index == 1 else f'co_researcher{index}'
         context[field] = getattr(app, field, '') or ''
@@ -5477,44 +5925,77 @@ def render_application_preview(user, data, stage, application_id=None):
     docx_path = os.path.join(output_dir, docx_filename)
     shutil.copy2(template, docx_path)
     doc = DocxTemplate(docx_path)
-    doc.render(context)
+    doc.render(context, autoescape=True)
     doc.save(docx_path)
+    _official_signers(docx_path, app, unsigned=True)
+    _prepend_revision_notice(docx_path, 'UNSIGNED PREVIEW - ' + approval_status_label(app))
+    if rescheduled and schedule:
+        _prepend_revision_notice(
+            docx_path,
+            f'REVISED DEFENSE SCHEDULE (Revision {serialize_schedule(schedule)["revision_number"]}) - '
+            f'This application reflects the rescheduled {STAGE_LABELS.get(stage_of(app), stage_of(app))} '
+            f'defense on {sched_datetime} at {sched_place}. '
+            f'Reason: {_schedule_reschedule_reason(schedule) or "Rescheduled by the assigned Adviser."} '
+            f'Previously issued documents remain unchanged.',
+        )
 
     pdf_filename = docx_filename.replace('.docx', '.pdf')
     pdf_path = os.path.join(output_dir, pdf_filename)
-    converted = False
-    try:
-        import pythoncom
-        from win32com.client import Dispatch
-        pythoncom.CoInitialize()
-        try:
-            word = Dispatch('Word.Application')
-            word.Visible = False
-            document = word.Documents.Open(docx_path)
-            document.SaveAs(pdf_path, FileFormat=17)
-            document.Close()
-            word.Quit()
-            converted = os.path.exists(pdf_path)
-        finally:
-            pythoncom.CoUninitialize()
-    except Exception:
-        converted = False
-
-    if converted:
-        os.remove(docx_path)
-        stored_name = pdf_filename
-        serve_path = pdf_path
-        content_type = 'application/pdf'
-    else:
-        stored_name = docx_filename
-        serve_path = docx_path
-        content_type = (
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-        )
+    convert_defense_pdf(docx_path)
+    os.remove(docx_path)
+    stored_name, serve_path, content_type = pdf_filename, pdf_path, 'application/pdf'
 
     app.pdf_file = f'defense_application/{stored_name}'
     app.save(update_fields=['pdf_file'])
     return serve_path, stored_name, content_type, app
+
+
+def convert_defense_pdf(source):
+    """Isolate Word automation from the web worker, including COM shutdown."""
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+    source = Path(source).resolve()
+    pdf = source.with_suffix('.pdf')
+    try:
+        office = shutil.which('soffice')
+        if office:
+            with tempfile.TemporaryDirectory() as profile:
+                subprocess.run([office, '-env:UserInstallation=' + Path(profile).as_uri(),
+                                '--headless', '--convert-to', 'pdf', '--outdir', str(source.parent),
+                                str(source)], check=True, timeout=90)
+        else:
+            subprocess.run([sys.executable, '-c', """
+import sys
+from win32com.client import DispatchEx
+word = DispatchEx('Word.Application')
+try:
+    word.Visible = False
+    word.DisplayAlerts = 0
+    word.AutomationSecurity = 3
+    doc = word.Documents.Open(sys.argv[1], ReadOnly=True, AddToRecentFiles=False)
+    doc.ExportAsFixedFormat(sys.argv[2], 17)
+    doc.Close(False)
+finally:
+    word.Quit(False)
+""", str(source), str(pdf)], check=True, timeout=90)
+        with pdf.open('rb') as stream:
+            if stream.read(5) != b'%PDF-':
+                raise ValueError('Invalid PDF')
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise WorkflowError('PDF export failed. Check Microsoft Word or LibreOffice on the server.', 'unavailable') from exc
+    return str(pdf)
+
+
+def revision_needs_authorization(app, schedule):
+    return bool(schedule and app.dean_approved_at and schedule.confirmed_at
+                and schedule.confirmed_at > app.dean_approved_at
+                and scheduling_status_for(schedule) == 'rescheduled'
+                and not AuditLog.objects.filter(action='schedule.reissue_authorized',
+                    target_type='users.defenseschedule', target_id=str(schedule.pk),
+                    actor_id=app.dean_approved_by_id).exists())
 
 
 def _approval_for(app, faculty):
@@ -5549,6 +6030,11 @@ def signed_form_gate(app):
         if not approval or not approval.signature:
             waiting.append(f'{name} (approval signature)')
 
+    schedule = current_attempt_active_schedule(app)
+    if not schedule or schedule.status != 'confirmed':
+        waiting.append('confirmed defense schedule')
+    elif revision_needs_authorization(app, schedule):
+        waiting.append('Dean authorization to reissue the revised signed PDF')
     # Defense approval chain must be complete before exposing signed form.
     if not is_endorsed_for_attempt(app):
         waiting.append('Adviser endorsement')
@@ -5584,10 +6070,10 @@ def signed_download_gate(app):
     return signed_form_gate(app)
 
 
-def render_signed_form(app):
+def render_signed_form(app, *, unsigned=False):
     """Render the official Application for Defense DOCX with panelist signatures."""
     ready, reason = signed_form_gate(app)
-    if not ready:
+    if not unsigned and not ready:
         raise WorkflowError(reason, 'locked')
     from docxtpl import DocxTemplate, InlineImage
     from docx.shared import Inches
@@ -5607,14 +6093,23 @@ def render_signed_form(app):
     _ensure_signature_rows(target)
 
     doc = DocxTemplate(target)
+    sched_datetime, sched_place, active_schedule = _authoritative_schedule_text(app)
+    if not sched_datetime or not sched_place:
+        raise WorkflowError(
+            'A confirmed defense schedule (date, time, and venue) is required before generating the official form.',
+            'invalid',
+        )
+    rescheduled = bool(
+        active_schedule and scheduling_status_for(active_schedule) == 'rescheduled'
+    )
     context = dict(app.form_data or {})
     context.update({
         'department': app.department or '',
         'lead_researcher': app.lead_researcher or '',
         'lead_contactno': app.lead_contactno or '',
         'research_title': app.research_title or '',
-        'datetime_defense': app.datetime_defense or '',
-        'place_defense': app.place_defense or '',
+        'datetime_defense': sched_datetime,
+        'place_defense': sched_place,
         'documenter': app.documenter or '',
     })
     for index in range(1, 6):
@@ -5672,8 +6167,10 @@ def render_signed_form(app):
             approval = app.approval_records.filter(
                 attempt=app.current_attempt, action='adviser_endorsed', actor_id=faculty.user_id,
             ).exclude(signature='').order_by('-recordID').first()
-        if not approval:
+        if slot != 'adviser':
             approval = _approval_for(app, faculty)
+        if unsigned:
+            approval = None
         if approval and approval.signature and os.path.exists(approval.signature.path):
             context[f'signature_{slot}'] = InlineImage(doc, approval.signature.path, width=Inches(1.05))
             if slot != 'adviser':
@@ -5684,15 +6181,18 @@ def render_signed_form(app):
         extra_signatures.append({
             'name': entry['name'],
             'role': entry['role'],
-            'approval': _approval_for(app, entry.get('faculty')),
+            'approval': None if unsigned else _approval_for(app, entry.get('faculty')),
         })
     if any(item['approval'] and item['approval'].signature for item in extra_signatures):
         context['signature_extra'] = 'See appendix'
     else:
         context['signature_extra'] = '________________'
 
-    doc.render(context)
+    doc.render(context, autoescape=True)
     doc.save(target)
+    _official_signers(target, app, unsigned)
+    if unsigned:
+        _prepend_revision_notice(target, 'UNSIGNED PREVIEW - ' + approval_status_label(app))
 
     if extra_signatures:
         rendered = Document(target)
@@ -5711,6 +6211,17 @@ def render_signed_form(app):
             else:
                 row.cells[1].text = '________________'
         rendered.save(target)
+
+    if rescheduled and active_schedule:
+        _prepend_revision_notice(
+            target,
+            f'REVISED DEFENSE SCHEDULE (Revision {serialize_schedule(active_schedule)["revision_number"]}) - '
+            f'This official form reflects the rescheduled '
+            f'{STAGE_LABELS.get(stage_of(app), stage_of(app))} defense on '
+            f'{sched_datetime} at {sched_place}. '
+            f'Reason: {_schedule_reschedule_reason(active_schedule) or "Rescheduled by the assigned Adviser."} '
+            f'Previously issued and signed documents remain unchanged.',
+        )
 
     return target, signature_count
 
@@ -5873,22 +6384,50 @@ def serialize_application(app, user=None, include_history=True):
             }
             for rec in app.approval_records.all()
         ]
-    schedule = app.schedules.filter(is_active=True).order_by('-scheduleID').first()
-    if schedule:
+    all_schedules = list(current_attempt_schedules(app))
+    active_schedule = next((s for s in reversed(all_schedules) if s.is_active and s.status == 'confirmed'), None)
+    if not active_schedule:
+        active_schedule = next((s for s in reversed(all_schedules) if s.is_active), None)
+    if active_schedule:
         data['schedule'] = serialize_schedule(
-            schedule,
+            active_schedule,
             find_schedule_conflicts(
-                app, schedule.defense_date, schedule.start_time, schedule.end_time,
-                exclude_schedule_id=schedule.scheduleID,
-            ) if schedule.status == 'confirmed' else [],
+                app, active_schedule.defense_date, active_schedule.start_time,
+                active_schedule.end_time,
+                exclude_schedule_id=active_schedule.scheduleID,
+                venue=active_schedule.venue_or_link,
+            ) if active_schedule.status == 'confirmed' else [],
         )
     else:
         data['schedule'] = None
+    confirmed = active_schedule and active_schedule.status == 'confirmed'
+    data['datetime_defense'] = _format_schedule_datetime(active_schedule) if confirmed else ''
+    data['place_defense'] = active_schedule.venue_or_link if confirmed else ''
+    data['form_data'] = {**data['form_data'], 'datetime_defense': data['datetime_defense'],
+                         'place_defense': data['place_defense']}
+    scheduling_status = scheduling_status_for(active_schedule or (all_schedules[-1] if all_schedules else None))
+    data['scheduling_status'] = scheduling_status
+    data['scheduling_status_label'] = SCHEDULING_STATUS_LABELS.get(scheduling_status, scheduling_status)
+    data['approval_status'] = app.status or 'draft'
+    data['approval_status_label'] = approval_status_label(app)
+    if active_schedule:
+        data['schedule']['can_reschedule'] = bool(user and _can_act_as_adviser_for_app(user, app)
+            and active_schedule.status == 'confirmed' and is_endorsed_for_attempt(app))
+        data['schedule']['can_authorize'] = bool(user and user.pk == app.dean_approved_by_id
+            and dean_covers(user, app.department) and revision_needs_authorization(app, active_schedule))
+        if active_schedule.status == 'confirmed':
+            data['pdf_file'] = f'defense_{app.pk}_{active_schedule.pk}.pdf'
+    if include_history:
+        data['schedule_history'] = [
+            data['schedule'] if row == active_schedule else serialize_schedule(row)
+            for row in reversed(all_schedules)
+        ]
     if user:
         data['permissions'] = {
             'can_view': can_view_application(user, app),
             'can_edit': can_edit_application(user, app),
             'can_submit': can_submit_for_group(user, app),
             'can_assign_panels': can_assign_panels(user, app),
+            'can_reschedule': bool(data['schedule'] and data['schedule']['can_reschedule']),
         }
     return data

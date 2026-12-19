@@ -590,7 +590,10 @@ class ApprovalSignatureTests(WorkflowTestBase):
         self.assertEqual(self.submit(self.app).status_code, 200)
         # Move to panel_review via adviser endorsement.
         self.client.force_authenticate(user=self.p5.user)
-        endorse = self.client.post(f'/api/applications/{self.app.applicationID}/endorse/', {'endorsed': True}, format='json')
+        endorse = self.client.post(f'/api/applications/{self.app.applicationID}/endorse/', {
+            'endorsed': True, 'date': '2026-12-20', 'start_time': '09:00',
+            'end_time': '10:00', 'venue_or_link': 'Room 101',
+        }, format='json')
         self.assertEqual(endorse.status_code, 200, _body(endorse))
         self.app.refresh_from_db()
 
@@ -724,7 +727,11 @@ class ApprovalSignatureTests(WorkflowTestBase):
         response = self.client.get(f'/api/applications/{self.app.applicationID}/form/')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response['X-Signature-Count'], '3')
-        media = self.docx_media(b''.join(response.streaming_content))
+        self.assertTrue(b''.join(response.streaming_content).startswith(b'%PDF-'))
+        from .workflow_services import render_signed_form
+        from pathlib import Path
+        self.app.refresh_from_db()
+        media = self.docx_media(Path(render_signed_form(self.app)[0]).read_bytes())
         self.assertIn(blue, media)
         self.assertIn(red, media)
         self.assertIn(green, media)
@@ -772,7 +779,10 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         if app.status in ('submitted', 'pending'):
             self.assertIsNotNone(app.adviser_id, 'Test setup error: application needs assigned adviser before endorsement.')
             self.client.force_authenticate(user=app.adviser.user)
-            endorse = self.client.post(f'/api/applications/{app.applicationID}/endorse/', {'endorsed': True}, format='json')
+            endorse = self.client.post(f'/api/applications/{app.applicationID}/endorse/', {
+                'endorsed': True, 'date': '2026-12-20', 'start_time': '09:00',
+                'end_time': '10:00', 'venue_or_link': 'Room 101',
+            }, format='json')
             self.assertEqual(endorse.status_code, 200, _body(endorse))
             app.refresh_from_db()
         self.client.force_authenticate(user=faculty.user)
@@ -1002,21 +1012,15 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertEqual(detail['panel_confirmations']['approved'], [])
         self.assertFalse(detail['panel_confirmations']['all_approved'])
 
-        blocked = self.submit(proposal_app)
-        self.assertEqual(blocked.status_code, 409, _body(blocked))
-
-        proposal_app.refresh_from_db()
-        proposal_app.lead_researcher = proposal_app.lead_researcher or 'Juan Dela Cruz'
-        if len(proposal_app.proponents or []) < 3:
-            proposal_app.proponents = [
-                {'name': 'Juan Dela Cruz', 'email': 'student@example.com'},
-                {'name': 'Maria Santos', 'email': 'member@example.com'},
-                {'name': 'Ana Reyes', 'email': 'ana@example.com'},
-            ]
-        proposal_app.datetime_defense = proposal_app.datetime_defense or '2026-12-21 09:00 AM'
-        proposal_app.place_defense = proposal_app.place_defense or 'Room 101'
-        proposal_app.save(update_fields=['lead_researcher','proponents','datetime_defense','place_defense'])
-        self.assertEqual(self.submit(proposal_app).status_code, 200)
+        # Only membership carries over. The adviser schedules this stage after submission.
+        self.assertIsNone(detail['schedule'])
+        self.assertFalse(detail['datetime_defense'] or detail['place_defense'])
+        submitted = self.submit(proposal_app)
+        self.assertEqual(submitted.status_code, 200, _body(submitted))
+        self.assertEqual(_body(submitted)['status'], 'submitted')
+        self.assertEqual(_body(submitted)['scheduling_status'], 'awaiting_adviser_schedule')
+        self.assertIsNone(_body(submitted)['schedule'])
+        self.assertFalse(_body(submitted)['panel_confirmations']['approved'])
 
     @patch('users.views.PanelDocxView._convert_to_pdf', return_value=False)
     def test_nomination_submit_and_docx_generation_are_idempotent(self, _convert):
@@ -1226,7 +1230,9 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.client.force_authenticate(user=self.student)
         form = self.client.get(f'/api/applications/{app.applicationID}/form/')
         self.assertEqual(form.status_code, 200)
-        text = _docx_text(b''.join(form.streaming_content))
+        import fitz
+        with fitz.open(stream=b''.join(form.streaming_content), filetype='pdf') as pdf:
+            text = ' '.join(' '.join(page.get_text() for page in pdf).split())
         form.close()
         self.assertIn(self.p1.name, text)
         self.assertNotIn(self.outsider.name, text)
@@ -1296,7 +1302,10 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
 
         # Endorsement required before panel review decisions.
         self.client.force_authenticate(user=self.p1.user)
-        endorse = self.client.post(f'/api/applications/{rejected_app.applicationID}/endorse/', {'endorsed': True}, format='json')
+        endorse = self.client.post(f'/api/applications/{rejected_app.applicationID}/endorse/', {
+            'endorsed': True, 'date': '2026-12-21', 'start_time': '10:00',
+            'end_time': '11:00', 'venue_or_link': 'Room 102',
+        }, format='json')
         self.assertEqual(endorse.status_code, 200, _body(endorse))
 
         self.client.force_authenticate(user=self.p3.user)
@@ -1326,56 +1335,18 @@ class ScheduleConflictTests(WorkflowTestBase):
                     attempt=app.current_attempt, response='accepted', assigned_by=self.head,
                 )
 
-    def propose(self, app, start, end, schedule_id=None):
-        self.client.force_authenticate(user=self.head)
-        payload = {
-            'date': '2026-12-01', 'start_time': start, 'end_time': end,
-            'venue_or_link': 'Room 101',
-        }
-        if schedule_id:
-            payload['schedule_id'] = schedule_id
-        return self.client.post(
-            f'/api/applications/{app.applicationID}/schedule/', payload, format='json'
-        )
-
-    def confirm(self, schedule_id):
-        self.client.force_authenticate(user=self.head)
-        return self.client.post(f'/api/schedules/{schedule_id}/confirm/', {}, format='json')
-
     def test_overlap_detected_across_stages_back_to_back_allowed_and_current_excluded(self):
-        first = self.propose(self.first, '09:00', '10:30')
-        self.assertEqual(first.status_code, 201, _body(first))
-        first_id = _body(first)['schedule_id']
-        self.assertEqual(self.confirm(first_id).status_code, 200)
-
-        overlapping = self.propose(self.second, '10:00', '11:00')
-        self.assertEqual(overlapping.status_code, 201, _body(overlapping))
-        conflicts = _body(overlapping)['conflicts']
+        from .workflow_services import find_schedule_conflicts
+        for app, start, end in [(self.first, '09:00', '10:30'), (self.second, '10:30', '11:30')]:
+            app.schedules.create(stage=app.defense_type, status='confirmed', defense_date='2026-12-01',
+                                 start_time=start, end_time=end, venue_or_link='Room 101')
+        self.client.force_authenticate(user=self.head)
+        self.assertEqual(self.client.post(f'/api/applications/{self.first.pk}/schedule/', {}).status_code, 403)
+        self.assertEqual(self.client.post(f'/api/schedules/{self.first.schedules.get().pk}/confirm/', {}).status_code, 403)
+        conflicts = find_schedule_conflicts(self.second, '2026-12-01', '10:00', '11:00')
         self.assertEqual(len(conflicts), 1)
-        self.assertEqual(conflicts[0]['stage'], 'final')
         self.assertIn(self.p1.name, conflicts[0]['conflicting_panelists'])
-        self.assertTrue(Notification.objects.filter(
-            category='schedule_conflict', recipient=self.p1.user
-        ).exists())
-        self.assertTrue(Notification.objects.filter(
-            category='schedule_conflict', recipient=self.head
-        ).exists())
-
-        blocked = self.confirm(_body(overlapping)['schedule_id'])
-        self.assertEqual(blocked.status_code, 409, _body(blocked))
-        self.assertEqual(_body(blocked)['code'], 'conflict')
-
-        back_to_back = self.propose(
-            self.second, '10:30', '11:30', schedule_id=_body(overlapping)['schedule_id']
-        )
-        self.assertEqual(back_to_back.status_code, 201, _body(back_to_back))
-        self.assertEqual(_body(back_to_back)['conflicts'], [])
-        self.assertEqual(self.confirm(_body(back_to_back)['schedule_id']).status_code, 200)
-
-        edited = self.propose(self.first, '09:00', '10:30', schedule_id=first_id)
-        self.assertEqual(edited.status_code, 201, _body(edited))
-        self.assertEqual(_body(edited)['conflicts'], [])
-        self.assertEqual(self.confirm(first_id).status_code, 200)
+        self.assertFalse(find_schedule_conflicts(self.second, '2026-12-01', '10:30', '11:30'))
 
         self.client.force_authenticate(user=self.p1.user)
         schedules = _body(self.client.get('/api/panel/schedule/'))

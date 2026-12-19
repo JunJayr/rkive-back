@@ -272,7 +272,9 @@ class ReviewQueueTests(WorkflowTestBase):
                     self.client.force_authenticate(user=self.p1.user)
                     stale = self.client.post('/api/' + path + 'endorse/', {'attempt': 1}, format='json')
                     self.assertEqual(stale.status_code, 409)
-                post(self.p1.user, path + 'endorse/', endorsed=True, attempt=attempt)
+                post(self.p1.user, path + 'endorse/', endorsed=True, attempt=attempt,
+                     date=f'2031-01-{app_id % 28 + 1:02}', start_time='09:00', end_time='10:00',
+                     venue_or_link='Room 101')
                 self.assertEqual(self.counts(self.p1)[stage], 0)
                 self.assertEqual(_body(self.client.get('/api/panel/evaluations/?tab=pending'))['count'], 0)
                 self.assertEqual(self.client.post('/api/' + path + 'approve/', {}, format='multipart').status_code, 403)
@@ -287,6 +289,8 @@ class ReviewQueueTests(WorkflowTestBase):
                 if attempt == 1:
                     post(self.p3.user, path + 'revision/', reason='Update the schedule')
                     revised = post(self.student, path + 'revise/')
+                    self.assertIsNone(revised['schedule'])
+                    self.assertFalse(revised['datetime_defense'])
                     self.assertFalse(revised['adviser_endorsed_at'])
                     self.assertFalse(revised['panel_review_completed_at'])
                     self.assertFalse(revised['panel_confirmations']['approved'])

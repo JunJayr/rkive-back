@@ -513,8 +513,7 @@ class AcademicWorkflowTests(WorkflowTestBase):
             },
             format='json',
         )
-        self.assertIn(blocked.status_code, (400, 409), _body(blocked))
-        self.assertEqual(_body(blocked)['code'], 'endorsement_required')
+        self.assertEqual(blocked.status_code, 403)
 
         self.client.force_authenticate(user=self.p2.user)
         wrong_adviser = self.client.post(
@@ -526,7 +525,7 @@ class AcademicWorkflowTests(WorkflowTestBase):
         self.client.force_authenticate(user=self.p1.user)
         endorsed = self.client.post(
             f'/api/academic/applications/{app.applicationID}/endorsement/',
-            {'endorsed': True, 'comments': 'Ready to schedule.'}, format='json',
+            {'endorsed': True, 'date': '2026-12-02', 'start_time': '09:00', 'end_time': '10:30', 'venue': 'Room 201'}, format='json',
         )
         self.assertEqual(endorsed.status_code, 200, _body(endorsed))
 
@@ -539,7 +538,7 @@ class AcademicWorkflowTests(WorkflowTestBase):
             },
             format='json',
         )
-        self.assertEqual(allowed.status_code, 201, _body(allowed))
+        self.assertEqual(allowed.status_code, 403, _body(allowed))
 
     def test_revision_verification_and_clearance_are_sequenced(self):
         app = self.make_app('final', title='Clearance Gate Research', status='approved')
