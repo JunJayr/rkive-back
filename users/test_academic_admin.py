@@ -525,7 +525,7 @@ class AcademicWorkflowTests(WorkflowTestBase):
         self.client.force_authenticate(user=self.p1.user)
         endorsed = self.client.post(
             f'/api/academic/applications/{app.applicationID}/endorsement/',
-            {'endorsed': True, 'date': '2026-12-02', 'start_time': '09:00', 'end_time': '10:30', 'venue': 'Room 201'}, format='json',
+            {'endorsed': True, 'signature_consent': True, 'date': '2026-12-02', 'start_time': '09:00', 'end_time': '10:30', 'venue': 'Room 201'}, format='json',
         )
         self.assertEqual(endorsed.status_code, 200, _body(endorsed))
 
