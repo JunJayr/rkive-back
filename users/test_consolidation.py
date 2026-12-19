@@ -383,8 +383,7 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
             ],
         )
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
-        for assignment in list(app.panel_assignments.filter(is_active=True)):
-            respond_to_assignment(assignment, assignment.panelist.user, True)
+        self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         adviser_endorse_application(app, self.p1.user, endorsed=True, comments='Endorse.')
         app.refresh_from_db()
         return nom, app
@@ -441,8 +440,7 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
             proponents=[{'name': 'J'}, {'name': 'M'}, {'name': 'A'}],
         )
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
-        for assignment in list(app.panel_assignments.filter(is_active=True)):
-            respond_to_assignment(assignment, assignment.panelist.user, True)
+        self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         with self.assertRaises(WorkflowError):
             record_panel_decision(app, self.p3.user, 'approved', file_obj=self.signature())
         adviser_endorse_application(app, self.p1.user, endorsed=True)
@@ -575,8 +573,7 @@ class ScheduleConflictTests(WorkflowTestBase):
             proponents=[{'name': 'J'}, {'name': 'M'}, {'name': 'A'}],
         )
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
-        for assignment in list(app.panel_assignments.filter(is_active=True)):
-            respond_to_assignment(assignment, assignment.panelist.user, True)
+        self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         adviser_endorse_application(app, self.p1.user, endorsed=True)
         app.refresh_from_db()
         for faculty in (self.p2, self.p3, self.p4, self.p5):
@@ -641,14 +638,14 @@ class ScheduleConflictTests(WorkflowTestBase):
             panel1=self.p3, panel2=self.p4, panel3=self.p5,
             proponents=[{'name': 'J'}, {'name': 'M'}, {'name': 'A'}],
         )
-        seed_assignments_from_roster(app2, nom.faculty_roster, self.head)
+        # A new direct assignment still has to pass the conflict check.
+        assignment = assign_panelist(app2, self.p3, 'panel1', self.head)
         DefenseSchedule.objects.create(
             application=app2, stage='concept', attempt=app2.current_attempt,
             defense_date='2026-12-21', start_time='10:00', end_time='12:00',
             venue_or_link='Room 202', status='proposed', created_by=self.head,
         )
-        assignment = app2.panel_assignments.get(panelist=self.p3, is_active=True)
-        with self.assertRaises(WorkflowError):
+        with self.assertRaisesRegex(WorkflowError, 'schedule conflict'):
             respond_to_assignment(assignment, self.p3.user, True)
         assignment.refresh_from_db()
         self.assertEqual(assignment.response, 'pending')

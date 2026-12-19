@@ -52,7 +52,8 @@ def _assigned_panelist(user, app):
     if not faculty:
         return None
     assignment = active_assignment_for_panelist(app, faculty)
-    if not assignment or assignment.response != 'accepted':
+    if (not assignment or assignment.response != 'accepted' or assignment.position == 'adviser'
+            or faculty.pk == (app.adviser_id or (app.nomination.adviser_id if app.nomination_id else None))):
         return None
     ok, _msg = _panel_registration_ok_for_faculty(faculty)
     if not ok:
@@ -185,7 +186,8 @@ class DefenseEndorsementView(APIView):
             endorsed = bool(endorsed_raw)
         comments = (request.data.get('comments') or request.data.get('reason') or '').strip()
         try:
-            updated = adviser_endorse_application(app, request.user, endorsed=endorsed, comments=comments)
+            updated = adviser_endorse_application(app, request.user, endorsed=endorsed, comments=comments,
+                                                 attempt=request.data.get('attempt'))
         except WorkflowError as exc:
             code = {'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404}.get(exc.code, 400)
             return _error(exc.message, code, code=exc.code)
@@ -408,8 +410,8 @@ class RevisionItemActionView(APIView):
                       summary='Student marked a revision as addressed.', request=request)
             return Response(_serialize_revision(item))
         if action == 'verify':
-            if not _assigned_panelist(request.user, app):
-                return _error('Only an assigned panelist may verify revisions.', 403)
+            if not (_assigned_panelist(request.user, app) or _assigned_adviser(request.user, app)):
+                return _error('Only the assigned adviser or a panelist may verify revisions.', 403)
             if not item.student_addressed:
                 return _error('The student must mark this revision addressed before verification.', 409)
             item.panel_verified = True

@@ -510,6 +510,7 @@ class PanelAssignment(models.Model):
         ('extra', 'Additional Member'),
     ]
     RESPONSE_CHOICES = [
+        ('assigned', 'Assigned'),
         ('pending', 'Pending'),
         ('accepted', 'Accepted'),
         ('declined', 'Declined'),
@@ -527,6 +528,11 @@ class PanelAssignment(models.Model):
     slot = models.PositiveIntegerField(default=0, help_text='Ordering for additional members.')
     attempt = models.PositiveIntegerField(default=1)
     response = models.CharField(max_length=20, choices=RESPONSE_CHOICES, default='pending')
+    # Only nomination and direct assignments represent an invitation.
+    source = models.CharField(max_length=16, default='direct', choices=[
+        ('direct', 'Direct invitation'), ('nomination', 'Nomination invitation'),
+        ('roster', 'Approved membership'), ('adviser', 'Adviser assignment'),
+    ])
     response_reason = models.TextField(blank=True, default='')
     responded_at = models.DateTimeField(null=True, blank=True)
     assigned_by = models.ForeignKey(

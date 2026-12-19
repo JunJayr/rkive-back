@@ -154,8 +154,7 @@ class ReassignmentTests(WorkflowTestBase):
         app.status = 'submitted'
         app.submitted_at = timezone.now()
         app.save(update_fields=['status', 'submitted_at'])
-        for assignment in list(app.panel_assignments.filter(is_active=True)):
-            respond_to_assignment(assignment, assignment.panelist.user, True)
+        self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         app.refresh_from_db()
         adviser_endorse_application(app, self.p1.user, endorsed=True)
         app.refresh_from_db()
@@ -183,10 +182,12 @@ class ReassignmentTests(WorkflowTestBase):
         self.assertGreaterEqual(
             DefenseApprovalRecord.objects.filter(application=app).count(), approvals_before,
         )
-        # New adviser assignment is a fresh pending invitation.
+        # A replacement adviser reviews the new attempt directly.
         new_assignment = self._assignment(app, 'adviser')
         self.assertEqual(new_assignment.panelist_id, self.outsider.facultyID)
-        self.assertEqual(new_assignment.response, 'pending')
+        self.assertEqual(new_assignment.response, 'assigned')
+        with self.assertRaises(WorkflowError):
+            respond_to_assignment(new_assignment, self.outsider.user, True)
 
     def test_only_dean_can_reassign_after_final_approval(self):
         app = self._seeded_app('Final Approval Research')
@@ -330,16 +331,11 @@ class ReassignmentTests(WorkflowTestBase):
     def test_my_groups_separates_adviser_and_panelist_relationships(self):
         from .workflow_services import my_groups_for_user
         app = self._seeded_app('My Groups Research')
-        # Pending invitation is not a confirmed panel assignment.
-        groups = my_groups_for_user(self.p3.user)
-        self.assertEqual(groups['panelist'], [])
         # Adviser sees the group under advising, not panelist.
         groups = my_groups_for_user(self.p1.user)
         self.assertEqual([g['application_id'] for g in groups['advising']], [app.applicationID])
         self.assertEqual(groups['panelist'], [])
-        # Accepting the invitation moves it into panelist groups only.
-        assignment = self._assignment(app, 'panel1')
-        respond_to_assignment(assignment, assignment.panelist.user, True)
+        # Approved nomination membership carries into panelist groups.
         groups = my_groups_for_user(self.p3.user)
         self.assertEqual([g['application_id'] for g in groups['panelist']], [app.applicationID])
         self.assertEqual(groups['panelist'][0]['position'], 'panel1')

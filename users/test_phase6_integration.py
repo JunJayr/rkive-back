@@ -157,7 +157,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         }, submit=True)
         adviser_review_nomination(nom, self.adviser_user, 'approved')
         app = ApplicationDefense.objects.get(nomination=nom)
-        for assignment in list(app.panel_assignments.filter(is_active=True)):
+        for assignment in app.panel_assignments.filter(is_active=True, source='nomination'):
             respond_to_assignment(assignment, assignment.panelist.user, True)
         department_head_review_nomination(nom, self.dh, 'approved')
         if stage != 'concept':
@@ -171,8 +171,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
                 faculty_roster=nom.faculty_roster,
             )
             seed_assignments_from_roster(app, nom.faculty_roster, self.dh)
-            for assignment in list(app.panel_assignments.filter(is_active=True)):
-                respond_to_assignment(assignment, assignment.panelist.user, True)
+            self.assertFalse(app.panel_assignments.filter(response='pending').exists())
         app.status = 'submitted'
         app.submitted_at = timezone.now()
         app.save(update_fields=['status', 'submitted_at'])
@@ -250,7 +249,9 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         self.assertEqual(res.status_code, 200, body(res))
         self.assertEqual(body(res)['status'], 'panel_invited')
         invitations = body(res)['panel_invitations']
-        self.assertEqual(len(invitations), 5)
+        self.assertEqual(len(invitations), 4)
+        self.assertNotIn(self.adviser.pk, [entry['faculty_id'] for entry in invitations])
+        self.assertEqual(body(c.get('/api/panel/invitations/?include_history=1')), [])
 
         # DH final approval while invitations are still pending must fail.
         # (Backend raises WorkflowError code 'blocked' -> HTTP 400.)
@@ -500,7 +501,7 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         }, submit=True)
         adviser_review_nomination(nom, self.adviser_user, 'approved')
         app2 = ApplicationDefense.objects.get(nomination=nom)
-        for assignment in list(app2.panel_assignments.filter(is_active=True)):
+        for assignment in app2.panel_assignments.filter(is_active=True, source='nomination'):
             respond_to_assignment(assignment, assignment.panelist.user, True)
         department_head_review_nomination(nom, self.dh, 'approved')
         app2.status = 'submitted'

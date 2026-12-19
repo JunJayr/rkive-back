@@ -875,7 +875,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertTrue(Notification.objects.filter(
             recipient=self.p2.user, category='panel_assignment',
         ).exists())
-        self.assertTrue(Notification.objects.filter(
+        self.assertFalse(Notification.objects.filter(
             recipient=self.p1.user, category='panel_assignment',
         ).exists())
 
@@ -939,7 +939,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         }, format='json')
         self.assertEqual(opened.status_code, 201, _body(opened))
 
-    def test_each_defense_stage_requires_its_own_panel_confirmations(self):
+    def test_next_defense_inherits_membership_but_requires_fresh_approvals(self):
         title = 'Per Stage Confirmation Research'
         nomination = self.create_nomination(title, submit=True)
         record = PanelApplication.objects.get(panelID=nomination['nomination_id'])
@@ -978,7 +978,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         concept.refresh_from_db()
         self.assertEqual(concept.status, 'approved')
 
-        # Opening the proposal stage must seed a fresh round of invitations.
+        # Opening proposal carries over the approved roster without invitations.
         self.client.force_authenticate(user=self.student)
         proposal = self.client.post('/api/applications/', {
             'stage': 'proposal', 'research_title': title,
@@ -995,17 +995,15 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         )
 
         detail = _body(self.client.get(f'/api/applications/{proposal_app.applicationID}/'))
-        self.assertFalse(detail['panel_confirmations']['all_accepted'])
-        self.assertTrue(detail['panel_confirmations']['pending'])
-        self.assertTrue(any(
-            ('Pending confirmation' in reason) or ('Waiting for panel confirmation' in reason)
-            for reason in detail['submit_blockers']
-        ))
+        self.assertTrue(detail['panel_confirmations']['all_accepted'])
+        self.assertEqual(detail['panel_confirmations']['count'], 4)
+        self.assertEqual(detail['panel_confirmations']['pending'], [])
+        self.assertEqual(detail['panel_confirmations']['approved'], [])
+        self.assertFalse(detail['panel_confirmations']['all_approved'])
 
         blocked = self.submit(proposal_app)
         self.assertEqual(blocked.status_code, 409, _body(blocked))
 
-        self.accept_all(proposal_app)
         proposal_app.refresh_from_db()
         proposal_app.lead_researcher = proposal_app.lead_researcher or 'Juan Dela Cruz'
         if len(proposal_app.proponents or []) < 3:
@@ -1080,7 +1078,8 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertEqual([n for n in rows if n['status'] in ('submitted', 'pending')], [])
         self.assertTrue(all(n['review_key'] for n in rows))
         self.assertNotEqual(self.client.post(url, {'decision': 'approved'}, format='json').status_code, 200)
-        for member in (self.p1, self.p2, self.p3, self.p4, self.p5):
+        self.assertEqual(_body(self.client.get('/api/panel/invitations/')), [])
+        for member in (self.p2, self.p3, self.p4, self.p5):
             self.client.force_authenticate(user=member.user)
             invitations = _body(self.client.get('/api/panel/invitations/'))
             self.assertEqual([i['nomination_id'] for i in invitations], [key])

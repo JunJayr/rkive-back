@@ -239,7 +239,7 @@ def can_view_application(user, app):
     if can_manage_department(user, app.department):
         return True
     faculty = get_faculty_profile(user)
-    if faculty and active_assignment_for_panelist(app, faculty):
+    if faculty and (_can_act_as_adviser_for_app(user, app) or active_assignment_for_panelist(app, faculty)):
         return True
     if app.panel_assignments.filter(
         panelist__user=user, is_active=True, attempt=app.current_attempt,
@@ -525,7 +525,7 @@ def nomination_status_reason(nomination):
         return 'No approved Panel Nomination was found for this research group.'
     status = nomination.status
     if status == 'replacement_required':
-        return 'Replace declined nominees and resubmit for Adviser endorsement. Everyone must accept again.'
+        return 'Replace declined nominees and resubmit for Adviser endorsement. The chair and members must accept again.'
     if status == 'approved':
         return ''
     if status in ('rejected', 'revision_required'):
@@ -1892,9 +1892,7 @@ def application_review_key(app, user):
                 f'application:{queue}:{app.applicationID}:{app.current_attempt}:panel:'
                 f'{faculty.facultyID}:{approval.approvalID}:{_queue_iso(approval.decided_at)}'
             )
-        if (faculty and app.adviser_id == faculty.facultyID) or (
-            getattr(app, 'nomination_id', None) and is_nomination_adviser(user, app.nomination)
-        ):
+        if _can_act_as_adviser_for_app(user, app):
             rec = _user_approval_record(
                 app, actor_id, ('panel',),
                 actions=('adviser_endorsed', 'adviser_returned'),
@@ -1978,20 +1976,17 @@ def application_queue_meta(app, user):
     role = get_account_type(user) or ''
     faculty = get_faculty_profile(user)
     if role == 'panel':
-        is_adviser = bool(
-            (faculty and app.adviser_id == faculty.facultyID)
-            or (getattr(app, 'nomination_id', None) and is_nomination_adviser(user, app.nomination))
-        )
+        is_adviser = _can_act_as_adviser_for_app(user, app)
         assignment = None
         if faculty:
             assignment = PanelAssignment.objects.filter(
                 application=app, panelist=faculty, attempt=app.current_attempt,
                 is_active=True,
             ).order_by('-assignmentID').first()
-        if is_adviser and not (assignment and assignment.position != 'adviser'):
+        if is_adviser:
             if status in ('submitted', 'pending'):
                 confirmations = panel_confirmations(app)
-                if not confirmations['all_accepted']:
+                if confirmations['pending'] or confirmations['declined']:
                     return {**meta, 'responsibility': 'Awaiting panel confirmations'}
                 return {**meta, 'responsibility': 'Awaiting your Adviser endorsement',
                         'action': 'adviser_endorse', 'action_label': 'Review and endorse'}
@@ -2008,7 +2003,7 @@ def application_queue_meta(app, user):
                             'action': 'awaiting_student', 'action_label': 'Awaiting student resubmission'}
             return {**meta, 'responsibility': 'Adviser endorsement recorded',
                     'action': 'view', 'action_label': 'View application'}
-        if assignment is not None:
+        if assignment is not None and assignment.position != 'adviser':
             if assignment.response == 'pending':
                 return {**meta, 'responsibility': 'Respond to your panel invitation',
                         'action': 'respond_invitation', 'action_label': 'Respond to invitation'}
@@ -2081,7 +2076,8 @@ def application_queue_meta(app, user):
 
 
 def invitation_review_key(assignment):
-    if not assignment or assignment.response == 'pending':
+    if (not assignment or assignment.position == 'adviser' or assignment.source not in ('nomination', 'direct')
+            or assignment.response == 'pending'):
         return None
     app = assignment.application
     if not app or assignment.attempt != app.current_attempt:
@@ -2101,7 +2097,7 @@ def pending_evaluations(faculty):
     )
     return ApplicationDefense.objects.filter(
         _panelist_assignment_q(faculty.pk), status='panel_review',
-    ).filter(~Exists(decided)).distinct()
+    ).exclude(Q(adviser=faculty) | Q(adviser__isnull=True, nomination__adviser=faculty)).filter(~Exists(decided)).distinct()
 
 
 def assigned_registrations(faculty):
@@ -2130,9 +2126,19 @@ def adviser_nominations(qs, faculty):
                 yield nomination
 
 
-def open_invitations(user):
+def panel_invitations(user):
+    """Keep real invitation history separate from inherited roster membership."""
     return PanelAssignment.objects.filter(
-        panelist__user=user, attempt=F('application__current_attempt'),
+        panelist__user=user, source__in=('direct', 'nomination'),
+    ).exclude(position='adviser').exclude(
+        Q(panelist_id=F('application__adviser_id')) |
+        Q(application__adviser__isnull=True, panelist_id=F('application__nomination__adviser_id'))
+    )
+
+
+def open_invitations(user):
+    return panel_invitations(user).filter(
+        attempt=F('application__current_attempt'),
         response='pending', is_active=True,
     ).exclude(application__status='approved').filter(
         ~Q(application__defense_type='concept') | Q(application__nomination__isnull=True)
@@ -2153,10 +2159,10 @@ def review_counts(user):
     )
     nominations = PanelApplication.objects.filter(status__in=('submitted', 'pending')).only('adviser', 'faculty_roster')
     counts['nominations'] = sum(1 for _ in adviser_nominations(nominations, faculty))
-    for stage, nomination in open_invitations(user).values_list(
-        'application__defense_type', 'application__nomination_id',
+    for stage, source in open_invitations(user).values_list(
+        'application__defense_type', 'source',
     ):
-        key = 'nominations' if stage == 'concept' and nomination else stage
+        key = 'nominations' if source == 'nomination' else stage
         if key in counts:
             counts[key] += 1
     pending = adviser_applications(ApplicationDefense.objects.all(), faculty).filter(
@@ -2165,10 +2171,7 @@ def review_counts(user):
     current = PanelAssignment.objects.filter(
         application_id=OuterRef('pk'), attempt=OuterRef('current_attempt'), is_active=True,
     )
-    pending = pending.filter(Exists(current)).exclude(Exists(current.exclude(response='accepted')))
-    pending = pending.exclude(Exists(current.filter(
-        panelist=faculty,
-    ).exclude(position='adviser')))
+    pending = pending.exclude(Exists(current.exclude(position='adviser').exclude(panelist=faculty).exclude(response='accepted')))
     for qs in (pending, pending_evaluations(faculty)):
         for stage, total in qs.values_list('defense_type').annotate(total=Count('pk', distinct=True)):
             if stage in counts:
@@ -2364,7 +2367,7 @@ def resubmit_replacements(nomination, actor, replacements):
     if (nomination.status not in ('replacement_required', 'panel_invited', 'adviser_approved')
             or not app or app.status != 'draft' or app.nomination_id != nomination.pk):
         raise WorkflowError('This nomination is not awaiting replacements.', 'locked')
-    declined = list(active_assignments(app).filter(response='declined'))
+    declined = list(active_assignments(app, include_adviser=False).filter(response='declined'))
     if (not declined or not isinstance(replacements, dict)
             or set(replacements) != {str(a.pk) for a in declined}
             or any(type(pk) is not int or pk <= 0 for pk in replacements.values())):
@@ -2404,7 +2407,7 @@ def resubmit_replacements(nomination, actor, replacements):
               summary='Resubmitted Panel Nomination for Adviser review.',
               metadata={'nomination_id': nomination.pk, 'attempt': nomination.current_attempt})
     notify(_nomination_adviser_user(nomination), 'Panel nomination awaiting re-endorsement',
-           f'{nomination.research_title}: review the revised roster before everyone is invited again.',
+            f'{nomination.research_title}: review the revised roster before panelists are invited again.',
            'nomination', '/panel/reviews?queue=nominations', {'nomination_id': nomination.pk})
     return nomination
 
@@ -2469,7 +2472,7 @@ def department_head_review_nomination(nomination, actor, decision, comments='', 
     if decision not in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('Invalid nomination decision.', 'invalid')
     app = seeded_nomination_application(nomination)
-    assignments = list(active_assignments(app)) if app else []
+    assignments = list(active_assignments(app, include_adviser=False)) if app else []
     if not nomination_ready(nomination, assignments):
         pending = [a.panelist.name for a in assignments if a.response == 'pending' and a.panelist]
         raise WorkflowError('Pending responses: ' + ', '.join(pending) if pending else
@@ -2563,11 +2566,12 @@ def nomination_in_progress(app):
 
 def nomination_ready(nomination, assignments):
     roster = nomination.faculty_roster or nomination_roster(nomination)
+    assignments = [a for a in assignments if a.position != 'adviser' and a.panelist_id != nomination.adviser_id]
+    expected = {entry['faculty_id'] for entry in roster if entry['role'] != 'adviser'}
     return (nomination.status in ('adviser_approved', 'panel_invited')
             and bool(nomination.adviser_approved_at)
             and (not nomination.submitted_at or nomination.adviser_approved_at >= nomination.submitted_at)
-            and len({a.panelist_id for a in assignments if a.position != 'adviser'}) >= 3
-            and {a.panelist_id for a in assignments} == {entry['faculty_id'] for entry in roster}
+            and len(expected) >= 3 and {a.panelist_id for a in assignments} == expected
             and all(a.response == 'accepted' and a.is_active
                     and a.created_at >= nomination.adviser_approved_at for a in assignments))
 
@@ -2577,9 +2581,16 @@ def serialize_nomination(nomination, user=None, include_history=True):
     reviews = panel_reviews(nomination)
     seeded_app = seeded_nomination_application(nomination)
     panel_invitations = []
-    assignments = list(active_assignments(seeded_app)) if seeded_app and nomination.status in (
+    assignments = list(active_assignments(seeded_app, include_adviser=False)) if seeded_app and nomination.status in (
         'adviser_approved', 'panel_invited', 'replacement_required', 'approved',
     ) else []
+    if nomination.status == 'approved' and seeded_app:
+        # Later defense attempts must not replace the original nomination responses.
+        assignments = list(seeded_app.panel_assignments.filter(
+            source='nomination', response='accepted', position__in=_PANELIST_POSITIONS,
+        ).select_related('panelist').order_by('assignmentID'))
+        if nomination.adviser_approved_at:
+            assignments = [a for a in assignments if a.created_at >= nomination.adviser_approved_at]
     for a in assignments:
         panel_invitations.append({
             'assignment_id': a.assignmentID,
@@ -2684,10 +2695,16 @@ def eligible_nominee(faculty):
             and not is_admin(faculty.user))
 
 
+@transaction.atomic
 def seed_assignments_from_roster(app, roster, actor=None, *, nomination_invites=False):
-    """Seed the Department Head's panel with the approved nomination roster."""
+    """Carry over membership, never a defense decision or signature."""
     if not roster:
         return []
+    ApplicationDefense.objects.select_for_update().only('pk').get(pk=app.pk)
+    nomination = app.nomination
+    approved = set()
+    if not nomination_invites and nomination and nomination.status == 'approved':
+        approved = {item['faculty_id'] for item in nomination_roster(nomination) if item['role'] != 'adviser'}
     existing = active_assignments(app)
     seen = {a.panelist_id for a in existing if a.panelist_id}
     created = []
@@ -2698,14 +2715,19 @@ def seed_assignments_from_roster(app, roster, actor=None, *, nomination_invites=
         if not faculty_id or faculty_id in seen:
             continue
         faculty_obj = Faculty.objects.select_related('user').filter(facultyID=faculty_id).first()
-        if nomination_invites:
+        if role == 'adviser':
+            source, response = 'adviser', 'assigned'
+        elif nomination_invites:
+            source, response = 'nomination', 'pending'
             # A pending invitation conveys no acceptance or approval. Legacy
             # panel logins can get registered while their invitation waits.
             if not eligible_nominee(faculty_obj):
                 name = faculty_obj.name if faculty_obj else _roster_label(role)
                 raise WorkflowError(f'{name} needs an active linked faculty account. '
                                     'Request a revision or contact the administrator.', 'blocked')
-        elif faculty_obj:
+        else:
+            source, response = ('roster', 'accepted') if faculty_id in approved else ('direct', 'pending')
+        if source == 'direct' and faculty_obj:
             reg_ok, reg_msg = _panel_registration_ok_for_faculty(faculty_obj)
             if not reg_ok:
                 log_audit(actor, 'application.panel_assignment_skipped', target=app,
@@ -2721,12 +2743,12 @@ def seed_assignments_from_roster(app, roster, actor=None, *, nomination_invites=
             slot += 1
         assignment = PanelAssignment.objects.create(
             application=app, panelist_id=faculty_id, position=position, slot=slot,
-            attempt=app.current_attempt, assigned_by=actor, response='pending',
+            attempt=app.current_attempt, assigned_by=actor, response=response, source=source,
         )
         seen.add(faculty_id)
         created.append(assignment)
         faculty = faculty_obj
-        if faculty and faculty.user and getattr(faculty.user, 'is_active', False):
+        if response == 'pending' and faculty and faculty.user and getattr(faculty.user, 'is_active', False):
             queue = 'nominations' if nomination_invites else stage_of(app)
             notify(faculty.user, 'Panel nomination invitation' if nomination_invites else 'Defense panel assignment',
                    f'You were nominated as {_roster_label(role)} for '
@@ -2738,7 +2760,7 @@ def seed_assignments_from_roster(app, roster, actor=None, *, nomination_invites=
 
 @transaction.atomic
 def seed_nomination_invitations(nomination, actor=None):
-    """Create the first defense draft and invite every nominated faculty member.
+    """Create the first defense draft and invite the chair and members.
 
     Panel invitations are tied to a defense application, so a submitted
     nomination seeds the first (concept) draft. The draft remains locked by the
@@ -2793,6 +2815,9 @@ def active_assignments(app, include_adviser=True):
     qs = app.panel_assignments.filter(attempt=app.current_attempt, is_active=True)
     if not include_adviser:
         qs = qs.exclude(position='adviser')
+        adviser_id = app.adviser_id or (app.nomination.adviser_id if app.nomination_id else None)
+        if adviser_id:
+            qs = qs.exclude(panelist_id=adviser_id)
     return qs.select_related('panelist', 'panelist__user')
 
 
@@ -2889,14 +2914,8 @@ def panel_readiness(app):
 
 
 def panel_confirmations(app):
-    """Per-stage confirmation state for every active member (adviser included).
-
-    ``panel_readiness`` intentionally counts only the non-adviser panel for the
-    minimum-three rule. Each defense stage, however, also invites the adviser,
-    so this helper exposes the full roster state used by the submission gate and
-    by the student's confirmation card.
-    """
-    assignments = list(active_assignments(app))
+    """Membership and this attempt's votes for the chair and members only."""
+    assignments = list(active_assignments(app, include_adviser=False))
     panelist_ids = [a.panelist_id for a in assignments if a.panelist_id]
     decisions = {
         approval.panelist_id: approval.status
@@ -2964,6 +2983,9 @@ def is_endorsed_for_attempt(app, attempt=None):
     if rec:
         returned = DefenseApprovalRecord.objects.filter(application=app, attempt=attempt, action__in=['adviser_returned','dh_returned','dean_returned']).order_by('-created_at').first()
         return not (returned and returned.created_at > rec.created_at)
+    # The legacy singleton carries no attempt id. Never reuse it after revision.
+    if attempt != app.current_attempt or attempt > 1 and not app.adviser_endorsed_at:
+        return False
     end = endorsement_for_attempt(app)
     return bool(end and end.endorsed and (end.decided_at or end.created_at) and (not app.submitted_at or end.decided_at >= app.submitted_at or end.created_at >= (app.submitted_at or end.created_at)))
 
@@ -3008,7 +3030,7 @@ def submission_blockers(app):
             reasons.append('Waiting for panel confirmation: ' + ', '.join(confirmations['pending']) + '.')
         if confirmations['declined']:
             reasons.append('Declined: ' + ', '.join(confirmations['declined']) + '. The Department Head must replace them.')
-    reasons.extend(_ensure_panel_registration_for_assignments(list(active_assignments(app))))
+    reasons.extend(_ensure_panel_registration_for_assignments(list(active_assignments(app, include_adviser=False))))
     return reasons
 
 def refresh_panel_lock(app):
@@ -3042,6 +3064,15 @@ def notify_department_heads(department, title, message, link='', metadata=None):
     for head in heads:
         if is_department_head(head):
             notify(head, title, message, 'panel_assignment', link, metadata)
+
+
+def assignment_roster(app):
+    """Snapshot the actual signers for a manually composed defense panel."""
+    roster = [{'role': row.position, 'faculty_id': row.panelist_id}
+              for row in active_assignments(app).order_by('slot', 'assignmentID')]
+    if app.adviser_id and not any(entry['role'] == 'adviser' for entry in roster):
+        roster.insert(0, {'role': 'adviser', 'faculty_id': app.adviser_id})
+    return sanitize_roster(roster)
 
 
 def _sync_nomination_roster_for_assignment(app, assignment, old=None):
@@ -3091,6 +3122,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     for the old composition is invalidated into a new attempt with the
     previous decisions/signatures preserved as history.
     """
+    _lock_attempt(app)
     if nomination_in_progress(app):
         raise WorkflowError('Students must resubmit declined nomination positions for Adviser review.', 'locked')
     previous_status = app.status
@@ -3107,7 +3139,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         raise WorkflowError(msg, 'panel_registration_required')
     if position not in {choice for choice, _ in PanelAssignment.POSITION_CHOICES}:
         raise WorkflowError('Invalid panel position.', 'invalid')
-    if app.panel_locked and not correction:
+    if app.panel_locked and not correction and not (replace_assignment and (reason or '').strip()):
         raise WorkflowError(
             'The panel is locked because all assigned panelists accepted. '
             'Use the Department Head correction action before changing it.',
@@ -3133,7 +3165,9 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         raise WorkflowError('That faculty member is already assigned to this position.', 'duplicate')
     if position != 'extra' and considered.filter(position=position).exists():
         raise WorkflowError('That panel position is already filled.', 'duplicate')
-    if faculty.facultyID in {a.panelist_id for a in considered}:
+    if faculty.facultyID in {a.panelist_id for a in considered} or (
+        position != 'adviser' and faculty.pk == app.adviser_id
+    ):
         raise WorkflowError('Panelists must be distinct.', 'duplicate')
     # A panelist who declined this application must not be silently
     # re-added (Department Head corrections excepted and audited).
@@ -3153,7 +3187,8 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     assignment = PanelAssignment.objects.create(
         application=app, panelist=faculty, position=position, slot=slot,
         attempt=app.current_attempt, assigned_by=actor,
-        is_correction=bool(correction), response='pending',
+        is_correction=bool(correction), response='assigned' if position == 'adviser' else 'pending',
+        source='adviser' if position == 'adviser' else 'direct',
     )
     if old:
         old.is_active = False
@@ -3163,9 +3198,10 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     if position == 'adviser':
         app.adviser = faculty
     app.panel_locked = False
-    app.save(update_fields=['panel_locked', 'adviser'] if position == 'adviser' else ['panel_locked'])
+    app.faculty_roster = assignment_roster(app)
+    app.save(update_fields=['panel_locked', 'adviser', 'faculty_roster'])
     _sync_nomination_roster_for_assignment(app, assignment, old)
-    if changed_after_endorsement and not correction:
+    if changed_after_endorsement:
         # Panel/Adviser changed after endorsement: invalidate endorsement
         # and require renewed endorsement + panel review. Previous
         # decisions and signatures stay in the old attempt's history.
@@ -3173,6 +3209,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         if (reason or '').strip():
             invalidation_reason += f' Reason: {reason.strip()}'
         _invalidate_endorsement_for_reselection(app, actor=actor, reason=invalidation_reason)
+        assignment = active_assignments(app).get(panelist=faculty)
         if was_approved:
             # Dean-authorized post-approval reassignment: the final
             # approval is superseded (history preserved in approval
@@ -3203,7 +3240,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             'previous_status': previous_status,
             'new_status': app.status,
             'correction': bool(correction), 'attempt': app.current_attempt,
-            'endorsement_invalidated': bool(changed_after_endorsement and not correction),
+            'endorsement_invalidated': changed_after_endorsement,
         },
     )
     if old and old.panelist and getattr(old.panelist, 'user_id', None):
@@ -3218,7 +3255,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
                 {'assignment_id': old.assignmentID, 'application_id': app.applicationID},
             )
     link_user = faculty.user
-    if link_user and getattr(link_user, 'is_active', False):
+    if position != 'adviser' and link_user and getattr(link_user, 'is_active', False):
         notify(
             link_user, 'Defense panel assignment',
             f'You were assigned as {assignment.get_position_display()} for '
@@ -3226,15 +3263,14 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             'panel_assignment', '/panel',
             {'assignment_id': assignment.assignmentID, 'application_id': app.applicationID},
         )
-    if changed_after_endorsement and not correction and app.adviser and getattr(app.adviser, 'user', None):
-        notify(app.adviser.user, 'Panel changed - endorsement required again',
-               f'Panel composition changed for {app.research_title or "a defense application"}. Renew Adviser endorsement before panel review continues.',
-               'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
+    elif position == 'adviser' and not changed_after_endorsement and app.status in ('submitted', 'pending'):
+        notify_adviser_review(app)
     return assignment
 
 
 @transaction.atomic
 def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
+    _lock_attempt(app)
     if nomination_in_progress(app):
         raise WorkflowError('The roster is controlled by the pending nomination.', 'locked')
     previous_status = app.status
@@ -3262,8 +3298,9 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
     assignment.is_active = False
     assignment.save(update_fields=['is_active', 'updated_at'])
     app.panel_locked = False
-    app.save(update_fields=['panel_locked'])
-    if changed_after_endorsement and not correction:
+    app.faculty_roster = assignment_roster(app)
+    app.save(update_fields=['panel_locked', 'faculty_roster'])
+    if changed_after_endorsement:
         invalidation_reason = 'Panel composition changed after endorsement; renewed Adviser endorsement and panel review are required.'
         if (reason or '').strip():
             invalidation_reason += f' Reason: {reason.strip()}'
@@ -3282,7 +3319,7 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
                   'actor_role': get_account_type(actor) or '',
                   'previous_status': previous_status,
                   'new_status': app.status,
-                  'endorsement_invalidated': bool(changed_after_endorsement and not correction),
+                  'endorsement_invalidated': changed_after_endorsement,
               },
               )
     removed_user = assignment.panelist.user if assignment.panelist and assignment.panelist.user_id else None
@@ -3322,6 +3359,7 @@ def reassignment_role(user, app, assignment=None):
 @transaction.atomic
 def replace_assignment(app, assignment_id, faculty, actor, reason=''):
     """Audited, reason-required reassignment of one active assignment."""
+    _lock_attempt(app)
     if not (reason or '').strip():
         raise WorkflowError('A reason is required for reassignment.', 'reason_required')
     old = PanelAssignment.objects.filter(
@@ -3532,11 +3570,11 @@ def replace_nomination_assignment(nomination, role_position, faculty, actor, rea
             'new_status': nomination.status,
         },
     )
-    if faculty.user_id and getattr(faculty.user, 'is_active', False):
+    if role_position == 'adviser' and nomination.status == 'submitted' and faculty.user_id:
         notify(
-            faculty.user, 'Panel nomination assignment',
-            f'You were nominated for {role_position} on {nomination.research_title or "a panel nomination"}.',
-            'panel_assignment', '/user/panel-nomination',
+            faculty.user, 'Panel nomination awaiting your review',
+            f'{nomination.research_title or "A panel nomination"} needs your Adviser review.',
+            'nomination', '/panel/reviews?queue=nominations',
             {'nomination_id': nomination.panelID},
         )
     return None, False
@@ -3558,22 +3596,17 @@ def unlock_panel_for_correction(app, actor):
     return app
 
 
-def _clone_active_assignments_to_attempt(app, new_attempt):
-    """Clone active assignments into a new attempt so old attempt history is preserved."""
-    current = list(PanelAssignment.objects.filter(application=app, attempt=app.current_attempt, is_active=True).order_by('assignmentID'))
-    # deactivate old-attempt rows (history preserved)
-    PanelAssignment.objects.filter(application=app, attempt=app.current_attempt, is_active=True).update(is_active=False, replaced_at=timezone.now())
-    clones = []
-    for a in current:
-        clones.append(PanelAssignment(
-            application=app, panelist_id=a.panelist_id, position=a.position, slot=a.slot,
-            attempt=new_attempt, assigned_by_id=a.assigned_by_id,
-            response=a.response, response_reason=a.response_reason, responded_at=a.responded_at,
-            is_correction=a.is_correction, is_active=True,
-        ))
-    if clones:
-        PanelAssignment.objects.bulk_create(clones)
-    return clones
+def notify_adviser_review(app):
+    adviser = app.adviser or (app.nomination.adviser if app.nomination_id else None)
+    if not adviser or not adviser.user_id or not adviser.user.is_active:
+        return
+    if Notification.objects.filter(recipient=adviser.user, category='application_review',
+                                   metadata__application_id=app.pk, metadata__attempt=app.current_attempt).exists():
+        return
+    notify(adviser.user, 'Defense application for review',
+           f'{app.research_title or "A defense application"} is ready for your endorsement.',
+           'application_review', f'/panel/reviews?queue={stage_of(app)}',
+           {'application_id': app.pk, 'attempt': app.current_attempt})
 
 
 def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
@@ -3645,10 +3678,8 @@ def _invalidate_endorsement_for_reselection(app, actor=None, reason=''):
     log_audit(actor, 'application.endorsement_invalidated', target=app,
               summary='Endorsement invalidated due to panel change/decline; new review attempt created.',
               metadata={'previous_attempt': old_attempt, 'attempt': app.current_attempt, 'reason': reason})
-    if app.adviser and getattr(app.adviser, 'user', None):
-        notify(app.adviser.user, 'Renewed endorsement required',
-               f'Panel changed for {app.research_title or "a defense application"}. Please review and endorse again.',
-               'workflow', '/panel', {'application_id': app.applicationID, 'attempt': app.current_attempt})
+    if panel_confirmations(app)['all_accepted']:
+        notify_adviser_review(app)
 
 
 def _clone_active_assignments_to_attempt_keeping_source_attempt(app, source_attempt, new_attempt):
@@ -3663,12 +3694,15 @@ def _clone_active_assignments_to_attempt_keeping_source_attempt(app, source_atte
     PanelAssignment.objects.filter(application=app, attempt=source_attempt, is_active=True).update(is_active=False)
     clones = []
     for a in current:
-        if a.response == 'declined':
+        if a.response == 'declined' and a.position != 'adviser':
             continue
+        adviser = a.position == 'adviser'
+        inherited = a.response == 'accepted' and not adviser
         clones.append(PanelAssignment(
             application=app, panelist_id=a.panelist_id, position=a.position, slot=a.slot,
             attempt=new_attempt, assigned_by_id=a.assigned_by_id,
-            response=a.response, response_reason=a.response_reason, responded_at=a.responded_at,
+            source='adviser' if adviser else 'roster' if inherited else a.source,
+            response='assigned' if adviser else a.response,
             is_correction=a.is_correction, is_active=True,
         ))
     if clones:
@@ -3681,10 +3715,14 @@ def respond_to_assignment(assignment, user, accept, reason=''):
     if assignment:
         if assignment.application.nomination_id and stage_of(assignment.application) == 'concept':
             PanelApplication.objects.select_for_update().get(pk=assignment.application.nomination_id)
+        ApplicationDefense.objects.select_for_update().only('pk').get(pk=assignment.application_id)
         PanelAssignment.objects.select_for_update().get(pk=assignment.pk)
         assignment.refresh_from_db()
     if not assignment or not assignment.is_active or assignment.attempt != assignment.application.current_attempt:
         raise WorkflowError('This assignment is no longer active.', 'invalid')
+    if (assignment.position == 'adviser' or assignment.source not in ('direct', 'nomination')
+            or _can_act_as_adviser_for_app(user, assignment.application)):
+        raise WorkflowError('This assignment does not require an invitation response.', 'forbidden')
     if assignment.response != 'pending':
         raise WorkflowError('You have already responded to this assignment.', 'invalid')
     faculty = get_faculty_profile(user)
@@ -3778,11 +3816,12 @@ def respond_to_assignment(assignment, user, accept, reason=''):
         app.nomination.save(update_fields=['status'])
     elif not accept:
         # Decline requires reselection; preserve history and invalidate prior endorsement/approvals flow.
-        if app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended'):
+        if app.adviser_endorsed_at or is_endorsed_for_attempt(app) or app.status in ('adviser_endorsed', 'panel_review', 'recommended'):
             _invalidate_endorsement_for_reselection(app, actor=user, reason=f'Panelist declined: {faculty.name}. {assignment.response_reason}')
         else:
             app.panel_locked = False
-            app.status = 'draft'
+            if app.status not in ('submitted', 'pending'):
+                app.status = 'draft'
             app.decision_reason = f'Panelist declined: {faculty.name}. Replacement is required.'
             app.save(update_fields=['panel_locked', 'status', 'decision_reason'])
 
@@ -3830,10 +3869,8 @@ def respond_to_assignment(assignment, user, accept, reason=''):
                 'nomination_id': app.nomination_id,
             },
         )
-    if not accept and not reviewing_nomination and app.adviser and getattr(app.adviser, 'user', None):
-        notify(app.adviser.user, 'Panel changed - endorsement required again',
-               f'A panel member declined for {app.research_title or "a defense"}. Replace the panelist and renew Adviser endorsement before panel review continues.',
-               'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
+    if accept and app.status in ('submitted', 'pending') and panel_confirmations(app)['all_accepted']:
+        notify_adviser_review(app)
     return assignment
 
 
@@ -3859,6 +3896,8 @@ def _assigned_panelist_assignment(app, user):
     The Faculty record must be linked to this login account. Name-string
     matching against unlinked faculty records is never sufficient.
     """
+    if _can_act_as_adviser_for_app(user, app):
+        return None, None
     faculty = get_faculty_profile(user)
     assignment = active_assignment_for_panelist(app, faculty) if faculty else None
     if not assignment:
@@ -3984,10 +4023,10 @@ def other_reviewers_complete(app):
     for review in reviews:
         if review.status in ('rejected', 'revision_required'):
             return False, f'{review.reviewer.name if review.reviewer else "A reviewer"} requested changes.'
-    for faculty_id in (app.adviser_id, app.panel_chair_id):
-        if faculty_id and by_reviewer.get(faculty_id) != 'approved':
-            faculty = Faculty.objects.filter(facultyID=faculty_id).first()
-            return False, f'Waiting for {faculty.name if faculty else "a reviewer"} to approve.'
+    if app.adviser_id and not is_endorsed_for_attempt(app):
+        return False, 'Waiting for Adviser endorsement.'
+    if app.panel_chair_id and by_reviewer.get(app.panel_chair_id) != 'approved':
+        return False, f'Waiting for {app.panel_chair.name} to approve.'
     return True, ''
 
 
@@ -4106,6 +4145,7 @@ def my_groups_for_user(user):
             application__current_attempt=F('attempt'),
         )
         .exclude(position='adviser')
+        .exclude(application__adviser=faculty)
         .filter(response='accepted')
         .select_related('application', 'application__user', 'application__nomination')
         .order_by('-updated_at', '-assignmentID')
@@ -4645,14 +4685,24 @@ def _can_act_as_adviser_for_app(user, app):
     if get_account_type(user) == 'admin':
         return False
     faculty = get_faculty_profile(user)
-    if faculty and app.adviser_id == faculty.facultyID:
-        return True
+    if app.adviser_id:
+        return bool(faculty and app.adviser_id == faculty.facultyID)
     nom = getattr(app, 'nomination', None)
     return bool(nom and is_nomination_adviser(user, nom))
 
 
+def _lock_attempt(app, attempt=None):
+    """Serialize decisions and reject stale requests after a revision."""
+    expected = app.current_attempt if attempt is None else attempt
+    ApplicationDefense.objects.select_for_update().only('pk').get(pk=app.pk)
+    app.refresh_from_db()
+    if str(expected) != str(app.current_attempt):
+        raise WorkflowError('Review the latest submission before deciding.', 'locked')
+
+
 @transaction.atomic
-def adviser_endorse_application(app, actor, endorsed=True, comments='', signature_file=None):
+def adviser_endorse_application(app, actor, endorsed=True, comments='', signature_file=None, attempt=None):
+    _lock_attempt(app, attempt)
     if not _can_act_as_adviser_for_app(actor, app):
         raise WorkflowError('Only the assigned Adviser can endorse this application.', 'forbidden')
     if app.status not in ('submitted', 'pending'):
@@ -4660,9 +4710,9 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
     if not endorsed and not (comments or '').strip():
         raise WorkflowError('A reason is required when returning an application.', 'reason_required')
     confirmations = panel_confirmations(app)
-    reg_reasons = _ensure_panel_registration_for_assignments(list(active_assignments(app)))
-    if not confirmations['all_accepted']:
-        raise WorkflowError('All assigned panelists (including adviser) must accept before endorsement.', 'blocked')
+    reg_reasons = _ensure_panel_registration_for_assignments(list(active_assignments(app, include_adviser=False)))
+    if confirmations['pending'] or confirmations['declined']:
+        raise WorkflowError('Resolve outstanding panel invitations before endorsement.', 'blocked')
     if reg_reasons:
         raise WorkflowError(' '.join(reg_reasons), 'panel_registration_required')
     # Positive endorsement snapshots the adviser's signature at this moment.
@@ -4707,17 +4757,20 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
     notify(app.user, 'Adviser endorsement decision',
            f'Your {stage_of(app)} defense application was {"endorsed by the Adviser" if endorsed else "returned by the Adviser"}.' + (f' Reason: {comments}' if comments else ''),
            'workflow', f'/user/defense-application/{stage_of(app)}', {'application_id': app.applicationID})
+    if not endorsed:
+        return app
     for a in active_assignments(app, include_adviser=False):
         if a.panelist and a.panelist.user_id:
-            notify(a.panelist.user, 'Application ready for panel review' if endorsed else 'Application returned by Adviser',
-                   f'{app.research_title or "A defense application"} {"is ready for your review/signature." if endorsed else "was returned by the Adviser."}',
-                   'workflow', f'/panel/reviews?queue={stage_of(app)}', {'application_id': app.applicationID})
+            notify(a.panelist.user, 'Application ready for panel review',
+                   f'{app.research_title or "A defense application"} is ready for your review/signature.',
+                   'workflow', f'/panel/reviews?queue={stage_of(app)}', {'application_id': app.applicationID, 'attempt': app.current_attempt})
     return app
 
 
 @transaction.atomic
-def record_panel_decision(app, user, decision, comments='', reason='', file_obj=None):
+def record_panel_decision(app, user, decision, comments='', reason='', file_obj=None, attempt=None):
     """Panel member review/approval with required signature for approval."""
+    _lock_attempt(app, attempt)
     if decision not in ('approved', 'rejected', 'revision_required'):
         raise WorkflowError('Invalid decision.', 'invalid')
     if app.status != 'panel_review':
@@ -4805,7 +4858,8 @@ def record_panel_decision(app, user, decision, comments='', reason='', file_obj=
 
 
 @transaction.atomic
-def department_head_recommend_application(app, actor, approved=True, comments='', signature_file=None):
+def department_head_recommend_application(app, actor, approved=True, comments='', signature_file=None, attempt=None):
+    _lock_attempt(app, attempt)
     if not can_manage_department(actor, app.department):
         raise WorkflowError('You cannot recommend applications outside your department scope.', 'forbidden')
     if app.status != 'panel_review' or not app.panel_review_completed_at:
@@ -4857,7 +4911,8 @@ def department_head_recommend_application(app, actor, approved=True, comments=''
 
 
 @transaction.atomic
-def dean_final_approve_application(app, actor, approved=True, comments='', signature_file=None):
+def dean_final_approve_application(app, actor, approved=True, comments='', signature_file=None, attempt=None):
+    _lock_attempt(app, attempt)
     # Dean only. Admin (including legacy superuser accounts) can never
     # record final approval or substitute for the Dean.
     if not is_dean(actor):
@@ -4930,6 +4985,7 @@ def panel_reviews(app):
 @transaction.atomic
 def revise_application(app, actor):
     """Create a new review attempt after rejection/revision, preserving history."""
+    _lock_attempt(app)
     if app.status not in ('rejected', 'revision_required'):
         raise WorkflowError('Only a rejected application can be revised.', 'invalid')
     app.status = 'draft'
@@ -4951,7 +5007,7 @@ def revise_application(app, actor):
         'adviser_endorsed_at', 'adviser_endorsed_by', 'panel_review_completed_at',
         'dh_recommended_at', 'dh_recommended_by', 'dean_approved_at', 'dean_approved_by',
     ])
-    app.panel_assignments.filter(attempt__lt=app.current_attempt, is_active=True).update(is_active=False)
+    _clone_active_assignments_to_attempt_keeping_source_attempt(app, app.current_attempt - 1, app.current_attempt)
     log_audit(actor, 'application.revised', target=app,
               summary=f'Started review attempt {app.current_attempt}.',
               metadata={'attempt': app.current_attempt},
@@ -5718,10 +5774,18 @@ def render_signed_form(app):
     extra_signatures = []
     for slot in SIGNATURE_SLOTS:
         faculty = faculty_by_position.get(slot)
-        approval = _approval_for(app, faculty)
+        # Adviser signatures belong to the endorsement, never to a panel vote.
+        approval = None
+        if slot == 'adviser' and faculty and faculty.pk == app.adviser_id:
+            approval = app.approval_records.filter(
+                attempt=app.current_attempt, action='adviser_endorsed', actor_id=faculty.user_id,
+            ).exclude(signature='').order_by('-recordID').first()
+        if not approval:
+            approval = _approval_for(app, faculty)
         if approval and approval.signature and os.path.exists(approval.signature.path):
             context[f'signature_{slot}'] = InlineImage(doc, approval.signature.path, width=Inches(1.05))
-            signature_count += 1
+            if slot != 'adviser':
+                signature_count += 1
         else:
             context[f'signature_{slot}'] = '________________'
     for entry in extra_entries:
@@ -5764,6 +5828,7 @@ def render_signed_form(app):
 # ---------------------------------------------------------------------------
 def serialize_assignment(assignment):
     return {
+        'source': assignment.source,
         'assignment_id': assignment.assignmentID,
         'faculty_id': assignment.panelist_id,
         'name': assignment.panelist.name if assignment.panelist else '',
@@ -5878,6 +5943,8 @@ def serialize_application(app, user=None, include_history=True):
         item['is_mine'] = is_mine
         item['can_respond'] = bool(
             is_mine and assignment.response == 'pending' and assignment.is_active
+            and assignment.position != 'adviser' and assignment.source in ('direct', 'nomination')
+            and app.status != 'approved' and not _can_act_as_adviser_for_app(user, app)
         )
     if include_history:
         data['panel_history'] = [

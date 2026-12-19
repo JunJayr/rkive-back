@@ -157,7 +157,7 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         app = ApplicationDefense.objects.get(nomination=nom)
         self.assertTrue(app.panel_assignments.filter(is_active=True).exists())
         # panel accepts but nomination still not auto-approved
-        for a in app.panel_assignments.filter(is_active=True):
+        for a in app.panel_assignments.filter(is_active=True, source='nomination'):
             respond_to_assignment(a, a.panelist.user, True)
         nom.refresh_from_db()
         self.assertEqual(nom.status, 'panel_invited')
@@ -170,7 +170,7 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         adviser_review_nomination(nom, self.adviser_user, 'approved')
         app = ApplicationDefense.objects.get(nomination=nom)
         # accept all invitations
-        for a in app.panel_assignments.filter(is_active=True):
+        for a in app.panel_assignments.filter(is_active=True, source='nomination'):
             respond_to_assignment(a, a.panelist.user, True)
         department_head_review_nomination(nom, self.dh, 'approved')
 
@@ -241,7 +241,7 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         nom = self.make_submitted_nomination()
         adviser_review_nomination(nom, self.adviser_user, 'approved')
         app = ApplicationDefense.objects.get(nomination=nom)
-        for a in app.panel_assignments.filter(is_active=True):
+        for a in app.panel_assignments.filter(is_active=True, source='nomination'):
             respond_to_assignment(a, a.panelist.user, True)
         department_head_review_nomination(nom, self.dh, 'approved')
         app.status='submitted'; app.submitted_at=timezone.now(); app.save(update_fields=['status','submitted_at'])
@@ -270,7 +270,7 @@ class Phase3WorkflowServiceTests(MediaIsolatedTestCase, TestCase):
         nom = self.make_submitted_nomination()
         adviser_review_nomination(nom, self.adviser_user, 'approved')
         app = ApplicationDefense.objects.get(nomination=nom)
-        for a in app.panel_assignments.filter(is_active=True):
+        for a in app.panel_assignments.filter(is_active=True, source='nomination'):
             respond_to_assignment(a, a.panelist.user, True)
         department_head_review_nomination(nom, self.dh, 'approved')
         app.status = 'submitted'; app.submitted_at = timezone.now(); app.save(update_fields=['status','submitted_at'])

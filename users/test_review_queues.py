@@ -1,12 +1,14 @@
 """Coverage for personal review queues, panel eligibility and reconciliation."""
 from io import BytesIO, StringIO
+from importlib import import_module
 
+from django.apps import apps
 from django.core.management import call_command
 from django.core.files.base import ContentFile
 from django.utils import timezone
 
 from .models import (
-    AuditLog, Notification, PanelAssignment, PanelRegistration,
+    AuditLog, DefenseApprovalRecord, Notification, PanelAssignment, PanelRegistration,
     PendingRegistration, PanelApproval, UserAccount,
 )
 from .services import get_faculty_profile
@@ -222,6 +224,111 @@ class InvitationResponseTests(WorkflowTestBase):
 
 
 class ReviewQueueTests(WorkflowTestBase):
+    def test_one_review_per_attempt_from_nomination_through_final(self):
+        title = 'Membership across defenses'
+        nomination = self.make_nomination(title, status='submitted')
+        dean = UserAccount.objects.create_user(email='workflow-dean@example.com', password='pass12345',
+            first_name='Workflow', last_name='Dean', account_type='dean', is_dean=True, is_student=False)
+        self._give_signature(dean)
+        voters = (self.p2, self.p3, self.p4, self.p5)
+
+        def post(user, path, **payload):
+            self.client.force_authenticate(user=user)
+            response = self.client.post('/api/' + path, payload, format='multipart')
+            self.assertIn(response.status_code, (200, 201), _body(response))
+            return _body(response)
+
+        url = f'panel-nominations/{nomination.pk}/'
+        self.assertEqual(self.counts(self.p1)['nominations'], 1)
+        invited = post(self.p1.user, url + 'adviser-review/', decision='approved')
+        self.assertEqual(len(invited['panel_invitations']), len(voters))
+        self.assertEqual(self.counts(self.p1)['nominations'], 0)
+        concept = nomination.defenses.get()
+        self.assertEqual(self.respond(concept.panel_assignments.get(position='adviser')).status_code, 403)
+        self.accept_all(concept)
+        post(self.head, url + 'department-head-review/', decision='approved')
+        self.assertEqual(nomination.decisions.filter(role='endorsement').count(), 1)
+        self.assertEqual(nomination.decisions.filter(decision='accepted').count(), len(voters))
+        for stage in ('concept', 'proposal', 'final'):
+            self.client.force_authenticate(user=self.student)
+            created = self.client.post('/api/applications/', {
+                'stage': stage, 'department': nomination.department, 'research_title': title,
+                'lead_researcher': 'Juan Dela Cruz', 'proponents': nomination.proponents,
+                'place_defense': 'Room 101', 'datetime_defense': '2026-12-20T09:00',
+            }, format='json')
+            self.assertEqual(created.status_code, 201, _body(created))
+            app_id = _body(created)['application_id']
+            path = f'applications/{app_id}/'
+            for attempt in (1, 2):
+                submit = post(self.student, path + 'submit/')
+                self.assertEqual(submit['attempt'], attempt)
+                self.assertEqual(submit['panel_confirmations']['count'], len(voters))
+                self.assertFalse(submit['panel_confirmations']['approved'])
+                self.assertFalse(submit['panel_confirmations']['pending'])
+                self.assertEqual(self.counts(self.p1)[stage], 1)
+                self.assertEqual(_body(self.client.get('/api/panel/invitations/?include_history=1')), [])
+                self.assertEqual(self.counts(self.p2)[stage], 0)
+                if attempt == 2:
+                    self.client.force_authenticate(user=self.p1.user)
+                    stale = self.client.post('/api/' + path + 'endorse/', {'attempt': 1}, format='json')
+                    self.assertEqual(stale.status_code, 409)
+                post(self.p1.user, path + 'endorse/', endorsed=True, attempt=attempt)
+                self.assertEqual(self.counts(self.p1)[stage], 0)
+                self.assertEqual(_body(self.client.get('/api/panel/evaluations/?tab=pending'))['count'], 0)
+                self.assertEqual(self.client.post('/api/' + path + 'approve/', {}, format='multipart').status_code, 403)
+                self.assertNotEqual(self.client.post('/api/' + path + 'endorse/', {}, format='json').status_code, 200)
+                self.assertEqual(DefenseApprovalRecord.objects.filter(
+                    application_id=app_id, attempt=attempt, action='adviser_endorsed').count(), 1)
+                self.assertEqual(Notification.objects.filter(recipient=self.p1.user,
+                    metadata__application_id=app_id, category='application_review').count(), attempt)
+                self.assertEqual(self.counts(self.p2)[stage], 1)
+                post(self.p2.user, path + 'approve/', attempt=attempt)
+                self.assertEqual(self.counts(self.p2)[stage], 0)
+                if attempt == 1:
+                    post(self.p3.user, path + 'revision/', reason='Update the schedule')
+                    revised = post(self.student, path + 'revise/')
+                    self.assertFalse(revised['adviser_endorsed_at'])
+                    self.assertFalse(revised['panel_review_completed_at'])
+                    self.assertFalse(revised['panel_confirmations']['approved'])
+                    self.assertTrue(any(d['has_signature'] for d in revised['approvals']))
+            for member in voters[1:]:
+                result = post(member.user, path + 'approve/', attempt=2)['application']
+            self.assertTrue(result['panel_confirmations']['all_approved'])
+            self.assertEqual(len(result['panel_confirmations']['approved']), len(voters))
+            post(self.head, path + 'recommend/', approved=True)
+            final = post(dean, path + 'final-approve/', approved=True)
+            self.assertEqual(final['status'], 'approved')
+            self.assertTrue(final['signed_form_ready'])
+        self.assertEqual(Notification.objects.filter(recipient=self.p1.user, category='panel_assignment').count(), 0)
+        self.assertFalse(Notification.objects.filter(recipient=self.p1.user, title='Application ready for panel review').exists())
+        for voter in voters:
+            self.assertEqual(Notification.objects.filter(recipient=voter.user, category='panel_assignment').count(), 1)
+
+    def test_reconcile_existing_membership_preserves_direct_invitations_and_history(self):
+        reconcile = import_module('users.migrations.0023_assignment_membership').reconcile_membership
+        nom = self.make_nomination('Migration')
+        app = self.make_app('proposal', title=nom.research_title, nomination=nom,
+                            nomination_status=None, adviser=self.p1, pre_endorsed=False)
+        adviser = PanelAssignment.objects.create(application=app, panelist=self.p1, position='adviser')
+        chair = PanelAssignment.objects.create(application=app, panelist=self.p2, position='panel_chair')
+        direct = PanelAssignment.objects.create(application=app, panelist=self.outsider, position='extra')
+        notice = Notification.objects.create(recipient=self.p1.user, title='Defense panel assignment',
+            category='panel_assignment', metadata={'assignment_id': adviser.pk})
+        historical = PanelAssignment.objects.create(application=app, panelist=self.p4, position='panel2',
+            response='accepted', responded_at=timezone.now(), is_active=False)
+        for _ in range(2):
+            reconcile(apps, None)
+        for row in (adviser, chair, direct, notice):
+            row.refresh_from_db()
+        self.assertEqual(adviser.response, 'assigned')
+        self.assertTrue(notice.is_dismissed)
+        self.assertEqual((chair.source, chair.response, chair.responded_at), ('roster', 'accepted', None))
+        self.assertEqual(direct.response, 'pending')
+        self.assertEqual(self.counts(self.outsider)['proposal'], 1)
+        self.assertEqual(self.counts(self.p2)['proposal'], 0)
+        self.assertEqual(self.counts(self.p1)['proposal'], 0)
+        self.assertEqual(PanelAssignment.objects.get(pk=historical.pk).responded_at, historical.responded_at)
+
     def test_late_member_decline_during_reendorsement(self):
         nom = self.make_nomination('Late decline', status='submitted')
         url = f'/api/panel-nominations/{nom.pk}/'
@@ -251,7 +358,7 @@ class ReviewQueueTests(WorkflowTestBase):
                 self.assertEqual(endorse(2).status_code, 200)
                 self.assertNotEqual(self.respond(pending).status_code, 200)
         self.assertEqual(endorse(3).status_code, 200)
-        self.assertEqual(app.panel_assignments.filter(is_active=True, response='pending').count(), 5)
+        self.assertEqual(app.panel_assignments.filter(is_active=True, response='pending').count(), 4)
         self.assertTrue(app.panel_assignments.filter(panelist=second, position='panel2').exists())
         self.assertTrue(app.panel_assignments.filter(panelist=self.outsider, position='panel1').exists())
 
@@ -299,7 +406,7 @@ class ReviewQueueTests(WorkflowTestBase):
             self.assertFalse(accepted.is_active)
             self.assertEqual(accepted.responded_at, stamp)
             self.assertEqual(app.panel_assignments.filter(is_active=True, response='pending',
-                                                          responded_at=None).count(), 5)
+                                                          responded_at=None).count(), 4)
             self.assertEqual(self.counts(self.p3)['nominations'], 1)
             self.assertNotEqual(post(self.head, 'department-head-review', decision='approved').status_code, 200)
             self.assertEqual(self.respond(app.panel_assignments.get(position='panel1', is_active=True)).status_code, 200)
@@ -339,7 +446,7 @@ class ReviewQueueTests(WorkflowTestBase):
                 post(self.p1.user, 'adviser-review', decision='rejected', comments='Please correct')
         post(self.p1.user, 'adviser-review', decision='approved', attempt=3)
         app.refresh_from_db()
-        self.assertEqual(app.panel_assignments.filter(is_active=True, response='pending').count(), 5)
+        self.assertEqual(app.panel_assignments.filter(is_active=True, response='pending').count(), 4)
         self.accept_all(app)
         post(self.head, 'department-head-review', decision='approved', attempt=3)
         self.assertEqual(nom.decisions.get(pk=signed.pk).signature, signed.signature)
@@ -476,7 +583,8 @@ class ReviewQueueTests(WorkflowTestBase):
         assignment = PanelAssignment.objects.create(application=app, panelist=self.p1,
             position='adviser', attempt=app.current_attempt, response='pending', assigned_by=self.head)
         self.assertEqual(self.counts(self.p1)['concept'], 1)
-        self.assertEqual(self.respond(assignment).status_code, 200)
+        self.assertEqual(self.respond(assignment).status_code, 403)
+        self.assertEqual(_body(self.client.get('/api/panel/invitations/?include_history=1')), [])
         self.assertEqual(self.counts(self.p1)['concept'], 1)
         response = self.client.post(f'/api/applications/{app.pk}/endorse/', {
             'endorsed': False, 'comments': 'Update methods',

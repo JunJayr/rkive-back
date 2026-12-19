@@ -99,7 +99,7 @@ class ProfileSignatureTests(WorkflowTestBase):
             proponents=[{'name': 'Juan Dela Cruz'}, {'name': 'Maria Santos'}, {'name': 'Ana Reyes'}],
         )
         seed_assignments_from_roster(app, nom.faculty_roster, self.head)
-        for assignment in list(app.panel_assignments.filter(is_active=True)):
+        for assignment in app.panel_assignments.filter(is_active=True, response='pending'):
             respond_to_assignment(assignment, assignment.panelist.user, True)
 
         adviser_endorse_application(app, self.p1.user, endorsed=True)

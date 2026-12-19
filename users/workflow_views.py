@@ -53,7 +53,8 @@ from .workflow_services import (
     sync_nomination_approval_from_invitations,
     unlock_panel_for_correction, user_department,
     panel_registration_eligibility, review_counts, assigned_registrations,
-    adviser_applications, adviser_nominations, open_invitations, with_review_history, review_token,
+    adviser_applications, adviser_nominations, open_invitations, panel_invitations, notify_adviser_review,
+    with_review_history, review_token,
     reconcile_admin_created_panel_registrations, STAGE_LABELS,
 )
 
@@ -324,11 +325,10 @@ class ApplicationSubmitView(APIView):
                 ensure_student_registration_approved(request.user)
             except WorkflowError as exc:
                 return _workflow_error_response(exc, request)
-            # Older drafts may predate roster seeding. Create this stage's
-            # invitations before checking readiness so every concept, proposal
-            # and final defense requires its own panel confirmations.
+            # Older drafts may predate roster seeding.
             nomination = nomination_for_application(app, approved_only=True)
             if nomination and not active_assignments(app):
+                app.nomination = nomination
                 seed_assignments_from_roster(app, nomination_roster(nomination), request.user)
             reasons = submission_blockers(app)
             if reasons:
@@ -352,12 +352,7 @@ class ApplicationSubmitView(APIView):
         log_audit(request.user, 'application.submitted', target=app,
                   summary=f'Submitted {stage_of(app)} defense application.',
                   metadata={'attempt': app.current_attempt}, request=request)
-        for assignment in app.panel_assignments.filter(is_active=True, attempt=app.current_attempt):
-            if assignment.position == 'adviser' and assignment.panelist and assignment.panelist.user:
-                notify(assignment.panelist.user, 'Defense application for review',
-                       f'{app.research_title or "A defense application"} is ready for your review.',
-                       'application_review', f'/panel/reviews?queue={stage_of(app)}',
-                       {'application_id': app.applicationID})
+        notify_adviser_review(app)
         return Response(serialize_application(app, request.user))
 
 
@@ -372,8 +367,12 @@ class ApplicationReviseView(APIView):
             revise_application(app, request.user)
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
-        roster = app.faculty_roster or nomination_roster(nomination_for_application(app))
-        seed_assignments_from_roster(app, roster, request.user)
+        if not active_assignments(app).exists():
+            nomination = nomination_for_application(app, approved_only=True)
+            if nomination:
+                app.nomination = nomination
+                app.save(update_fields=['nomination'])
+            seed_assignments_from_roster(app, app.faculty_roster or nomination_roster(nomination), request.user)
         return Response(serialize_application(app, request.user))
 
 
@@ -802,6 +801,7 @@ class ApplicationAdviserEndorseView(APIView):
         try:
             app = adviser_endorse_application(
                 app, request.user, endorsed=endorsed, comments=comments,
+                attempt=request.data.get('attempt'),
                 signature_file=request.FILES.get('signature'),
             )
         except WorkflowError as exc:
@@ -820,6 +820,7 @@ class ApplicationDHRecommendView(APIView):
         try:
             app = department_head_recommend_application(
                 app, request.user, approved=approved, comments=comments,
+                attempt=request.data.get('attempt'),
                 signature_file=request.FILES.get('signature'),
             )
         except WorkflowError as exc:
@@ -836,7 +837,8 @@ class ApplicationDeanFinalApproveView(APIView):
         approved = str(request.data.get('approved', 'true')).lower() not in ('false', '0', 'no')
         comments = request.data.get('comments') or request.data.get('reason') or ''
         try:
-            app = dean_final_approve_application(app, request.user, approved=approved, comments=comments, signature_file=request.FILES.get('signature'))
+            app = dean_final_approve_application(app, request.user, approved=approved, comments=comments,
+                                                signature_file=request.FILES.get('signature'), attempt=request.data.get('attempt'))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_application(app, request.user))
@@ -1042,9 +1044,7 @@ class PanelInvitationListView(APIView):
         qs = open_invitations(request.user)
         snapshots = {}
         if include_history:
-            qs = qs | PanelAssignment.objects.filter(
-                panelist__user=request.user, response__in=('accepted', 'declined'),
-            )
+            qs = qs | panel_invitations(request.user).filter(response__in=('accepted', 'declined'))
             snapshots = {
                 data.get('assignment_id'): data['invitation']
                 for data in AuditLog.objects.filter(
@@ -1070,14 +1070,15 @@ class PanelInvitationListView(APIView):
             can_respond = bool(
                 is_pending and assignment.is_active and app.status != 'approved'
             )
-            queue = 'panel_nominations' if app.nomination_id and stage_of(app) == 'concept' else f'{stage_of(app)}_defense'
+            nomination = assignment.source == 'nomination'
+            queue = 'panel_nominations' if nomination else f'{stage_of(app)}_defense'
             response_key = f'invite:{app.pk}:{assignment.position}:{assignment.responded_at or assignment.pk}'
             result.append({
                 **serialize_assignment(assignment),
                 'review_token': None if is_pending else review_token(request.user, queue, response_key),
-                'nomination_id': app.nomination_id if app.nomination_id and stage_of(app) == 'concept' else None,
+                'nomination_id': app.nomination_id if nomination else None,
                 'nomination_status': (
-                    app.nomination.status if app.nomination_id and stage_of(app) == 'concept'
+                    app.nomination.status if app.nomination_id and nomination
                     and assignment.is_active and assignment.attempt == app.current_attempt else None
                 ),
                 'can_respond': can_respond,
@@ -1259,6 +1260,7 @@ class ApplicationDecisionView(APIView):
             # Centralized service enforces chain (endorsement -> panel review -> DH rec -> Dean final).
             approval, updated = record_panel_decision(
                 app, request.user, status,
+                attempt=request.data.get('attempt'),
                 comments=request.data.get('comments') or '',
                 reason=request.data.get('reason') or '',
                 file_obj=request.FILES.get('signature'),
