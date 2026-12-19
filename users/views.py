@@ -418,6 +418,7 @@ class ApplicationDocxView(APIView):
         response = FileResponse(open(path, 'rb'), content_type=content_type)
         response['Content-Disposition'] = f'inline; filename="{filename}"'
         response['X-Application-ID'] = str(app.applicationID)
+        response['Cache-Control'] = 'no-store'
         return response
 
     def _prepare_docx_context(self, context):
@@ -485,6 +486,7 @@ class ProposalApplicationDocxView(APIView):
         response = FileResponse(open(path, 'rb'), content_type=content_type)
         response['Content-Disposition'] = f'inline; filename="{filename}"'
         response['X-Application-ID'] = str(app.applicationID)
+        response['Cache-Control'] = 'no-store'
         return response
 
     def _prepare_docx_context(self, context):
@@ -552,6 +554,7 @@ class FinalApplicationDocxView(APIView):
         response = FileResponse(open(path, 'rb'), content_type=content_type)
         response['Content-Disposition'] = f'inline; filename="{filename}"'
         response['X-Application-ID'] = str(app.applicationID)
+        response['Cache-Control'] = 'no-store'
         return response
 
     def _prepare_docx_context(self, context):

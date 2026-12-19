@@ -12,7 +12,7 @@ from .test_workflow import WorkflowTestBase, _body, _docx_text, _signature_bytes
 from .workflow_services import (
     dean_final_approve_application,
     department_head_recommend_application, find_schedule_conflicts,
-    record_panel_decision, render_application_preview, render_signed_form,
+    record_panel_decision, render_signed_form,
     seed_assignments_from_roster,
 )
 
@@ -205,10 +205,10 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertEqual(schedule['panel_members'], [self.p3.name, self.p4.name, self.p5.name])
         self.assertEqual(schedule['department'], DEPT)
         self.assertEqual(schedule['scheduling_status'], 'schedule_confirmed')
-        self.assertEqual(schedule['scheduling_status_label'], 'Schedule Confirmed by Adviser')
+        self.assertEqual(schedule['scheduling_status_label'], 'Provisional schedule')
         self.assertEqual(schedule['approval_status_label'], 'Pending Panel Approval')
         self.assertTrue(data['permissions']['can_reschedule'])
-        self.assertEqual(data['scheduling_status_label'], 'Schedule Confirmed by Adviser')
+        self.assertEqual(data['scheduling_status_label'], 'Provisional schedule')
 
         expected = [
             (self.student, 200), (self.p1.user, 200), (self.p2.user, 200),
@@ -224,13 +224,15 @@ class DefenseSchedulingTests(WorkflowTestBase):
             if status_code == 200:
                 self.assertEqual(_body(sched)['schedule_id'], schedule['schedule_id'])
 
-        # Notifications: student, panelists, DH, Dean.
+        self.assertFalse(schedule['published'])
+        self.assertFalse(Notification.objects.filter(title__startswith='Defense schedule').exists())
+        self.full_approve(app)
         recipients = set(
-            Notification.objects.filter(title='Defense schedule confirmed by Adviser')
+            Notification.objects.filter(title='Defense schedule confirmed')
             .values_list('recipient__email', flat=True)
         )
         for email in (
-            self.student.email, self.p2.user.email, self.p3.user.email,
+            self.student.email, self.p1.user.email, self.p2.user.email, self.p3.user.email,
             self.p4.user.email, self.p5.user.email, self.head.email, self.dean.email,
         ):
             self.assertIn(email, recipients)
@@ -263,6 +265,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         slot = {'date': '2030-06-12', 'start_time': '08:00', 'end_time': '10:00', 'venue_or_link': 'Hall'}
         self.client.force_authenticate(self.student)
         self.assertEqual(self.client.post(path+'endorse/', slot).status_code, 403)
+        self.assertEqual(self.client.post(path+'schedule/', {'check_only': True, 'schedule': slot}, format='json').status_code, 403)
         self.client.force_authenticate(self.p1.user)
         checked = self.client.post(path+'schedule/', {'check_only': True, 'schedule': slot}, format='json')
         self.assertEqual(_body(checked)['conflicts'], [])
@@ -275,6 +278,8 @@ class DefenseSchedulingTests(WorkflowTestBase):
         moved = self.reschedule(app)
         self.assertEqual(moved.status_code, 200, _body(moved))
         self.assertEqual(self.reschedule(app, schedule_id=first).status_code, 409)
+        self.assertEqual(_body(self.client.get('/api/panel/schedule/')), [])
+        self.full_approve(app)
         for actor in (self.p1.user, self.p2.user, self.p3.user):
             self.client.force_authenticate(actor)
             rows = _body(self.client.get('/api/panel/schedule/'))
@@ -299,7 +304,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         draft.refresh_from_db()
         self.assertFalse(draft.datetime_defense or draft.place_defense)
         app = self.ready_app('Rollback')
-        with patch('users.workflow_services._notify_schedule_recorded', side_effect=RuntimeError('abort')):
+        with patch('users.workflow_services.notify', side_effect=RuntimeError('abort')):
             with self.assertRaisesRegex(RuntimeError, 'abort'):
                 self.endorse(app)
         app.refresh_from_db()
@@ -342,6 +347,8 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertTrue(detected['venue_conflict'])
         self.assertEqual(detected['conflicting_venue'], 'Room 101')
         self.assertEqual(detected['conflicting_panelists'], [])
+        self.assertNotIn(first.research_title, str(_body(venue_conflict)))
+        self.assertNotIn('application_id', detected)
         self.assertEqual(DefenseSchedule.objects.filter(application=venue_app).count(), 0)
 
         # Back-to-back intervals at the same venue are allowed.
@@ -383,7 +390,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertEqual(response.status_code, 200, _body(response))
         payload = _body(response)
         self.assertEqual(payload['scheduling_status'], 'rescheduled')
-        self.assertEqual(payload['scheduling_status_label'], 'Rescheduled')
+        self.assertEqual(payload['scheduling_status_label'], 'Provisional reschedule')
         self.assertEqual(payload['revision_number'], 2)
         self.assertEqual(payload['reschedule_reason'], 'Panel requested a new schedule.')
         self.assertEqual(payload['date'], '2026-12-21')
@@ -423,15 +430,8 @@ class DefenseSchedulingTests(WorkflowTestBase):
         ))
         self.assertEqual(len(schedule_response['history']), 2)
 
-        recipients = set(
-            Notification.objects.filter(title='Defense schedule rescheduled')
-            .values_list('recipient__email', flat=True)
-        )
-        for email in (
-            self.student.email, self.p2.user.email, self.p3.user.email,
-            self.p4.user.email, self.p5.user.email, self.head.email, self.dean.email,
-        ):
-            self.assertIn(email, recipients)
+        self.assertFalse(payload['published'])
+        self.assertFalse(Notification.objects.filter(title__startswith='Defense schedule').exists())
 
     def test_reschedule_conflict_is_atomic_and_reports_venue_or_person(self):
         app = self.ready_app('Reschedule Conflict Research')
@@ -561,9 +561,16 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertEqual(resched.status_code, 200, _body(resched))
 
         sid = _body(resched)['schedule_id']
+        self.assertFalse(_body(resched)['published'])
+        self.assertEqual(_body(self.client.get('/api/panel/schedule/')), [])
         self.assertEqual(self.client.get(f'/api/applications/{app.pk}/form/').status_code, 409)
+        self.client.force_authenticate(self.student)
+        self.assertEqual(self.client.post(f'/api/schedules/{sid}/confirm/', {'authorize_reissue': True}).status_code, 403)
         self.client.force_authenticate(self.dean)
         self.assertEqual(self.client.post(f'/api/schedules/{sid}/confirm/', {'authorize_reissue': True}).status_code, 200)
+        self.assertEqual(self.client.post(f'/api/schedules/{sid}/confirm/', {'authorize_reissue': True}).status_code, 403)
+        self.client.force_authenticate(self.p2.user)
+        self.assertEqual([row['schedule_id'] for row in _body(self.client.get('/api/panel/schedule/'))], [sid])
         path2, count2 = render_signed_form(app)
         self.assertNotEqual(path1, path2)
         self.assertTrue(Path(path1).exists())
@@ -580,24 +587,91 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertIn('2026-12-20 09:00-10:00', old_text)
         self.assertNotIn('REVISED DEFENSE SCHEDULE', old_text)
 
-    def test_application_preview_templates_render_schedule_for_all_stages(self):
-        for stage in ('concept', 'proposal', 'final'):
-            title = f'Preview Schedule {stage.title()}'
-            app = self.make_app(stage, title=title, status='draft', adviser=self.p1,
-                                pre_endorsed=False)
-            DefenseSchedule.objects.create(
-                application=app, stage=stage, attempt=app.current_attempt,
-                defense_date='2026-12-28', start_time='14:00', end_time='15:30',
-                venue_or_link=f'{stage.title()} Hall', status='confirmed',
-                is_active=True, created_by=self.p1.user,
-                confirmed_by=self.p1.user, confirmed_at=timezone.now(),
-            )
-            path, filename, content_type, saved = render_application_preview(
-                self.student, {}, stage, application_id=app.applicationID,
-            )
-            content = Path(path).read_bytes()
-            text = pdf_text(content)
-            self.assertIn('2026-12-28 14:00-15:30', text, f'{stage} schedule missing')
-            self.assertIn(f'{stage.title()} Hall', text, f'{stage} venue missing')
-            self.assertNotIn('{{datetime_defense}}', text)
-            self.assertNotIn('{{place_defense}}', text)
+    def assert_locked(self, app):
+        self.client.force_authenticate(self.student)
+        base = f'/api/applications/{app.pk}/'
+        detail = _body(self.client.get(base))
+        self.assertFalse(detail['signed_form_ready'] or detail['pdf_file'] or detail['form_url'])
+        self.assertFalse(detail['schedule'] and detail['schedule']['published'])
+        mine = _body(self.client.get(f'/api/applications/?stage={app.defense_type}'))[0]
+        self.assertFalse(mine['schedule'] or mine['datetime_defense'] or mine['form_data']['place_defense'])
+        self.assertEqual(self.client.get(base+'form/').status_code, 409)
+        review = f'/api/review-document/application/{app.pk}/{app.current_attempt}/'
+        self.assertEqual(self.client.get(review+'?preview=1').status_code, 409)
+        prefix = '' if app.defense_type == 'concept' else app.defense_type + '-'
+        response = self.client.post(f'/api/{prefix}application-docx/', {'application_id': app.pk})
+        self.assertIn(response.status_code, (400, 409))
+        self.client.force_authenticate(app.adviser.user)
+        self.assertFalse(any(r['application_id'] == app.pk for r in _body(self.client.get('/api/panel/schedule/'))))
+
+    def test_publication_chain_and_direct_urls_all_stages(self):
+        self._give_signature(self.dean)
+        for day, stage in enumerate(('concept', 'proposal', 'final'), 21):
+            app = self.ready_app(f'Publication {stage}', stage)
+            self.assert_locked(app)
+            self.assertEqual(self.endorse(app, date=f'2030-12-{day}').status_code, 200)
+            self.assert_locked(app)
+            for assignment in app.panel_assignments.exclude(position='adviser'):
+                record_panel_decision(app, assignment.panelist.user, 'approved',
+                    file_obj=SimpleUploadedFile('vote.png', _png(), content_type='image/png'))
+                self.assert_locked(app)
+            department_head_recommend_application(app, self.head)
+            self.assert_locked(app)
+            dean_final_approve_application(app, self.dean)
+            review = f'/api/review-document/application/{app.pk}/1/'
+            self.client.force_authenticate(self.outsider.user)
+            for url in (review, f'/api/applications/{app.pk}/form/'):
+                self.assertEqual(self.client.get(url).status_code, 403)
+            prefix = '' if stage == 'concept' else stage + '-'
+            self.assertEqual(self.client.post(f'/api/{prefix}application-docx/', {'application_id': app.pk}).status_code, 403)
+            self.client.force_authenticate(self.student)
+            response = self.client.get(review)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response['Cache-Control'], 'no-store')
+            text = pdf_text(b''.join(response.streaming_content))
+            self.assertIn(f'2030-12-{day} 09:00-10:00', text)
+            self.assertIn('Room 101', text)
+            self.assertNotIn('UNSIGNED', text)
+            for actor, scope in ((self.student, 'mine'), (self.head, 'department'), (self.dean, 'all')):
+                self.client.force_authenticate(actor)
+                rows = _body(self.client.get(f'/api/applications/?scope={scope}&stage={stage}'))
+                self.assertTrue(rows[0]['schedule']['published'] and rows[0]['signed_form_ready'])
+            for actor in (self.p1.user, self.p2.user, self.p3.user, self.p4.user, self.p5.user):
+                self.client.force_authenticate(actor)
+                rows = _body(self.client.get('/api/panel/schedule/'))
+                self.assertEqual(sum(r['application_id'] == app.pk and r['published'] for r in rows), 1)
+            for action in ('adviser_endorsed', 'dh_recommended', 'dean_approved'):
+                rec = app.approval_records.get(action=action)
+                app.approval_records.filter(pk=rec.pk).update(signature='')
+                self.assert_locked(app)
+                rec.save(update_fields=['signature'])
+            vote = app.panel_approvals.first()
+            vote.signature = ''
+            vote.save(update_fields=['signature'])
+            self.assert_locked(app)
+
+    def test_return_and_revision_revoke_schedule_preserving_snapshots(self):
+        app = self.ready_app('Returned defense')
+        self.assertEqual(self.endorse(app).status_code, 200)
+        self.panel_approve_all(app)
+        department_head_recommend_application(app, self.head)
+        dean_final_approve_application(app, self.dean, approved=False, comments='Revise')
+        self.assertFalse(app.adviser_endorsed_at or app.panel_review_completed_at or app.dh_recommended_at)
+        self.assertFalse(app.schedules.filter(is_active=True).exists())
+        self.assert_locked(app)
+        self.client.force_authenticate(self.student)
+        base = f'/api/applications/{app.pk}/'
+        self.assertEqual(self.client.post(base+'revise/').status_code, 200)
+        app.refresh_from_db()
+        self.assertEqual(app.current_attempt, 2)
+        self.assertTrue(app.approval_records.get(attempt=1, action='adviser_endorsed').signature)
+        self.assertFalse(app.approval_records.filter(attempt=2).exists())
+        self.assertEqual(self.client.get(f'/api/review-document/application/{app.pk}/1/').status_code, 404)
+        self.assert_locked(app)
+        self.client.force_authenticate(self.student)
+        self.assertEqual(self.client.post(base+'submit/').status_code, 200)
+        self.assertEqual(self.endorse(app, attempt=1).status_code, 409)
+        self.assertEqual(self.endorse(app, attempt=2, date='').status_code, 400)
+        self.assertEqual(self.endorse(app, attempt=2, date='2031-03-04').status_code, 200)
+        self.assert_locked(app)
+        self.assertFalse(app.panel_approvals.filter(attempt=2, status='approved').exists())

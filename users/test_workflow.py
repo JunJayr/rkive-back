@@ -1350,10 +1350,7 @@ class ScheduleConflictTests(WorkflowTestBase):
 
         self.client.force_authenticate(user=self.p1.user)
         schedules = _body(self.client.get('/api/panel/schedule/'))
-        confirmed = [s for s in schedules if s['status'] == 'confirmed']
-        self.assertEqual({s['stage'] for s in confirmed}, {'concept', 'final'})
-        self.assertEqual(len(confirmed), 2)
-        self.assertTrue(all(s['venue_or_link'] == 'Room 101' for s in confirmed))
+        self.assertEqual(schedules, [])  # Reservations block conflicts before publication.
 
 
 class LegacyCompatibilityTests(WorkflowTestBase):

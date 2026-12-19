@@ -34,7 +34,7 @@ from .workflow_services import (
     can_view_application, convert_defense_pdf, revision_needs_authorization, dean_covers, dean_final_approve_application,
     department_head_recommend_application, department_head_review_nomination,
     find_schedule_conflicts, current_attempt_active_schedule, current_attempt_schedules,
-    reschedule_schedule, validate_schedule_fields, _can_act_as_adviser_for_app,
+    reschedule_schedule, validate_schedule_fields, _can_act_as_adviser_for_app, publish_schedule,
     approved_stages, is_department_head, is_group_member, is_nomination_adviser,
     latest_nomination, defense_prefill,
     nomination_blockers, nomination_for_application, nomination_roster,
@@ -172,6 +172,7 @@ class ApplicationListCreateView(APIView):
         else:
             ids = [a.applicationID for a in qs if can_view_application(user, a)]
             qs = qs.filter(applicationID__in=ids)
+        approval_queue = scope in ('endorsements', 'department', 'all') and not is_admin(user)
         if 'page' in request.GET:
             # Additive server-side pagination (only when requested, so
             # existing list-shaped clients are unaffected).
@@ -185,11 +186,11 @@ class ApplicationListCreateView(APIView):
             page = min(page, total_pages)
             start = (page - 1) * page_size
             return Response({
-                'results': [serialize_application(a, user, include_history=False) for a in qs[start:start + page_size]],
+                'results': [serialize_application(a, user, include_history=False, approval_queue=approval_queue) for a in qs[start:start + page_size]],
                 'count': total, 'page': page, 'page_size': page_size,
                 'total_pages': total_pages,
             })
-        rows = [serialize_application(a, user, include_history=False) for a in qs]
+        rows = [serialize_application(a, user, include_history=False, approval_queue=approval_queue) for a in qs]
         if scope == 'endorsements':
             by_id = {row['application_id']: row for row in rows}
             for app in qs:
@@ -1205,17 +1206,7 @@ class ReviewDocumentView(APIView):
             allowed = _nomination_visible(request.user, item)
             document = item.pdf_file or item.docx_file
         elif kind == 'application':
-            item = get_object_or_404(ApplicationDefense, pk=pk)
-            allowed = can_view_application(request.user, item)
-            document = item.pdf_file
-            if allowed and item.current_attempt == attempt and current_attempt_schedules(item, False).filter(status='confirmed').exists():
-                try:
-                    path, _ = render_signed_form(item, unsigned=True)
-                    response = FileResponse(open(convert_defense_pdf(path), 'rb'), content_type='application/pdf')
-                    response['Cache-Control'] = 'no-store'
-                    return response
-                except WorkflowError as exc:
-                    return _workflow_error_response(exc, request)
+            return ApplicationFormView().get(request, pk, attempt=attempt)
         else:
             raise Http404
         if not allowed or item.current_attempt != attempt or not document:
@@ -1381,8 +1372,10 @@ class ApprovalRecordSignatureView(APIView):
 class ApplicationFormView(APIView):
     permission_classes = [IsAuthenticated]
 
-    def get(self, request, application_id):
+    def get(self, request, application_id, attempt=None):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
+        if attempt is not None and app.current_attempt != attempt:
+            raise Http404
         if not can_view_application(request.user, app):
             return _error('You do not have access to this signed form.', 403)
         schedule = current_attempt_active_schedule(app)
@@ -1395,7 +1388,8 @@ class ApplicationFormView(APIView):
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         app.refresh_from_db()
-        if not schedule or schedule != current_attempt_active_schedule(app) or not signed_download_gate(app)[0]:
+        if (not schedule or schedule != current_attempt_active_schedule(app)
+                or not can_view_application(request.user, app) or not signed_download_gate(app)[0]):
             return _error('The defense changed during PDF export. Refresh and try again.', 409)
         if not log_audit(request.user, 'schedule.pdf_issued', target=schedule,
                          metadata={'file': os.path.basename(path), 'application_id': app.pk}):
@@ -1473,8 +1467,9 @@ class ApplicationRescheduleView(APIView):
 class ScheduleConfirmView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, schedule_id):
-        schedule = get_object_or_404(DefenseSchedule, pk=schedule_id, is_active=True)
+        schedule = get_object_or_404(DefenseSchedule.objects.select_for_update(), pk=schedule_id, is_active=True)
         app = schedule.application
         if (str(request.data.get('authorize_reissue')).lower() != 'true' or not dean_covers(request.user, app.department)
                 or app.dean_approved_by_id != request.user.pk or app.status != 'approved'
@@ -1483,6 +1478,11 @@ class ScheduleConfirmView(APIView):
             return _error('Only the approving Dean may authorize a revised signed PDF.', 403)
         if not log_audit(request.user, 'schedule.reissue_authorized', target=schedule):
             return _error('Authorization could not be recorded.', 409)
+        try:
+            publish_schedule(app)
+        except WorkflowError as exc:
+            transaction.set_rollback(True)
+            return _workflow_error_response(exc, request)
         return Response(serialize_schedule(schedule))
 
 

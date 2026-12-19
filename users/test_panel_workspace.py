@@ -138,7 +138,7 @@ class PanelWorkspaceTests(TestCase):
         self.assertEqual([r['application_id'] for r in data['results']], [self.app1.applicationID])
         self.assertEqual(data['results'][0]['my_role'], 'adviser')
         self.assertEqual(data['results'][0]['student']['student_number'], '2024-001')
-        self.assertEqual(data['results'][0]['next_defense']['venue_or_link'], 'AVR 1')
+        self.assertIsNone(data['results'][0]['next_defense'])
 
         self.auth(self.p1_user)
         data = self.students()
@@ -191,7 +191,7 @@ class PanelWorkspaceTests(TestCase):
         stats = data['stats']
         self.assertEqual(stats['active_research_groups'], 2)
         self.assertEqual(stats['total_students'], 2)
-        self.assertEqual(stats['students_with_upcoming_defenses'], 2)
+        self.assertEqual(stats['students_with_upcoming_defenses'], 0)
         self.assertEqual(stats['completed_defenses'], 0)
 
     def test_student_detail_authorization_and_sections(self):
@@ -204,7 +204,8 @@ class PanelWorkspaceTests(TestCase):
         self.assertEqual(data['research']['research_title'], 'Alpha Study')
         self.assertEqual(len(data['proponents']), 2)
         self.assertEqual(data['my_role'], 'adviser')
-        self.assertEqual(len(data['schedules']), 1)
+        self.assertEqual(data['schedules'], [])
+        self.assertFalse(data['application']['schedule']['published'])
         self.assertIn('approvals', data['application'])
 
         self.auth(self.p1_user)
@@ -250,7 +251,7 @@ class PanelWorkspaceTests(TestCase):
         pending = body(res)
         # app1 already decided by p1; app2 awaiting p1's decision.
         self.assertEqual([r['application_id'] for r in pending['results']], [self.app2.applicationID])
-        self.assertIsNotNone(pending['results'][0]['next_defense'])
+        self.assertIsNone(pending['results'][0]['next_defense'])
 
         res = self.client.get('/api/panel/evaluations/?tab=completed')
         completed = body(res)
@@ -267,18 +268,11 @@ class PanelWorkspaceTests(TestCase):
     # -- schedules -------------------------------------------------------------------
     def test_schedule_filters(self):
         self.auth(self.p1_user)
-        res = self.client.get('/api/panel/schedule/')
-        self.assertEqual(res.status_code, 200, body(res))
-        self.assertEqual(len(body(res)), 2)
-        res = self.client.get('/api/panel/schedule/?status=confirmed')
-        self.assertEqual(len(body(res)), 1)
-        self.assertEqual(body(res)[0]['application_id'], self.app1.applicationID)
-        res = self.client.get('/api/panel/schedule/?q=beta')
-        self.assertEqual(len(body(res)), 1)
-        res = self.client.get(f'/api/panel/schedule/?from={self.sched1.defense_date.isoformat()}')
-        self.assertEqual(len(body(res)), 1)
-        res = self.client.get(f'/api/panel/schedule/?to={(self.sched2.defense_date).isoformat()}')
-        self.assertEqual(len(body(res)), 1)
+        for query in ('', 'status=confirmed', 'q=beta', f'from={self.sched1.defense_date}',
+                      f'to={self.sched2.defense_date}'):
+            res = self.client.get('/api/panel/schedule/?' + query)
+            self.assertEqual(res.status_code, 200, body(res))
+            self.assertEqual(body(res), [])
 
     # -- notifications -----------------------------------------------------------------
     def test_notifications_pagination_and_read_all(self):
