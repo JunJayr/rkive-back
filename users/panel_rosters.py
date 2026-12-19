@@ -153,7 +153,9 @@ def update_roster(actor, data):
     # Save references to old documents, never overwrite or remove stored files.
     # Reset unfinished defenses before opening the next nomination attempt.
     drafts = list(nom.defenses.select_for_update().exclude(status='approved'))
+    bump_nomination = nom.status != 'draft'
     for app in drafts:
+        was_draft = app.status == 'draft'
         log_audit(actor, 'application.roster_changed', target=app, summary='Panel roster updated.',
                   metadata={'attempt': app.current_attempt, 'reason': reason, 'status': app.status,
                             'roster': app.faculty_roster, 'pdf': app.pdf_file.name,
@@ -170,8 +172,17 @@ def update_roster(actor, data):
         app.pdf_file = ''
         app.faculty_roster = roster
         sync_legacy_roster_fields(app, roster)
+        if not bump_nomination and not was_draft:
+            # A returned/sent defense loses its stale decisions even when the
+            # nomination itself is still a draft and keeps its attempt.
+            app.current_attempt += 1
+            app.panel_locked = False
+            app.adviser_endorsed_at = app.adviser_endorsed_by = None
+            app.panel_review_completed_at = app.dh_recommended_at = app.dh_recommended_by = None
+            app.approved_at = app.dean_approved_at = app.dean_approved_by = None
+            app.final_approval_signature = None
         app.save()
-    if nom.status != 'draft':
+    if bump_nomination:
         _start_nomination_attempt(nom, actor)
     nom.faculty_roster = roster
     nom.form_data = {**(nom.form_data or {}), 'faculty_roster': roster}

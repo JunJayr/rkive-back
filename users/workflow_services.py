@@ -4514,17 +4514,9 @@ def _can_act_as_adviser_for_app(user, app):
     if get_account_type(user) == 'admin':
         return False
     faculty = get_faculty_profile(user)
-    if not faculty:
-        return False
-    nom = getattr(app, 'nomination', None) if app.nomination_id else None
-    import sys
-    print('DEBUG', app.pk, app.nomination_id, getattr(nom, 'adviser_id', None), app.adviser_id, faculty.facultyID, file=sys.stderr)
-    # The group's current roster adviser is authoritative after a transfer;
-    # a historical snapshot on a completed defense grants no authority.
-    if nom and nom.adviser_id:
-        return nom.adviser_id == faculty.facultyID
     if app.adviser_id:
-        return app.adviser_id == faculty.facultyID
+        return bool(faculty and app.adviser_id == faculty.facultyID)
+    nom = getattr(app, 'nomination', None) if app.nomination_id else None
     return bool(nom and is_nomination_adviser(user, nom))
 
 
