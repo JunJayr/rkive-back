@@ -1,21 +1,18 @@
-# Security cleanup notes
+# Security notes
 
-Credentials were committed before environment-based configuration. No values are
-recorded here; rotate anything listed below. The committed database copies and
-user-uploaded signature files must also be treated as exposed.
+## Reporting
 
-## Credentials to rotate
+Report suspected vulnerabilities or exposed secrets privately to the maintainers. Do not post credentials, personal data, signatures, or database contents in public issues, discussions, or pull requests.
 
-- `DJANGO_SECRET_KEY` (Django signing secret)
-- `EMAIL_HOST_PASSWORD` (SMTP account password)
-- `EMAIL_HOST_USER` / `DEFAULT_FROM_EMAIL` (SMTP account identity, review and rotate if reusable)
+## Repository hygiene
 
-## Exposed artifacts to review
+- Never commit `.env` files, SQLite databases or backups, or uploaded signatures and academic documents.
+- If credentials or private files are exposed, rotate `DJANGO_SECRET_KEY`, SMTP credentials, and any other affected secrets. Treat exposed database copies and uploaded signatures as compromised.
+- Removing a file from the latest commit does not remove it from Git history. Purging history requires maintainer approval.
 
-- `db.sqlite3`
-- `db.sqlite3.bak-20261215-020026`
-- `media/profile_signatures/user_16_dafb1f4b8fb3.png`
-- `media/profile_signatures/user_1_6ea737fa58e1.png`
-- `media/profile_signatures/user_3_8a8a22f0cf13.png`
+## Deployment
 
-These remain locally unchanged but were removed from Git tracking.
+- Set `DJANGO_DEBUG=False`, a unique `DJANGO_SECRET_KEY`, explicit `ALLOWED_HOSTS`, trusted frontend and CSRF origins, and SMTP credentials in production.
+- Serve uploaded signatures and documents through permission-checked API endpoints. Do not expose the `media/` directory through a public static or web-server mapping.
+- Use HTTPS and preferably host the frontend and API on the same site so browser cookie restrictions do not block sign-in.
+- Keep backups of private media and generated documents on private storage.

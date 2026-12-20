@@ -1,20 +1,28 @@
 # RKIVE API
 
-Django REST API for RKIVE, a research defense management system. It handles applicant registration, panel nominations, concept/proposal/final defense workflows, e-signature consent and snapshots, defense scheduling, audit records, and signed document generation.
+Django REST API for RKIVE, a research defense management and repository system for academic institutions. It powers the Next.js client with role-based workflows for applicants, students, advisers, panelists, Department Heads, Deans, and administrators.
 
-## Tech Stack
+## Key capabilities
 
-- Django 5.1 and Django REST Framework
-- SimpleJWT and Djoser authentication (email login)
-- SQLite by default
+- Student and panel applicant registration with adviser and Department Head review
+- Panel nomination, assignment, and invitation responses
+- Concept, proposal, and final defense workflows with review decisions, revisions, and scheduling
+- E-signature capture, consent, and signed document generation
+- Research repository submissions, review, search, bookmarks, and downloads
+- Notifications and audit logging
+
+## Tech stack
+
+- Django 5.1, Django REST Framework, SimpleJWT, and Djoser (email sign-in)
+- SQLite
 - python-docx, docxtpl, PyMuPDF, and Pillow for documents and signatures
-- PDF export through LibreOffice (`soffice`) or Microsoft Word via COM
+- LibreOffice (`soffice`) or Microsoft Word via COM for PDF export
 
-## Prerequisites
+## Requirements
 
 - Python 3.12
-- LibreOffice on `PATH` or Microsoft Word on Windows (only for signed PDF export)
-- Windows for full dependency support: `pywin32` is Windows-only. On Linux/macOS, omit it from `requirements.txt` and install LibreOffice for PDF export.
+- LibreOffice on `PATH` or Microsoft Word on Windows for signed PDF export
+- Windows for Microsoft Word export. On Linux or macOS, remove the Windows-only `pywin32` requirement from `requirements.txt` and use LibreOffice for PDF export.
 
 ## Setup
 
@@ -34,7 +42,7 @@ Activate the virtual environment:
 source venv/bin/activate
 ```
 
-Install dependencies and create the local environment file:
+Install dependencies:
 
 ```bash
 pip install -r requirements.txt
@@ -61,90 +69,40 @@ python manage.py migrate
 python manage.py createsuperuser
 ```
 
-## Running Locally
+## Run
 
 ```bash
 python manage.py runserver
 ```
 
-- API base URL: `http://localhost:8000/api/`
-- Admin site: `http://localhost:8000/admin/`
+- API: `http://localhost:8000/api/`
+- Admin: `http://localhost:8000/admin/`
+- The frontend expects `NEXT_PUBLIC_HOST=http://localhost:8000` in its `.env.local`.
 
-The frontend expects `NEXT_PUBLIC_HOST=http://localhost:8000` in `rkive_front/.env.local`.
+## Configuration
 
-## Environment Variables
+The sample `.env` enables debug mode and prints activation and password-reset emails to the terminal.
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `DJANGO_SECRET_KEY` | Production | Django signing key. Debug mode falls back to an insecure key. |
-| `DJANGO_DEBUG` | No | Enables debug mode. Defaults to `False`. |
-| `ALLOWED_HOSTS` | Production | Comma-separated hostnames. Defaults to `127.0.0.1,localhost` in debug mode. |
-| `CORS_ALLOWED_ORIGINS` | No | Allowed frontend origins. Defaults to localhost in debug mode and `https://<RKIVE_FRONTEND_DOMAIN>` otherwise. |
-| `CSRF_TRUSTED_ORIGINS` | No | Trusted origins for unsafe requests. Defaults to the CORS list. |
-| `RKIVE_FRONTEND_DOMAIN` | No | Frontend host used in email links. Defaults to `localhost:3000`. |
-| `DB_NAME` | No | SQLite database path. Defaults to `db.sqlite3`. |
-| `EMAIL_BACKEND` | No | Django email backend. Defaults to SMTP. |
-| `DEFAULT_FROM_EMAIL` | No | Sender address. |
-| `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USE_TLS` | No | SMTP connection settings. |
-| `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` | Production | SMTP credentials required when using the SMTP backend outside debug mode. |
-| `DEAN_DEPARTMENTS` | No | JSON map restricting Deans to listed departments, e.g. `{"dean@example.edu": ["BSIT"]}`. |
-| `CORS_ALLOW_CREDENTIALS` | No | Allows credentialed cross-origin requests. Defaults to `True`. |
+For production, set `DJANGO_DEBUG=False`, a unique `DJANGO_SECRET_KEY`, `ALLOWED_HOSTS`, the frontend origin variables, and SMTP credentials (`EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`). Optional settings and their defaults are defined in `rkive/settings.py`.
 
-With `DJANGO_DEBUG=True`, use the console email backend so activation and password-reset links print to the terminal.
+## Signed documents
 
-## Tests
+Built-in Word templates live in `rkive/templates/word_templates/`. Active templates uploaded through the admin override them. PDF export uses `soffice` when available, otherwise Microsoft Word on Windows, and fails if neither is available.
+
+## Checks
 
 ```bash
 python manage.py test users --noinput
 ```
 
-Run specific modules:
+Run a single module by appending its dotted path, for example:
 
 ```bash
-python manage.py test users.test_workflow users.test_rbac_multi_role --noinput
+python manage.py test users.test_workflow --noinput
 ```
 
-The suite covers workflow services and API views, RBAC, review queues, panel rosters, defense scheduling, reassignments, profile signatures, and integration flows.
+## Documentation
 
-## Management Commands
-
-Reconcile legacy admin-created Panel accounts with Panel registrations:
-
-```bash
-python manage.py reconcile_panel_registrations          # dry run
-python manage.py reconcile_panel_registrations --apply  # provision
-```
-
-Other commands are available under `python manage.py help`.
-
-## Project Structure
-
-```text
-rkive_api/
-├── manage.py
-├── requirements.txt
-├── rkive/
-│   ├── settings.py
-│   ├── urls.py
-│   └── templates/word_templates/   # built-in Word templates
-├── users/
-│   ├── models.py                   # accounts, workflows, schedules, signatures
-│   ├── workflow_services.py        # workflow rules and signed document generation
-│   ├── workflow_views.py           # primary workflow API endpoints
-│   ├── views.py                    # supporting API endpoints
-│   ├── academic_admin_views.py     # academic admin and endorsement endpoints
-│   ├── pending_registration_views.py
-│   ├── authentication.py           # cookie JWT authentication
-│   ├── rbac.py, permissions.py
-│   ├── management/commands/
-│   └── test_*.py
-├── media/                          # runtime uploads; only official templates are tracked
-└── static/
-```
-
-Active templates uploaded through the admin override the built-in files in `rkive/templates/word_templates/`.
-
-## Additional Documentation
-
+- [Frontend repository](https://github.com/JunJayr/rkive-front)
 - [Defense scheduling](DEFENSE_SCHEDULING.md)
 - [Security notes](SECURITY_NOTES.md)
