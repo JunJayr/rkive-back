@@ -100,8 +100,10 @@ class PanelRosterTests(WorkflowTestBase):
             self.assertIn(title, printed)
             for entry in nom.faculty_roster:
                 self.assertIn(entry['name'], printed)
-            lines = [pdf[0].search_for(p['name'])[0].y0 for p in nom.proponents]
-            self.assertTrue(all(b > a for a, b in zip(lines, lines[1:])))
+            names = ', '.join(p['name'] for p in nom.proponents)
+            self.assertIn(f'Research Proponents: {names} Lead Researcher:', printed)
+            self.assertAlmostEqual(pdf[0].search_for('Name and Signature of Department Chair')[0].x0,
+                                   pdf[0].search_for('Approved:')[0].x0, delta=5)
             self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf), 5)
 
     def test_permissions_registration_only_group_and_transfer(self):

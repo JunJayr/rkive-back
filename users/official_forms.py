@@ -4,7 +4,7 @@ from io import BytesIO
 
 from docx import Document
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_LEADER, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
@@ -115,7 +115,7 @@ def _faculty_rows(rows, members, *, panel=False):
         clone = deepcopy(rows[-1]._tr)
         rows[-1]._tr.addnext(clone)
         rows.append(_Row(clone, rows[-1]._parent))
-    height = 170 // len(rows) if panel else 150 // len(rows)
+    height = 130 // len(rows) if panel else 150 // len(rows)
     for i, (row, (_, name, snapshot)) in enumerate(zip(rows, members), 1):
         cells = list(dict.fromkeys(row.cells))
         if panel:
@@ -225,27 +225,30 @@ def _defense(table, members, head, dean):
 
 def _nomination(table, members, head, proponents, lead):
     rows = list(table.rows)
+    for run in rows[2].cells[-1].paragraphs[0].runs:
+        run.font.size = Pt(11)
     fields = rows[3].cells[0].paragraphs
-    for i in (1, 3):
-        fields[i].paragraph_format.line_spacing = Pt(5)
-    for i in (4, 11):
-        rows[i].cells[0].paragraphs[0].paragraph_format.line_spacing = Pt(6)
-    paragraph(fields[4], 'Nominated Faculty Members:', panel=True, center=False)
-    for p, label, names in ((fields[0], 'Research Proponents:', proponents),
-                            (fields[2], 'Lead Researcher:', [lead])):
-        paragraph(p, label + '\t' + '\n'.join(names), panel=True, center=False)
+    names = ', '.join(name for field in proponents for name in field.splitlines() if name)
+    for p, label, value, offset in ((fields[0], 'Research Proponents:', names, 139),
+                                    (fields[2], 'Lead Researcher:', lead, 132)):
+        paragraph(p, label + '\t' + value, panel=True, center=False)
         fmt = p.paragraph_format
-        fmt.left_indent = Pt(144)
-        fmt.first_line_indent = Pt(-144)
         fmt.tab_stops.clear_all()
-        fmt.tab_stops.add_tab_stop(Pt(144))
+        fmt.tab_stops.add_tab_stop(Pt(offset))
+    paragraph(fields[4], 'Nominated Faculty Members:\t', panel=True, center=False)
+    stops = fields[4].paragraph_format.tab_stops
+    stops.clear_all()
+    stops.add_tab_stop(Pt(420), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.LINES)
     _faculty_rows(rows[6:11], members, panel=True)
     approval = rows[-1].cells[0].paragraphs
-    for i in (0, 3, 5, 9, 10):
-        approval[i]._p.getparent().remove(approval[i]._p)
-    picture(approval[6], head[1], 205, 40)
+    # Keep the sign-off over the original left-hand designation, reserving
+    # the template's blank signature space for the recorded ink.
+    approval[5].paragraph_format.line_spacing = Pt(2)
+    picture(approval[6], head[1], 205, 34)
     paragraph(approval[7], head[0], bold=True, panel=True)
     approval[8].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for p in approval[6:9]:
+        p.paragraph_format.right_indent = Pt(168)
 
 
 def layout(document, members, head, dean=None, *, proponents=(), lead=''):
