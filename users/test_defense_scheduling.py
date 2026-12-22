@@ -564,6 +564,15 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertEqual(final_detail['schedule']['attempt'], final.current_attempt)
 
     # -- documents / PDFs ----------------------------------------------------
+    def test_official_defense_time_format(self):
+        from datetime import date, time
+        from .workflow_services import _official_defense_datetime
+        for start, expected in ((time(12), '12NN'), (time(0), '12AM'), (time(9, 5), '9:05AM'),
+                                (time(12, 30), '12:30PM'), (time(14, 25), '2:25PM')):
+            with self.subTest(start=start):
+                self.assertEqual(_official_defense_datetime(date(2024, 11, 20), start),
+                                 f'NOVEMBER 20, 2024 @ {expected}')
+
     def test_official_documents_use_authoritative_schedule_and_mark_revisions(self):
         app = self.ready_app('Schedule Document Research')
         self.assertEqual(self.endorse(app).status_code, 200)
@@ -577,7 +586,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertEqual(form.status_code, 200)
         text = pdf_text(b''.join(form.streaming_content))
         form.close()
-        self.assertIn('2026-12-20 09:00-10:00', text)
+        self.assertIn('DECEMBER 20, 2026 @ 9AM', text)
         self.assertIn('Room 101', text)
         self.assertNotIn('{{datetime_defense}}', text)
         self.assertNotIn('{{place_defense}}', text)
@@ -614,13 +623,13 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertGreaterEqual(count2, 3)
         text2 = _docx_text(Path(path2).read_bytes())
         self.assertIn('REVISED DEFENSE SCHEDULE', text2)
-        self.assertIn('2026-12-23 13:00-14:30', text2)
+        self.assertIn('DECEMBER 23, 2026 @ 1PM', text2)
         self.assertIn('Room 505', text2)
         self.assertIn('Venue double booking resolved.', text2)
 
         # Historical file content is untouched and still shows the old schedule.
         old_text = _docx_text(bytes1)
-        self.assertIn('2026-12-20 09:00-10:00', old_text)
+        self.assertIn('DECEMBER 20, 2026 @ 9AM', old_text)
         self.assertNotIn('REVISED DEFENSE SCHEDULE', old_text)
 
     def assert_locked(self, app):
@@ -700,7 +709,7 @@ class DefenseSchedulingTests(WorkflowTestBase):
                 self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf),
                                         app.panel_assignments.exclude(position='adviser').count() + 3)
             text = pdf_text(content)
-            self.assertIn(f'2030-12-{day} 09:00-10:00', text)
+            self.assertIn(f'DECEMBER {day}, 2030 @ 9AM', text)
             self.assertIn('Room 101', text)
             self.assertNotIn('UNSIGNED', text)
             for actor, scope in ((self.student, 'mine'), (self.head, 'department'), (self.dean, 'all')):

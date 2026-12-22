@@ -5907,12 +5907,23 @@ def _official_signers(document, app):
     return len(roster) - 1
 
 
+def _official_defense_datetime(day, start):
+    """Display the confirmed start time in the institutional form's notation."""
+    if start.hour == 12 and not start.minute:
+        clock = '12NN'
+    else:
+        minutes = f':{start.minute:02d}' if start.minute else ''
+        period = 'AM' if start.hour < 12 else 'PM'
+        clock = f'{start.hour % 12 or 12}{minutes}{period}'
+    return f'{day.strftime("%B").upper()} {day.day}, {day.year} @ {clock}'
+
+
 def _authoritative_schedule_text(app):
     """Return (datetime_text, venue_text, schedule) for document rendering."""
     schedule = current_attempt_active_schedule(app)
     if schedule and schedule.status == 'confirmed':
         return (
-            _format_schedule_datetime(schedule),
+            _official_defense_datetime(schedule.defense_date, schedule.start_time),
             schedule.venue_or_link or '',
             schedule,
         )
