@@ -695,7 +695,6 @@ class PanelDocxView(APIView):
 
         payload = dict(request.data or {})
         nomination_id = payload.pop('nomination_id', None)
-        submit = bool(payload.pop('submit', False))
         nomination = None
         if nomination_id:
             nomination = PanelApplication.objects.filter(panelID=nomination_id).first()
@@ -719,7 +718,7 @@ class PanelDocxView(APIView):
         pdf_file_path = None
         try:
             docx_file_path, docx_filename, nomination = render_panel_nomination_docx(
-                request.user, payload, nomination=nomination, submit=submit,
+                request.user, payload, nomination=nomination,
             )
             pdf_filename = docx_filename.replace('.docx', '.pdf')
             pdf_file_path = os.path.join(

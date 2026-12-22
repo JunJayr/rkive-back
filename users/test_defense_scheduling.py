@@ -640,6 +640,17 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.client.force_authenticate(app.adviser.user)
         self.assertFalse(any(r['application_id'] == app.pk for r in _body(self.client.get('/api/panel/schedule/'))))
 
+    def test_signed_template_must_match_stage_and_form(self):
+        from django.conf import settings
+        from .official_forms import matches_defense
+        from .workflow_services import BUILTIN_TEMPLATES, TEMPLATE_CODES
+        directory = Path(settings.BASE_DIR) / 'rkive/templates/word_templates'
+        for stage, code in TEMPLATE_CODES.items():
+            with self.subTest(stage=stage):
+                self.assertFalse(matches_defense(directory / 'template_panel.docx', stage))
+                for other, filename in BUILTIN_TEMPLATES.items():
+                    self.assertEqual(matches_defense(directory / filename, stage), code == other)
+
     def test_publication_chain_and_direct_urls_all_stages(self):
         self._give_signature(self.dean)
         for day, stage in enumerate(('concept', 'proposal', 'final'), 21):

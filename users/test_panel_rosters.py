@@ -81,14 +81,16 @@ class PanelRosterTests(WorkflowTestBase):
         department_head_review_nomination(nom, self.head, 'approved', signature_consent=True)
         path, _, _ = render_panel_nomination_docx(self.student, {}, nom)
         table = Document(path).tables[0]
-        for index in range(6, 10):
-            self.assertTrue(table.rows[index].cells[3]._tc.xpath('.//w:drawing'))
+        roster = table.rows[5].cells[0].tables[0]
+        for row in roster.rows[1:]:
+            self.assertTrue(row.cells[2]._tc.xpath('.//w:drawing'))
         self.assertTrue(table.rows[-1].cells[0]._tc.xpath('.//w:drawing'))
         import fitz
         self.client.force_authenticate(self.student)
         response = self.client.post('/api/panel-docx/', {'nomination_id': nom.pk}, format='json')
         self.assertEqual(response['Content-Type'], 'application/pdf')
         with fitz.open(stream=b''.join(response.streaming_content), filetype='pdf') as pdf:
+            self.assertEqual(len(pdf), 1)
             self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf), 5)
 
     def test_permissions_registration_only_group_and_transfer(self):

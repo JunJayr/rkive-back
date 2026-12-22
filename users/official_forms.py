@@ -139,7 +139,8 @@ def layout(document, members, head, dean=None):
             table._tbl.remove(rows[i]._tr)
         proponents = rows[3].cells[-1]
         names = [clean(p.text.strip()) for p in proponents.paragraphs]
-        proponents.text = ', '.join(filter(None, names))
+        proponents.text = ''
+        paragraph(proponents.paragraphs[0], ', '.join(filter(None, names)), center=False)
     for i, row in enumerate(rows[:start]):
         if not i:
             continue
@@ -159,6 +160,9 @@ def layout(document, members, head, dean=None):
     roster_grid(section(), members, height)
     if defense:
         table._tbl.append(rows[19]._tr)  # Documenter
+        for cell in dict.fromkeys(rows[19].cells):
+            for run in cell.paragraphs[0].runs:
+                run.font.size = Pt(10.5)
         adviser = next(m for m in members if m[0] == 'Adviser')
         roster_grid(section(), [adviser], height, endorsement=True)
         left, right = grid(section(), (219, 219)).add_row().cells

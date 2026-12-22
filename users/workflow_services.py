@@ -5690,42 +5690,28 @@ def admin_intervention(app, actor, reason=''):
 # ---------------------------------------------------------------------------
 # Panel Nomination Word form
 # ---------------------------------------------------------------------------
+def _proponent_fields(proponents):
+    from .official_forms import clean
+    names = [clean(p.get('name') if isinstance(p, dict) else str(p)) for p in proponents or []]
+    names = list(filter(None, names))
+    return {f'co_researcher{i + 1}': ', '.join(names[i:] if i == 4 else names[i:i + 1])
+            for i in range(5)}
+
+
 def panel_nomination_context(nomination):
     """Build the official template context from the persisted nomination."""
-    stored = serialize_nomination(nomination, include_history=False)
-    context = {
-        key: value for key, value in (nomination.form_data or {}).items()
-        if isinstance(key, str)
-    }
-    context.update({
-        'research_title': stored['research_title'],
-        'lead_researcher': stored['lead_researcher'],
-        'lead_contactno': stored['lead_contactno'],
-        'department': stored['department'],
-    })
-    for index in range(1, 6):
-        context[f'co_researcher{index}'] = ''
-    for index, proponent in enumerate(stored['proponents']):
-        name = proponent.get('name', '') if isinstance(proponent, dict) else str(proponent)
-        field = f'co_researcher{index + 1}' if index < 4 else 'co_researcher5'
-        if index < 4:
-            context[field] = name
-        else:
-            context[field] = (context.get(field, '') + '; ' + name).strip('; ')
-
     roster = nomination_roster(nomination)
-    extras = []
+    frozen = {m.get('faculty_id'): m.get('name') for m in nomination.faculty_roster or []
+              if isinstance(m, dict)}
     for entry in roster:
-        role = entry.get('role')
-        name = entry.get('name', '')
-        if role in SIGNATURE_SLOTS:
-            context[role] = name
-        else:
-            extras.append(entry)
-    for role in SIGNATURE_SLOTS:
-        context.setdefault(role, '')
-    context['faculty_roster'] = roster
-    return context, extras
+        entry['name'] = frozen.get(entry['faculty_id']) or entry['name']
+    return {
+        'research_title': nomination.research_title,
+        'lead_researcher': nomination.lead_researcher or '',
+        'department': nomination.department,
+        'faculty_roster': roster,
+        **_proponent_fields(nomination.proponents),
+    }
 
 
 def _nomination_signatures(nomination):
@@ -5738,7 +5724,10 @@ def _nomination_signatures(nomination):
     roster = nomination_roster(nomination)
     actors = dict(Faculty.objects.filter(pk__in=[m['faculty_id'] for m in roster])
                   .values_list('pk', 'user_id'))
-    if len(set(actors.values())) < 4 or not any(m['role'] == 'adviser' for m in roster):
+    if (len(set(actors.values())) < 4 or len(actors) != len(roster)
+            or (nomination.faculty_roster and len(nomination.faculty_roster) != len(roster))
+            or not any(m['role'] == 'adviser' and m['faculty_id'] == nomination.adviser_id
+                       for m in roster)):
         return None
     signatures = {}
     for member in roster:
@@ -5764,6 +5753,8 @@ def _layout_signed(document, roster, signatures, head, dean=None):
     if not dean:
         roles[:2] = ['adviser', 'panel_chair']
     entries = {m['role']: m for m in roster if m['role'] in roles}
+    if len(entries) != sum(m['role'] in roles for m in roster):
+        raise WorkflowError('Duplicate signed roster positions.', 'locked')
     ordered = [entries.get(role, {'role': role}) for role in roles]
     ordered.extend(m for m in roster if m['role'] not in roles)
     members = []
@@ -5779,8 +5770,8 @@ def _layout_signed(document, roster, signatures, head, dean=None):
         raise WorkflowError('The recorded signature image cannot be read.', 'locked') from exc
 
 
-def render_panel_nomination_docx(user, data, nomination=None, submit=False):
-    """Persist a nomination and render its official Word form without duplicates."""
+def render_panel_nomination_docx(user, data, nomination=None):
+    """Render only persisted fields and consented snapshots from this attempt."""
     from docx import Document
     from docxtpl import DocxTemplate
     import shutil
@@ -5799,21 +5790,12 @@ def render_panel_nomination_docx(user, data, nomination=None, submit=False):
     ):
         raise WorkflowError('You do not have access to this nomination.', 'forbidden')
 
-    if nomination and nomination.status in ('rejected', 'revision_required'):
-        raise WorkflowError(
-            'Start a revision before generating an updated nomination form.', 'locked'
-        )
-    if not nomination or nomination.status == 'draft':
-        nomination, _ = save_nomination(
-            user, data or {}, nomination=nomination, submit=submit
-        )
-
     from .official_forms import clean, paragraph
-    signed = _nomination_signatures(nomination)
+    signed = nomination and _nomination_signatures(nomination)
     if not signed:
         raise WorkflowError('A complete set of signed nomination approvals is required.', 'locked')
     signatures, head = signed
-    context, _ = panel_nomination_context(nomination)
+    context = panel_nomination_context(nomination)
     context = {k: clean(v) for k, v in context.items()}
     output_dir = os.path.join(settings.MEDIA_ROOT, 'panel_nomination')
     os.makedirs(output_dir, exist_ok=True)
@@ -5912,7 +5894,8 @@ def _official_signers(document, app):
             raise WorkflowError('Missing official approval signature.', 'locked')
         return full_name(record.actor), record.signature
 
-    frozen = {entry['faculty_id']: entry for entry in app.faculty_roster or []}
+    frozen = {entry.get('faculty_id'): entry for entry in app.faculty_roster or []
+              if isinstance(entry, dict)}
     roster, signatures = [], {}
 
     def include(role, faculty, signature):
@@ -5988,7 +5971,7 @@ finally:
         with fitz.open(pdf) as result:
             if not result.is_pdf or len(result) != 1:
                 raise WorkflowError('The official form must fit on one page.', 'unavailable')
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise WorkflowError('PDF export failed. Check Microsoft Word or LibreOffice on the server.', 'unavailable') from exc
     return str(pdf)
 
@@ -6126,15 +6109,7 @@ def render_signed_form(app):
         'place_defense': sched_place,
         'documenter': app.documenter or '',
     })
-    for index in range(1, 6):
-        context[f'co_researcher{index}'] = ''
-    for index, proponent in enumerate(app.proponents or []):
-        name = proponent.get('name', '') if isinstance(proponent, dict) else str(proponent)
-        field = f'co_researcher{index + 1}'
-        if index < 4:
-            context[field] = name
-        else:
-            context['co_researcher5'] = (context.get('co_researcher5', '') + '; ' + name).strip('; ')
+    context.update(_proponent_fields(app.proponents))
 
     doc.render({k: clean(v) for k, v in context.items()}, autoescape=True)
     doc.save(target)
