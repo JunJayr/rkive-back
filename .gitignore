@@ -75,6 +75,7 @@ backups/
 /defense_application/
 /static/
 /staticfiles/
+/references/
 
 # Tests and tooling
 .coverage

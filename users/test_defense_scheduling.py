@@ -654,10 +654,16 @@ class DefenseSchedulingTests(WorkflowTestBase):
     def test_publication_chain_and_direct_urls_all_stages(self):
         self._give_signature(self.dean)
         for day, stage in enumerate(('concept', 'proposal', 'final'), 21):
-            app = self.ready_app(f'Publication {stage}', stage)
+            title = (f'Publication {stage}: Community-Based Flood Monitoring and Emergency Response '
+                     'Coordination for Coastal Municipalities Using Distributed Sensors and Real-Time Analytics')
+            app = self.ready_app(title, stage)
+            for entry in app.faculty_roster:
+                person = next(f for f in (self.p1, self.p2, self.p3, self.p4, self.p5)
+                              if f.pk == entry['faculty_id'])
+                entry['name'] = f'{person.name}, MSIT, PhD'
             app.documenter = 'Morgan Cruz'
             app.proponents += [{'name': 'Toni Garcia'}, {'name': 'Sam Lopez,'}]
-            app.save(update_fields=['proponents', 'documenter'])
+            app.save(update_fields=['proponents', 'documenter', 'faculty_roster'])
             self.assert_locked(app)
             self.assertEqual(self.endorse(app, date=f'2030-12-{day}').status_code, 200)
             self.assert_locked(app)
@@ -683,9 +689,12 @@ class DefenseSchedulingTests(WorkflowTestBase):
             content = b''.join(response.streaming_content)
             with fitz.open(stream=content, filetype='pdf') as pdf:
                 self.assertEqual(len(pdf), 1)
-                for value in (app.research_title, 'Morgan Cruz', 'Sam Lopez', 'Dana Head',
-                              self.p1.name, self.p2.name, self.p3.name, self.p4.name, self.p5.name):
-                    self.assertIn(value, pdf[0].get_text())
+                printed = ' '.join(pdf[0].get_text().split())
+                for value in (app.research_title, 'Morgan Cruz', 'Dana Head', 'Dee Dean',
+                              'Name and Signature of Adviser', *(m['name'] for m in app.faculty_roster)):
+                    self.assertIn(value, printed)
+                lines = [pdf[0].search_for(p['name'].rstrip(','))[-1].y0 for p in app.proponents]
+                self.assertTrue(all(b > a for a, b in zip(lines, lines[1:])))
                 self.assertNotIn('Sam Lopez,', pdf[0].get_text())
                 # Panel signatures plus adviser, department head and dean sign-off fields.
                 self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf),

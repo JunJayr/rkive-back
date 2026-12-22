@@ -1,4 +1,5 @@
 """Layout shared by the institutional nomination and oral defense forms."""
+from copy import deepcopy
 from io import BytesIO
 
 from docx import Document
@@ -22,7 +23,8 @@ def matches_defense(path, stage):
     try:
         rows = Document(path).tables[0].rows
         choices = [c.text.strip().lower() for c in dict.fromkeys(rows[5].cells)]
-        return (len(rows) >= 31 and len(choices) == 7
+        return (len(rows) >= 31 and len(rows[0].cells) == 8 and len(choices) == 7
+                and all(len(row._tr.tc_lst) == 2 for row in rows[13:18])
                 and [choices[i + 1] for i in (1, 3, 5) if choices[i]] == [stage]
                 and 'datetime_defense' in rows[9].cells[-1].text
                 and 'place_defense' in rows[10].cells[-1].text
@@ -62,115 +64,197 @@ def signature_strip(snapshot, width, height):
     return buf
 
 
-def paragraph(p, text='', size=10, bold=False, center=True):
+def paragraph(p, text='', *, bold=False, center=True, panel=False):
     p.clear()
-    if p._p.pPr is not None:
-        p._p.remove(p._p.pPr)
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER if center else WD_ALIGN_PARAGRAPH.LEFT
     fmt = p.paragraph_format
     fmt.space_before = fmt.space_after = Pt(0)
     fmt.line_spacing = 1.0
     run = p.add_run(clean(text))
-    run.font.name = 'Times New Roman'
-    run.font.size = Pt(size)
+    if not panel:
+        run.font.name = 'Times New Roman'
+    else:
+        fonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+        for attr in ('asciiTheme', 'hAnsiTheme'):
+            fonts.set(qn('w:' + attr), 'minorHAnsi')
+    run.font.size = Pt(12)
+    run.underline = False
     run.bold = bold
     return run
 
 
 def picture(p, snapshot, width, height):
-    paragraph(p, size=1).add_picture(signature_strip(snapshot, width, height), width=Pt(width))
+    run = paragraph(p)
+    # Word reserves the paragraph mark's descent even on an image-only line.
+    # A 12pt mark shifts the image upwards and clips the top of the ink.
+    props = p._p.get_or_add_pPr()
+    for mark in props.findall(qn('w:rPr')):
+        props.remove(mark)
+    mark = OxmlElement('w:rPr')
+    size = OxmlElement('w:sz')
+    size.set(qn('w:val'), '2')
+    mark.append(size)
+    props.append(mark)
+    run.font.size = Pt(1)
+    p.paragraph_format.space_before = Pt(2)
+    run.add_picture(signature_strip(snapshot, width, height), width=Pt(width))
 
 
-def grid(cell, widths):
-    cell.text = ''
-    paragraph(cell.paragraphs[0], size=1)
-    table = cell.add_table(rows=0, cols=len(widths))
-    table.autofit = False
-    for col, width in zip(table.columns, widths):
-        col.width = Pt(width)
-    paragraph(cell.paragraphs[-1], size=1)
-    for p in cell.paragraphs:
-        p.paragraph_format.line_spacing = Pt(2)
-    return table
+def _rule(p, side='bottom'):
+    border = OxmlElement('w:pBdr')
+    line = OxmlElement('w:' + side)
+    line.set(qn('w:val'), 'single')
+    line.set(qn('w:sz'), '4')
+    border.append(line)
+    p._p.get_or_add_pPr().insert_element_before(border, 'w:spacing', 'w:ind', 'w:jc')
 
 
-def roster_grid(cell, members, height, endorsement=False):
-    table = grid(cell, (85, 210, 143))
-    if not endorsement:
-        for c, title in zip(table.add_row().cells, ('', 'Name', 'Signature')):
-            paragraph(c.paragraphs[0], title, bold=True)
-    for i, (role, name, snapshot) in enumerate(members, 1):
-        row = table.add_row()
-        row.height = Pt(height + 3)
-        label, printed, signed = row.cells
-        for c in row.cells:
-            c.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.BOTTOM
-        paragraph(label.paragraphs[0], 'Endorsed by\nAdviser:' if endorsement else f'{i}. {role}', center=False)
+def _faculty_rows(rows, members, *, panel=False):
+    from docx.table import _Row
+    while len(rows) < len(members):
+        clone = deepcopy(rows[-1]._tr)
+        rows[-1]._tr.addnext(clone)
+        rows.append(_Row(clone, rows[-1]._parent))
+    height = 170 // len(rows) if panel else 150 // len(rows)
+    for i, (row, (_, name, snapshot)) in enumerate(zip(rows, members), 1):
+        cells = list(dict.fromkeys(row.cells))
+        if panel:
+            number, printed, signed, role = cells
+            paragraph(number.paragraphs[0], f'{i}.', panel=True)
+            for cell in (number, role):
+                cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.BOTTOM
+                cell.paragraphs[0].paragraph_format.space_after = Pt(6)
+        else:
+            label, printed, signed = cells
+            label.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            name = f'{i}.  {name}'
+        printed.vertical_alignment = signed.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.BOTTOM
         p = printed.paragraphs[0]
-        paragraph(p, name)
-        border = OxmlElement('w:pBdr')
-        line = OxmlElement('w:bottom')
-        line.set(qn('w:val'), 'single')
-        line.set(qn('w:sz'), '5')
-        border.append(line)
-        p._p.get_or_add_pPr().insert(0, border)
-        for c in (label, printed):
-            c.paragraphs[0].paragraph_format.space_after = Pt(6)
-        picture(signed.paragraphs[0], snapshot, 130, height)
+        paragraph(p, name, center=False, panel=panel)
+        p.paragraph_format.space_after = Pt(6)
+        _rule(p)
+        picture(signed.paragraphs[0], snapshot, 108 if panel else 120, height)
 
 
-def approval(cell, heading, name, snapshot, designation):
-    paragraph(cell.paragraphs[0], heading, bold=True)
-    picture(cell.add_paragraph(), snapshot, 175, 40)
-    paragraph(cell.add_paragraph(), name, bold=True)
-    paragraph(cell.add_paragraph(), designation, size=9)
+def _defense_grid(table, rows):
+    """Split two Word grid columns for signatures, retaining all other boundaries."""
+    grid = table._tbl.tblGrid
+    original = list(grid.gridCol_lst)
+    splits = {0: 84, 5: 23}
+    for row in rows:
+        start = 0
+        for cell in row._tr.tc_lst:
+            end = start + cell.grid_span
+            cell.grid_span += sum(start <= i < end for i in splits)
+            start = end
+    for i, width in splits.items():
+        col = original[i]
+        extra = deepcopy(col)
+        extra.w = col.w - Pt(width)
+        col.w = Pt(width)
+        col.addnext(extra)
+    for row in rows[13:18]:
+        label, name = row._tr.tc_lst
+        signed = row._tr.add_tc()
+        start = 0
+        for cell, end in ((label, 1), (name, 7), (signed, 10)):
+            cell.grid_span = end - start
+            cell.width = sum(col.w for col in grid.gridCol_lst[start:end])
+            start = end
+    props = table._tbl.tblPr
+    for tag in ('tblBorders', 'tblCellMar'):
+        for old in props.findall(qn('w:' + tag)):
+            props.remove(old)
+    borders = OxmlElement('w:tblBorders')
+    for side in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+        edge = OxmlElement('w:' + side)
+        edge.set(qn('w:val'), 'single')
+        edge.set(qn('w:sz'), '4')
+        borders.append(edge)
+    props.insert_element_before(borders, 'w:tblLayout', 'w:tblLook')
+    padding = OxmlElement('w:tblCellMar')
+    for side in ('left', 'right'):
+        margin = OxmlElement('w:' + side)
+        margin.set(qn('w:w'), '50')
+        margin.set(qn('w:type'), 'dxa')
+        padding.append(margin)
+    props.insert_element_before(padding, 'w:tblLook')
 
 
-def layout(document, members, head, dean=None):
-    table = document.tables[0]
+def _defense(table, members, head, dean):
     rows = list(table.rows)
-    defense = dean is not None
-    # Keep the original institutional header, research fields and stage boxes.
-    start = 13 if defense else 5
-    for row in rows[start:]:
+    # Only discard the appended signature sheet and empty spacer rows.
+    for row in rows[31:] + [rows[i] for i in (4, 6, 8, 11, 18, 20, 22, 25, 26, 28)]:
         table._tbl.remove(row._tr)
-    if defense:
-        for i in (4, 6, 8, 11):
-            table._tbl.remove(rows[i]._tr)
-        proponents = rows[3].cells[-1]
-        names = [clean(p.text.strip()) for p in proponents.paragraphs]
-        proponents.text = ''
-        paragraph(proponents.paragraphs[0], ', '.join(filter(None, names)), center=False)
-    for i, row in enumerate(rows[:start]):
-        if not i:
-            continue
-        for cell in dict.fromkeys(row.cells):
-            for p in cell.paragraphs:
-                fmt = p.paragraph_format
-                fmt.space_before = Pt(0)
-                fmt.space_after = Pt(5 if defense and i in (3, 5, 7, 10) else 0)
-                fmt.line_spacing = 1.0
-                for run in p.runs:
-                    run.font.size = Pt(10.5 if p.text.strip() else 4)
-    def section():
-        cells = table.add_row().cells
-        return cells[0].merge(cells[-1])
+    _defense_grid(table, rows[:31])
+    # Recover the space occupied by empty title paragraphs and the oversized
+    # first field without changing the font or wrapping any printed labels.
+    for p in rows[0].cells[0].paragraphs:
+        if not p.text.strip():
+            p.paragraph_format.line_spacing = Pt(8)
+    rows[1].height = Pt(16)
+    for cell in dict.fromkeys(rows[5].cells):
+        for border in cell._tc.xpath('./w:tcPr/w:tcBorders'):
+            border.getparent().remove(border)
+        if cell.text.strip() == 'X':
+            cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for index in (1, 2, 3, 7, 9, 10, 19):
+        cell = rows[index].cells[-1]
+        for p in cell.paragraphs:
+            if index == 3 and not p.text.strip() and len(cell.paragraphs) > 1:
+                cell._tc.remove(p._p)
+                continue
+            for run in p.runs:
+                run.underline = False
+    for p in rows[3].cells[-1].paragraphs:
+        _rule(p, 'between')
+    for i in (21, 27):
+        for cell in dict.fromkeys(rows[i].cells):
+            for p in cell.paragraphs[1:]:
+                if not p.text.strip():
+                    cell._tc.remove(p._p)
+    _faculty_rows(rows[13:18], members)
+    for index, column, (name, signature) in (
+        (23, 0, members[1][1:]), (29, 0, head), (29, -1, dean)
+    ):
+        p = rows[index].cells[column].paragraphs[0]
+        picture(p.insert_paragraph_before(), signature, 182, 34)
+        paragraph(p, name, bold=True)
+        rows[index + 1].cells[column].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    height = min(35, 175 // len(members)) if defense else min(48, 250 // len(members))
-    roster_grid(section(), members, height)
-    if defense:
-        table._tbl.append(rows[19]._tr)  # Documenter
-        for cell in dict.fromkeys(rows[19].cells):
-            for run in cell.paragraphs[0].runs:
-                run.font.size = Pt(10.5)
-        adviser = next(m for m in members if m[0] == 'Adviser')
-        roster_grid(section(), [adviser], height, endorsement=True)
-        left, right = grid(section(), (219, 219)).add_row().cells
-        approval(left, 'Recommending Approval:', *head, rows[30].cells[0].text)
-        approval(right, 'Approved:', *dean, rows[30].cells[-1].text)
+
+def _nomination(table, members, head, proponents, lead):
+    rows = list(table.rows)
+    fields = rows[3].cells[0].paragraphs
+    for i in (1, 3):
+        fields[i].paragraph_format.line_spacing = Pt(5)
+    for i in (4, 11):
+        rows[i].cells[0].paragraphs[0].paragraph_format.line_spacing = Pt(6)
+    paragraph(fields[4], 'Nominated Faculty Members:', panel=True, center=False)
+    for p, label, names in ((fields[0], 'Research Proponents:', proponents),
+                            (fields[2], 'Lead Researcher:', [lead])):
+        paragraph(p, label + '\t' + '\n'.join(names), panel=True, center=False)
+        fmt = p.paragraph_format
+        fmt.left_indent = Pt(144)
+        fmt.first_line_indent = Pt(-144)
+        fmt.tab_stops.clear_all()
+        fmt.tab_stops.add_tab_stop(Pt(144))
+    _faculty_rows(rows[6:11], members, panel=True)
+    approval = rows[-1].cells[0].paragraphs
+    for i in (0, 3, 5, 9, 10):
+        approval[i]._p.getparent().remove(approval[i]._p)
+    picture(approval[6], head[1], 205, 40)
+    paragraph(approval[7], head[0], bold=True, panel=True)
+    approval[8].alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+
+def layout(document, members, head, dean=None, *, proponents=(), lead=''):
+    table = document.tables[0]
+    if dean:
+        _defense(table, members, head, dean)
     else:
-        policy = next(p.text for p in rows[-1].cells[0].paragraphs if 'shall perform' in p.text)
-        p = section().paragraphs[0]
-        paragraph(p, policy, size=11, center=False)
-        p.paragraph_format.space_before = p.paragraph_format.space_after = Pt(12)
-        approval(section(), 'Approved:', *head, 'Name and Signature of Department Chair/Unit Coordinator')
+        _nomination(table, members, head, proponents, lead)
+    for p in document.paragraphs:
+        if not p.text and not p._p.xpath('.//w:drawing'):
+            p.paragraph_format.line_spacing = Pt(1)
+            p.paragraph_format.space_after = Pt(0)

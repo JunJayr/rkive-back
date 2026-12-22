@@ -75,15 +75,20 @@ class PanelRosterTests(WorkflowTestBase):
     def test_nomination_export_embeds_decision_snapshots(self):
         from docx import Document
         from .workflow_services import render_panel_nomination_docx
-        nom = self.make_nomination('Snapshots', status='submitted')
+        title = ('Community-Based Flood Monitoring and Emergency Response Coordination for Coastal '
+                 'Municipalities Using Distributed Sensors and Real-Time Geospatial Analytics')
+        nom = self.make_nomination(title, status='submitted')
+        for entry, faculty in zip(nom.faculty_roster, (self.p1, self.p2, self.p3, self.p4, self.p5)):
+            entry['name'] = faculty.name + ', MSIT, PhD'
+        nom.proponents += [{'name': 'Lourdes A. Martinez'}, {'name': 'Ellis Mae V. Rivera'}]
+        nom.save(update_fields=['faculty_roster', 'proponents'])
         adviser_review_nomination(nom, self.p1.user, 'approved', signature_consent=True)
         self.accept_all(nom.defenses.get())
         department_head_review_nomination(nom, self.head, 'approved', signature_consent=True)
         path, _, _ = render_panel_nomination_docx(self.student, {}, nom)
         table = Document(path).tables[0]
-        roster = table.rows[5].cells[0].tables[0]
-        for row in roster.rows[1:]:
-            self.assertTrue(row.cells[2]._tc.xpath('.//w:drawing'))
+        for row in table.rows[6:11]:
+            self.assertTrue(row.cells[3]._tc.xpath('.//w:drawing'))
         self.assertTrue(table.rows[-1].cells[0]._tc.xpath('.//w:drawing'))
         import fitz
         self.client.force_authenticate(self.student)
@@ -91,6 +96,12 @@ class PanelRosterTests(WorkflowTestBase):
         self.assertEqual(response['Content-Type'], 'application/pdf')
         with fitz.open(stream=b''.join(response.streaming_content), filetype='pdf') as pdf:
             self.assertEqual(len(pdf), 1)
+            printed = ' '.join(pdf[0].get_text().split())
+            self.assertIn(title, printed)
+            for entry in nom.faculty_roster:
+                self.assertIn(entry['name'], printed)
+            lines = [pdf[0].search_for(p['name'])[0].y0 for p in nom.proponents]
+            self.assertTrue(all(b > a for a, b in zip(lines, lines[1:])))
             self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf), 5)
 
     def test_permissions_registration_only_group_and_transfer(self):

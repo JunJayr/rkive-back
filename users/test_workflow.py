@@ -750,7 +750,7 @@ class ApprovalSignatureTests(WorkflowTestBase):
         media = self.docx_media(Path(render_signed_form(self.app)[0]).read_bytes())
         from .official_forms import signature_strip
         for marker in (blue, red, green):
-            self.assertIn(signature_strip(marker, 130, 35).read(), media)
+            self.assertIn(signature_strip(marker, 120, 30).read(), media)
 
         approval = PanelApproval.objects.get(application=self.app, panelist=self.p1, attempt=1)
         self.assertTrue(approval.signature)

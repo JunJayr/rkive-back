@@ -5694,7 +5694,7 @@ def _proponent_fields(proponents):
     from .official_forms import clean
     names = [clean(p.get('name') if isinstance(p, dict) else str(p)) for p in proponents or []]
     names = list(filter(None, names))
-    return {f'co_researcher{i + 1}': ', '.join(names[i:] if i == 4 else names[i:i + 1])
+    return {f'co_researcher{i + 1}': '\n'.join(names[i:] if i == 4 else names[i:i + 1])
             for i in range(5)}
 
 
@@ -5747,7 +5747,7 @@ def _nomination_signatures(nomination):
     return signatures, head.signature
 
 
-def _layout_signed(document, roster, signatures, head, dean=None):
+def _layout_signed(document, roster, signatures, head, dean=None, *, proponents=(), lead=''):
     from .official_forms import layout
     roles = list(SIGNATURE_SLOTS)
     if not dean:
@@ -5765,7 +5765,7 @@ def _layout_signed(document, roster, signatures, head, dean=None):
             raise WorkflowError('Missing signed roster entry.', 'locked')
         members.append((label, entry.get('name', ''), signatures.get(faculty_id)))
     try:
-        layout(document, members, head, dean)
+        layout(document, members, head, dean, proponents=proponents, lead=lead)
     except (OSError, ValueError) as exc:
         raise WorkflowError('The recorded signature image cannot be read.', 'locked') from exc
 
@@ -5790,7 +5790,7 @@ def render_panel_nomination_docx(user, data, nomination=None):
     ):
         raise WorkflowError('You do not have access to this nomination.', 'forbidden')
 
-    from .official_forms import clean, paragraph
+    from .official_forms import clean
     signed = nomination and _nomination_signatures(nomination)
     if not signed:
         raise WorkflowError('A complete set of signed nomination approvals is required.', 'locked')
@@ -5808,14 +5808,10 @@ def render_panel_nomination_docx(user, data, nomination=None):
     doc.save(path)
 
     rendered = Document(path)
-    cell = rendered.tables[0].rows[3].cells[0]
-    names = ', '.join(filter(None, (context[f'co_researcher{i}'] for i in range(1, 6))))
-    cell.text = ''
-    paragraph(cell.paragraphs[0], 'Research Proponents:  ' + names, center=False)
-    paragraph(cell.add_paragraph(), 'Lead Researcher:  ' + context['lead_researcher'], center=False)
-    paragraph(cell.add_paragraph(), 'Nominated Faculty Members:', bold=True, center=False)
+    names = [context[f'co_researcher{i}'] for i in range(1, 6) if context[f'co_researcher{i}']]
     _layout_signed(rendered, context['faculty_roster'], signatures,
-                   (full_name(nomination.department_head_approved_by), head))
+                   (full_name(nomination.department_head_approved_by), head),
+                   proponents=names, lead=context['lead_researcher'])
     rendered.save(path)
 
     return path, stored_name, nomination
