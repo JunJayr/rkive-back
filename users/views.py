@@ -685,16 +685,12 @@ class ApplicationAdminDocxView(APIView):
 
 
 class PanelDocxView(APIView):
-    """Generate the official nomination form from the persisted nomination.
-
-    Repeated clicks reuse the same draft (or approved record) instead of
-    creating duplicate PanelApplication rows. Submitted values are written to
-    the database before the document is returned.
-    """
+    """Export only the approved, persisted nomination as a signed PDF."""
+    permission_classes = [IsAuthenticated]
     def post(self, request, *args, **kwargs):
         from .workflow_services import (
             PanelApplication, WorkflowError, latest_nomination,
-            render_panel_nomination_docx,
+            render_panel_nomination_docx, convert_defense_pdf, _nomination_signatures,
         )
 
         payload = dict(request.data or {})
@@ -729,16 +725,16 @@ class PanelDocxView(APIView):
             pdf_file_path = os.path.join(
                 settings.MEDIA_ROOT, 'panel_nomination', pdf_filename
             )
-            if self._convert_to_pdf(docx_file_path, pdf_file_path):
-                nomination.pdf_file = f'panel_nomination/{pdf_filename}'
-                nomination.save(update_fields=['pdf_file'])
-                os.remove(docx_file_path)
-                response = self._serve_file_response(pdf_file_path, pdf_filename, 'application/pdf')
-            else:
-                # Word automation is optional: keep the generated DOCX.
-                response = self._serve_file_response(
-                    docx_file_path, docx_filename, DOCX_CONTENT_TYPE
-                )
+            attempt = nomination.current_attempt
+            pdf_file_path = convert_defense_pdf(docx_file_path)
+            nomination.refresh_from_db()
+            if nomination.current_attempt != attempt or not _nomination_signatures(nomination):
+                raise WorkflowError('The nomination changed during export.', 'locked')
+            nomination.pdf_file = f'panel_nomination/{pdf_filename}'
+            nomination.docx_file = f'panel_nomination/{docx_filename}'
+            nomination.save(update_fields=['pdf_file', 'docx_file'])
+            response = self._serve_file_response(pdf_file_path, pdf_filename, 'application/pdf')
+            response['Cache-Control'] = 'no-store'
             response['X-Nomination-ID'] = str(nomination.panelID)
             return response
         except WorkflowError as exc:
@@ -749,7 +745,7 @@ class PanelDocxView(APIView):
                     except OSError:
                         pass
             status = {
-                'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404,
+                'forbidden': 403, 'locked': 409, 'conflict': 409, 'not_found': 404, 'unavailable': 503,
             }.get(exc.code, 400)
             return JsonResponse({'error': exc.message, 'code': exc.code}, status=status)
         except Exception as exc:
@@ -761,12 +757,6 @@ class PanelDocxView(APIView):
                         pass
             return JsonResponse({'error': str(exc)}, status=500)
 
-    def _convert_to_pdf(self, docx_path, pdf_path):
-        from .workflow_services import convert_defense_pdf, WorkflowError
-        try:
-            return convert_defense_pdf(docx_path) == os.path.abspath(pdf_path)
-        except WorkflowError:
-            return False
     def _serve_file_response(self, file_path, filename, content_type):
         response = FileResponse(open(file_path, 'rb'), content_type=content_type)
         response['Content-Disposition'] = f'inline; filename="{filename}"'
