@@ -748,9 +748,9 @@ class ApprovalSignatureTests(WorkflowTestBase):
         from pathlib import Path
         self.app.refresh_from_db()
         media = self.docx_media(Path(render_signed_form(self.app)[0]).read_bytes())
-        self.assertIn(blue, media)
-        self.assertIn(red, media)
-        self.assertIn(green, media)
+        from .official_forms import signature_strip
+        for marker in (blue, red, green):
+            self.assertIn(signature_strip(marker, 130, 35).read(), media)
 
         approval = PanelApproval.objects.get(application=self.app, panelist=self.p1, attempt=1)
         self.assertTrue(approval.signature)
@@ -1039,8 +1039,7 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         self.assertIsNone(_body(submitted)['schedule'])
         self.assertFalse(_body(submitted)['panel_confirmations']['approved'])
 
-    @patch('users.views.PanelDocxView._convert_to_pdf', return_value=False)
-    def test_nomination_submit_and_docx_generation_are_idempotent(self, _convert):
+    def test_nomination_submit_and_docx_generation_are_idempotent(self):
         title = 'Idempotent Nomination'
         nomination = self.create_nomination(title, submit=True)
         nomination_id = nomination['nomination_id']
@@ -1067,16 +1066,35 @@ class PanelNominationWorkflowTests(WorkflowTestBase):
         }, format='json')
         self.assertEqual(blocked.status_code, 409, _body(blocked))
 
-        record = PanelApplication.objects.get(panelID=nomination_id)
-        record.status = 'approved'
-        record.approved_at = timezone.now()
-        record.save(update_fields=['status', 'approved_at'])
+        for actor, role in ((self.p1.user, 'adviser'), (self.head, 'department-head')):
+            self.client.force_authenticate(actor)
+            result = self.client.post(f'/api/panel-nominations/{nomination_id}/{role}-review/',
+                                      {'signature_consent': True, 'decision': 'approved'}, format='json')
+            self.assertEqual(result.status_code, 200, _body(result))
+            if role == 'adviser':
+                self.accept_all(ApplicationDefense.objects.get(nomination_id=nomination_id))
+                self.client.force_authenticate(self.student)
+                self.assertEqual(self.client.post('/api/panel-docx/', {
+                    'nomination_id': nomination_id}, format='json').status_code, 409)
+        self.client.force_authenticate(self.student)
         for _ in range(2):
             response = self.client.post('/api/panel-docx/', {
                 'nomination_id': nomination_id,
             }, format='json')
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response['X-Nomination-ID'], str(nomination_id))
+            self.assertEqual(response['Content-Type'], 'application/pdf')
+            import fitz
+            with fitz.open(stream=b''.join(response.streaming_content), filetype='pdf') as pdf:
+                self.assertEqual(len(pdf), 1)
+                text = pdf[0].get_text()
+                for name in (title, 'Dana Head', self.p1.name, self.p2.name, self.p3.name,
+                             self.p4.name, self.p5.name):
+                    self.assertIn(name, text)
+        record = PanelApplication.objects.get(panelID=nomination_id)
+        record.decisions.filter(role='panel1').update(signature=None)
+        self.assertEqual(self.client.post('/api/panel-docx/', {
+            'nomination_id': nomination_id}, format='json').status_code, 409)
         self.assertEqual(PanelApplication.objects.filter(user=self.student).count(), 1)
 
     def test_nomination_submission_is_not_blocked_by_unregistered_panelists(self):

@@ -89,20 +89,23 @@ def grid(cell, widths):
     for col, width in zip(table.columns, widths):
         col.width = Pt(width)
     paragraph(cell.paragraphs[-1], size=1)
+    for p in cell.paragraphs:
+        p.paragraph_format.line_spacing = Pt(2)
     return table
 
 
-def roster_grid(cell, members, height):
+def roster_grid(cell, members, height, endorsement=False):
     table = grid(cell, (85, 210, 143))
-    for c, title in zip(table.add_row().cells, ('', 'Name', 'Signature')):
-        paragraph(c.paragraphs[0], title, bold=True)
+    if not endorsement:
+        for c, title in zip(table.add_row().cells, ('', 'Name', 'Signature')):
+            paragraph(c.paragraphs[0], title, bold=True)
     for i, (role, name, snapshot) in enumerate(members, 1):
         row = table.add_row()
         row.height = Pt(height + 3)
         label, printed, signed = row.cells
         for c in row.cells:
             c.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.BOTTOM
-        paragraph(label.paragraphs[0], f'{i}. {role}', center=False)
+        paragraph(label.paragraphs[0], 'Endorsed by\nAdviser:' if endorsement else f'{i}. {role}', center=False)
         p = printed.paragraphs[0]
         paragraph(p, name)
         border = OxmlElement('w:pBdr')
@@ -131,13 +134,20 @@ def layout(document, members, head, dean=None):
     start = 13 if defense else 5
     for row in rows[start:]:
         table._tbl.remove(row._tr)
+    if defense:
+        for i in (4, 6, 8, 11):
+            table._tbl.remove(rows[i]._tr)
+        proponents = rows[3].cells[-1]
+        names = [clean(p.text.strip()) for p in proponents.paragraphs]
+        proponents.text = ', '.join(filter(None, names))
     for i, row in enumerate(rows[:start]):
         if not i:
             continue
         for cell in dict.fromkeys(row.cells):
             for p in cell.paragraphs:
                 fmt = p.paragraph_format
-                fmt.space_before = fmt.space_after = Pt(0)
+                fmt.space_before = Pt(0)
+                fmt.space_after = Pt(5 if defense and i in (3, 5, 7, 10) else 0)
                 fmt.line_spacing = 1.0
                 for run in p.runs:
                     run.font.size = Pt(10.5 if p.text.strip() else 4)
@@ -145,13 +155,12 @@ def layout(document, members, head, dean=None):
         cells = table.add_row().cells
         return cells[0].merge(cells[-1])
 
-    height = min(38 if defense else 50, 205 // len(members) if defense else 280 // len(members))
+    height = min(35, 175 // len(members)) if defense else min(48, 250 // len(members))
     roster_grid(section(), members, height)
     if defense:
         table._tbl.append(rows[19]._tr)  # Documenter
-        paragraph(section().paragraphs[0], 'Endorsed:', bold=True, center=False)
         adviser = next(m for m in members if m[0] == 'Adviser')
-        roster_grid(section(), [adviser], height)
+        roster_grid(section(), [adviser], height, endorsement=True)
         left, right = grid(section(), (219, 219)).add_row().cells
         approval(left, 'Recommending Approval:', *head, rows[30].cells[0].text)
         approval(right, 'Approved:', *dean, rows[30].cells[-1].text)

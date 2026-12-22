@@ -644,6 +644,9 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self._give_signature(self.dean)
         for day, stage in enumerate(('concept', 'proposal', 'final'), 21):
             app = self.ready_app(f'Publication {stage}', stage)
+            app.documenter = 'Morgan Cruz'
+            app.proponents += [{'name': 'Toni Garcia'}, {'name': 'Sam Lopez,'}]
+            app.save(update_fields=['proponents', 'documenter'])
             self.assert_locked(app)
             self.assertEqual(self.endorse(app, date=f'2030-12-{day}').status_code, 200)
             self.assert_locked(app)
@@ -668,6 +671,11 @@ class DefenseSchedulingTests(WorkflowTestBase):
             import fitz
             content = b''.join(response.streaming_content)
             with fitz.open(stream=content, filetype='pdf') as pdf:
+                self.assertEqual(len(pdf), 1)
+                for value in (app.research_title, 'Morgan Cruz', 'Sam Lopez', 'Dana Head',
+                              self.p1.name, self.p2.name, self.p3.name, self.p4.name, self.p5.name):
+                    self.assertIn(value, pdf[0].get_text())
+                self.assertNotIn('Sam Lopez,', pdf[0].get_text())
                 # Panel signatures plus adviser, department head and dean sign-off fields.
                 self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf),
                                         app.panel_assignments.exclude(position='adviser').count() + 3)
