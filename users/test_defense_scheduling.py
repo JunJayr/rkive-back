@@ -137,12 +137,29 @@ class DefenseSchedulingTests(WorkflowTestBase):
         return app
 
     # -- endorsement + schedule validation -----------------------------------
+    def test_start_only_booking_and_rescheduling(self):
+        first = self.ready_app('Start only')
+        self.client.force_authenticate(user=first.adviser.user)
+        response = self.client.post(
+            f'/api/applications/{first.pk}/endorse/',
+            {'signature_consent': True, 'endorsed': True, 'date': '2026-12-20',
+             'start_time': '09:00', 'venue_or_link': 'Room 101'}, format='json')
+        self.assertEqual(response.status_code, 200, _body(response))
+        self.assertIsNone(first.schedules.get(is_active=True).end_time)
+        second = self.ready_app('Second start', stage='proposal')
+        self.assertEqual(self.endorse(second, end_time=None).status_code, 409)
+        self.assertEqual(self.endorse(second, start_time='09:05', end_time=None).status_code, 200)
+        first.refresh_from_db()
+        moved = self.reschedule(first, end_time='')
+        self.assertEqual(moved.status_code, 200, _body(moved))
+        self.assertIsNone(first.schedules.get(is_active=True).end_time)
+
     def test_endorsement_requires_valid_schedule_fields_and_stays_atomic(self):
         app = self.ready_app('Schedule Validation Research')
         bad_payloads = [
             {'date': ''},
             {'start_time': ''},
-            {'end_time': ''},
+            {'end_time': 'invalid'},
             {'venue_or_link': '   '},
             {'date': 'not-a-date'},
             {'start_time': '25:99'},

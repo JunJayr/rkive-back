@@ -674,7 +674,7 @@ class DefenseSchedule(models.Model):
     attempt = models.PositiveIntegerField(default=1)
     defense_date = models.DateField()
     start_time = models.TimeField()
-    end_time = models.TimeField()
+    end_time = models.TimeField(null=True, blank=True)
     venue_or_link = models.CharField(max_length=500, blank=True, default='')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='proposed')
     created_by = models.ForeignKey(
@@ -699,7 +699,7 @@ class DefenseSchedule(models.Model):
         ]
 
     def __str__(self):
-        return f'{self.stage} {self.defense_date} {self.start_time}-{self.end_time}'
+        return f'{self.stage} {self.defense_date} {self.start_time}'
 
 
 class Notification(models.Model):

@@ -3634,7 +3634,7 @@ def respond_to_assignment(assignment, user, accept, reason='', *, signature_cons
             ]
             if mine:
                 detail = '; '.join(
-                    f'{c["stage_label"]} {c["group"]} on {c["date"]} {c["start_time"]}-{c["end_time"]}'
+                    f'{c["stage_label"]} {c["group"]} on {c["date"]} {c["start_time"]}'
                     for c in mine
                 )
                 transaction.on_commit(
@@ -4806,7 +4806,7 @@ def adviser_endorse_application(app, actor, endorsed=True, comments='', signatur
                       'stage': stage_of(app), 'attempt': app.current_attempt,
                       'date': confirmed_schedule.defense_date.isoformat(),
                       'start_time': confirmed_schedule.start_time.strftime('%H:%M'),
-                      'end_time': confirmed_schedule.end_time.strftime('%H:%M'),
+                      'end_time': _optional_end(confirmed_schedule.end_time),
                       'venue_or_link': confirmed_schedule.venue_or_link,
                   })
     notify(app.user, 'Adviser endorsement decision',
@@ -5154,11 +5154,12 @@ def scheduling_status_for(schedule):
     return 'awaiting_adviser_schedule'
 
 
+def _optional_end(end):
+    return end.strftime('%H:%M') if end else None
+
+
 def _format_schedule_datetime(schedule):
-    return (
-        f'{schedule.defense_date.isoformat()} '
-        f'{schedule.start_time.strftime("%H:%M")}-{schedule.end_time.strftime("%H:%M")}'
-    )
+    return f'{schedule.defense_date.isoformat()} {schedule.start_time:%H:%M}'
 
 
 def _schedule_people(app, attempt):
@@ -5224,7 +5225,15 @@ def _normalize_venue(value):
     return ' '.join(str(value or '').strip().casefold().split())
 
 
-def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_schedule_id=None, venue=None):
+def _schedule_overlap(start, end):
+    """Start-only bookings are points; existing intervals exclude their end."""
+    overlap = Q(start_time__lte=start, end_time__gt=start) | Q(start_time=start)
+    if end is not None:
+        overlap |= Q(start_time__gt=start, start_time__lt=end)
+    return overlap
+
+
+def find_schedule_conflicts(app, defense_date, start_time, end_time=None, exclude_schedule_id=None, venue=None):
     """Overlapping reservations for assigned faculty or the same venue.
 
     Back-to-back times (end == start) are deliberately not conflicts. Venue
@@ -5234,8 +5243,8 @@ def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_sch
     """
     d = parse_schedule_date(defense_date)
     start = parse_schedule_time(start_time)
-    end = parse_schedule_time(end_time)
-    if end <= start:
+    end = parse_schedule_time(end_time) if end_time else None
+    if end is not None and end <= start:
         raise WorkflowError('End time must be after start time.', 'invalid')
 
     if venue is None:
@@ -5246,8 +5255,8 @@ def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_sch
     faculty_ids = schedule_faculty_ids_for_application(app)
 
     queryset = DefenseSchedule.objects.filter(
+        _schedule_overlap(start, end),
         status__in=('proposed', 'confirmed'), is_active=True, defense_date=d,
-        start_time__lt=end, end_time__gt=start,
         attempt=F('application__current_attempt'),
     ).filter(Q(stage='') | Q(stage=F('application__defense_type'))).exclude(application=app).select_related('application', 'created_by')
     if exclude_schedule_id:
@@ -5281,7 +5290,7 @@ def find_schedule_conflicts(app, defense_date, start_time, end_time, exclude_sch
             'group': '',
             'date': d.isoformat(),
             'start_time': start.strftime('%H:%M'),
-            'end_time': end.strftime('%H:%M'),
+            'end_time': _optional_end(end),
             'conflicting_panelists': people,
             'conflicting_faculty_ids': sorted(overlap_ids),
             'conflict_type': conflict_type,
@@ -5304,7 +5313,7 @@ def describe_schedule_conflicts(conflicts):
             who.append(f'venue {c.get("conflicting_venue") or c.get("venue_or_link")}')
         parts.append(
             f'{c.get("stage_label", "Defense")} {c.get("group", "")} on {c.get("date")} '
-            f'{c.get("start_time")}-{c.get("end_time")} ({"; ".join(who) or "conflict"})'
+            f'{c.get("start_time")} ({"; ".join(who) or "conflict"})'
         )
     return '; '.join(parts)
 
@@ -5350,7 +5359,7 @@ def serialize_schedule(schedule, conflicts=None, *, published=None):
         'adviser': app.adviser.name if app.adviser else '',
         'date': schedule.defense_date.isoformat(),
         'start_time': schedule.start_time.strftime('%H:%M'),
-        'end_time': schedule.end_time.strftime('%H:%M'),
+        'end_time': _optional_end(schedule.end_time),
         'venue_or_link': schedule.venue_or_link,
         'status': schedule.status,
         'is_active': schedule.is_active,
@@ -5439,8 +5448,6 @@ def validate_schedule_fields(data):
         raise WorkflowError('Defense date is required.', 'invalid')
     if not str(raw_start or '').strip():
         raise WorkflowError('Defense start time is required.', 'invalid')
-    if not str(raw_end or '').strip():
-        raise WorkflowError('Defense end time is required.', 'invalid')
     venue = str(raw_venue or '').strip()
     if not venue:
         raise WorkflowError('Venue or meeting link is required.', 'invalid')
@@ -5455,12 +5462,12 @@ def validate_schedule_fields(data):
     except (ValueError, TypeError):
         raise WorkflowError('Enter a valid defense start time (HH:MM).', 'invalid')
     try:
-        end = parse_schedule_time(str(raw_end).strip())
+        end = parse_schedule_time(str(raw_end).strip()) if str(raw_end or '').strip() else None
     except (ValueError, TypeError):
         raise WorkflowError('Enter a valid defense end time (HH:MM).', 'invalid')
-    if any(t.tzinfo or t.second or t.microsecond for t in (start, end)):
+    if any(t.tzinfo or t.second or t.microsecond for t in (start, end) if t is not None):
         raise WorkflowError('Use local hours and minutes.')
-    if end <= start:
+    if end is not None and end <= start:
         raise WorkflowError('End time must be after start time.', 'invalid')
     return parsed_date, start, end, venue
 
@@ -5474,8 +5481,8 @@ def _lock_schedule_resources(app, d, start, end, faculty_ids=None):
     if ids:
         list(Faculty.objects.select_for_update().filter(facultyID__in=ids).order_by('facultyID'))
     list(DefenseSchedule.objects.select_for_update().filter(
+        _schedule_overlap(start, end),
         status__in=('proposed', 'confirmed'), is_active=True, defense_date=d,
-        start_time__lt=end, end_time__gt=start,
     ).order_by('scheduleID'))
 
 
@@ -5602,7 +5609,7 @@ def reschedule_schedule(app, actor, data):
         'schedule_id': current.scheduleID,
         'date': current.defense_date.isoformat(),
         'start_time': current.start_time.strftime('%H:%M'),
-        'end_time': current.end_time.strftime('%H:%M'),
+        'end_time': _optional_end(current.end_time),
         'venue_or_link': current.venue_or_link,
     }
     # Preserve the previous revision; never delete or rewrite its row.
@@ -5619,12 +5626,12 @@ def reschedule_schedule(app, actor, data):
     app.save(update_fields=['datetime_defense', 'place_defense', 'form_data'])
     audit = log_audit(actor, 'schedule.rescheduled', target=new_schedule,
               summary=f'Rescheduled {stage_of(app)} defense to {d.isoformat()} '
-                      f'{start.strftime("%H:%M")}-{end.strftime("%H:%M")} at {venue}. Reason: {reason}',
+                      f'{start:%H:%M} at {venue}. Reason: {reason}',
               metadata={
                   'reason': reason, 'previous_schedule_id': current.scheduleID,
                   'previous': previous_snapshot,
                   'new': {'schedule_id': new_schedule.scheduleID, 'date': d.isoformat(),
-                          'start_time': start.strftime('%H:%M'), 'end_time': end.strftime('%H:%M'),
+                          'start_time': start.strftime('%H:%M'), 'end_time': _optional_end(end),
                           'venue_or_link': venue},
                   'application_id': app.applicationID, 'stage': stage_of(app),
                   'attempt': app.current_attempt,
@@ -5643,7 +5650,7 @@ def notify_schedule_conflicts(schedule, conflicts, actor):
     if not conflicts:
         return
     lines = '; '.join(
-        f'{c["stage_label"]} {c["group"]} {c["date"]} {c["start_time"]}-{c["end_time"]}'
+        f'{c["stage_label"]} {c["group"]} {c["date"]} {c["start_time"]}'
         for c in conflicts
     )
     message = f'Schedule conflict detected: {lines}'
