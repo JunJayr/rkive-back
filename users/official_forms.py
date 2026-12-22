@@ -64,20 +64,22 @@ def signature_strip(snapshot, width, height):
     return buf
 
 
-def paragraph(p, text='', *, bold=False, center=True, panel=False):
+def _body_font(run):
+    fonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+    for attr in ('asciiTheme', 'hAnsiTheme'):
+        fonts.attrib.pop(qn('w:' + attr), None)
+    run.font.name = 'Times New Roman'
+    run.font.size = Pt(12)
+
+
+def paragraph(p, text='', *, bold=False, center=True):
     p.clear()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER if center else WD_ALIGN_PARAGRAPH.LEFT
     fmt = p.paragraph_format
     fmt.space_before = fmt.space_after = Pt(0)
     fmt.line_spacing = 1.0
     run = p.add_run(clean(text))
-    if not panel:
-        run.font.name = 'Times New Roman'
-    else:
-        fonts = run._r.get_or_add_rPr().get_or_add_rFonts()
-        for attr in ('asciiTheme', 'hAnsiTheme'):
-            fonts.set(qn('w:' + attr), 'minorHAnsi')
-    run.font.size = Pt(12)
+    _body_font(run)
     run.underline = False
     run.bold = bold
     return run
@@ -115,12 +117,12 @@ def _faculty_rows(rows, members, *, panel=False):
         clone = deepcopy(rows[-1]._tr)
         rows[-1]._tr.addnext(clone)
         rows.append(_Row(clone, rows[-1]._parent))
-    height = 130 // len(rows) if panel else 150 // len(rows)
+    height = 150 // len(rows)
     for i, (row, (_, name, snapshot)) in enumerate(zip(rows, members), 1):
         cells = list(dict.fromkeys(row.cells))
         if panel:
             number, printed, signed, role = cells
-            paragraph(number.paragraphs[0], f'{i}.', panel=True)
+            paragraph(number.paragraphs[0], f'{i}.')
             for cell in (number, role):
                 cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.BOTTOM
                 cell.paragraphs[0].paragraph_format.space_after = Pt(6)
@@ -130,8 +132,10 @@ def _faculty_rows(rows, members, *, panel=False):
             name = f'{i}.  {name}'
         printed.vertical_alignment = signed.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.BOTTOM
         p = printed.paragraphs[0]
-        paragraph(p, name, center=False, panel=panel)
+        paragraph(p, name, center=False)
         p.paragraph_format.space_after = Pt(6)
+        if panel:
+            p.paragraph_format.right_indent = Pt(16)
         _rule(p)
         picture(signed.paragraphs[0], snapshot, 108 if panel else 120, height)
 
@@ -225,17 +229,33 @@ def _defense(table, members, head, dean):
 
 def _nomination(table, members, head, proponents, lead):
     rows = list(table.rows)
-    for run in rows[2].cells[-1].paragraphs[0].runs:
-        run.font.size = Pt(11)
+    # Match the defense body while leaving the university header untouched.
+    for row in rows:
+        for cell in dict.fromkeys(row.cells):
+            for p in cell.paragraphs:
+                for run in p.runs:
+                    if run.text.strip():
+                        _body_font(run)
+    # Word displays nonprinting gridlines for the template's borderless cells.
+    # Give those edges a light dotted rule for PDF, keeping the solid field rules.
+    for edge in table._tbl.xpath('./w:tr/w:tc/w:tcPr/w:tcBorders/*'):
+        if edge.get(qn('w:val')) == 'nil':
+            edge.set(qn('w:val'), 'dotted')
+            edge.set(qn('w:sz'), '4')
+            edge.set(qn('w:color'), '888888')
     fields = rows[3].cells[0].paragraphs
     names = ', '.join(name for field in proponents for name in field.splitlines() if name)
     for p, label, value, offset in ((fields[0], 'Research Proponents:', names, 139),
                                     (fields[2], 'Lead Researcher:', lead, 132)):
-        paragraph(p, label + '\t' + value, panel=True, center=False)
-        fmt = p.paragraph_format
-        fmt.tab_stops.clear_all()
-        fmt.tab_stops.add_tab_stop(Pt(offset))
-    paragraph(fields[4], 'Nominated Faculty Members:\t', panel=True, center=False)
+        label_run = paragraph(p, label, center=False)
+        label_run.add_tab()
+        p.paragraph_format.tab_stops.clear_all()
+        p.paragraph_format.tab_stops.add_tab_stop(Pt(offset))
+        # These two inline values wrap across the original full-width cell.
+        run = p.add_run(value)
+        _body_font(run)
+        run.underline = True
+    paragraph(fields[4], 'Nominated Faculty Members:\t\u00a0', center=False)
     stops = fields[4].paragraph_format.tab_stops
     stops.clear_all()
     stops.add_tab_stop(Pt(420), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.LINES)
@@ -243,12 +263,12 @@ def _nomination(table, members, head, proponents, lead):
     approval = rows[-1].cells[0].paragraphs
     # Keep the sign-off over the original left-hand designation, reserving
     # the template's blank signature space for the recorded ink.
-    approval[5].paragraph_format.line_spacing = Pt(2)
-    picture(approval[6], head[1], 205, 34)
-    paragraph(approval[7], head[0], bold=True, panel=True)
-    approval[8].alignment = WD_ALIGN_PARAGRAPH.CENTER
-    for p in approval[6:9]:
-        p.paragraph_format.right_indent = Pt(168)
+    for i in (0, 3, 5, 9, 10):
+        approval[i].paragraph_format.line_spacing = Pt(1)
+    picture(approval[6], head[1], 182, 34)
+    approval[6].alignment = WD_ALIGN_PARAGRAPH.LEFT
+    paragraph(approval[7], head[0], bold=True, center=False)
+    approval[8].alignment = WD_ALIGN_PARAGRAPH.LEFT
 
 
 def layout(document, members, head, dean=None, *, proponents=(), lead=''):

@@ -87,7 +87,8 @@ class PanelRosterTests(WorkflowTestBase):
         department_head_review_nomination(nom, self.head, 'approved', signature_consent=True)
         path, _, _ = render_panel_nomination_docx(self.student, {}, nom)
         table = Document(path).tables[0]
-        for row in table.rows[6:11]:
+        header = next(i for i, row in enumerate(table.rows) if row.cells[3].text.strip() == 'Signature')
+        for row in table.rows[header + 1:header + 6]:
             self.assertTrue(row.cells[3]._tc.xpath('.//w:drawing'))
         self.assertTrue(table.rows[-1].cells[0]._tc.xpath('.//w:drawing'))
         import fitz
@@ -103,6 +104,8 @@ class PanelRosterTests(WorkflowTestBase):
             names = ', '.join(p['name'] for p in nom.proponents)
             self.assertIn(f'Research Proponents: {names} Lead Researcher:', printed)
             self.assertAlmostEqual(pdf[0].search_for('Name and Signature of Department Chair')[0].x0,
+                                   pdf[0].search_for('Approved:')[0].x0, delta=5)
+            self.assertAlmostEqual(pdf[0].search_for('Dana Head')[0].x0,
                                    pdf[0].search_for('Approved:')[0].x0, delta=5)
             self.assertGreaterEqual(sum(len(page.get_image_info()) for page in pdf), 5)
 
