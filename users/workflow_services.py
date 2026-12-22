@@ -2653,6 +2653,7 @@ def serialize_nomination(nomination, user=None, include_history=True):
         'reason': nomination_status_reason(nomination),
         'panel_invitations': panel_invitations,
         'ready_for_department_head': nomination_ready(nomination, assignments),
+        'signed_form_ready': bool(_nomination_signatures(nomination)),
         'seeded_application_id': seeded_app.applicationID if seeded_app else None,
         'review_key': nomination_review_key(nomination, user),
         'stage_gate': {
@@ -5727,64 +5728,55 @@ def panel_nomination_context(nomination):
     return context, extras
 
 
-def _signature_image(snapshot):
-    """Fit a stored snapshot to a signature field without stretching it."""
-    from io import BytesIO
-    from PIL import Image
-    from docx.shared import Inches
-    if isinstance(snapshot, (bytes, memoryview)):
-        stream = BytesIO(snapshot)
-    else:
-        with snapshot.open('rb') as source:
-            stream = BytesIO(source.read())
-    try:
-        with Image.open(stream) as image:
-            width = min(1.05, .36 * image.width / image.height)
-            if image.format not in ('PNG', 'JPEG'):
-                stream = BytesIO()
-                image.convert('RGBA').save(stream, 'PNG')
-    except (OSError, ValueError) as exc:
-        raise WorkflowError('The recorded signature image cannot be read.', 'locked') from exc
-    stream.seek(0)
-    return stream, Inches(width)
-
-
-def _nomination_signatures(document, nomination, extras):
+def _nomination_signatures(nomination):
+    if not (nomination.status == 'approved' and nomination.adviser_approved_at
+            and nomination.department_head_approved_at and nomination.approved_at
+            and nomination.department_head_approved_by_id):
+        return None
     decisions = {(d.role, d.actor_id): d for d in nomination.decisions.filter(
-        attempt=nomination.current_attempt, decision__in=('approved', 'accepted'))}
+        attempt=nomination.current_attempt).order_by('decided_at', 'pk')}
     roster = nomination_roster(nomination)
     actors = dict(Faculty.objects.filter(pk__in=[m['faculty_id'] for m in roster])
                   .values_list('pk', 'user_id'))
-    table = document.tables[0]
-    cells = dict(zip(('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3'),
-                     [row.cells[3] for row in table.rows[6:11]]))
-    if extras:
-        extra_table = document.add_table(rows=1, cols=3)
-        for cell, label in zip(extra_table.rows[0].cells, ('Additional Panel Member', 'Role', 'Signature')):
-            cell.text = label
-        for entry in extras:
-            name, role, signature = extra_table.add_row().cells
-            name.text, role.text = entry['name'], entry.get('label', 'Panel Member')
-            cells[entry['faculty_id']] = signature
+    if len(set(actors.values())) < 4 or not any(m['role'] == 'adviser' for m in roster):
+        return None
+    signatures = {}
     for member in roster:
         role = member['role']
         actor = actors.get(member['faculty_id'])
-        if role == 'adviser' and actor != nomination.adviser_approved_by_id:
-            continue
+        if not actor or (role == 'adviser' and actor != nomination.adviser_approved_by_id):
+            return None
         key = 'endorsement' if role == 'adviser' else role if role in SIGNATURE_SLOTS else 'extra'
         decision = decisions.get((key, actor))
-        if decision and decision.signature:
-            cell = cells[role if role in SIGNATURE_SLOTS else member['faculty_id']]
-            cell.text = ''
-            cell.paragraphs[0].add_run().add_picture(*_signature_image(decision.signature))
-    head = nomination.department_head_approved_by
-    decision = decisions.get(('department_head', head.pk)) if head else None
-    paragraphs = table.rows[-1].cells[0].paragraphs
-    for i, paragraph in enumerate(paragraphs):
-        if paragraph.text.startswith('Name and Signature of Department Chair'):
-            paragraphs[i - 1].text = full_name(head) if head else ''
-            if decision and decision.signature:
-                paragraphs[i - 2].add_run().add_picture(*_signature_image(decision.signature))
+        if not decision or not decision.signature or decision.decision != (
+                'approved' if role == 'adviser' else 'accepted'):
+            return None
+        signatures[member['faculty_id']] = decision.signature
+    head = decisions.get(('department_head', nomination.department_head_approved_by_id))
+    if not head or head.decision != 'approved' or not head.signature:
+        return None
+    return signatures, head.signature
+
+
+def _layout_signed(document, roster, signatures, head, dean=None):
+    from .official_forms import layout
+    roles = list(SIGNATURE_SLOTS)
+    if not dean:
+        roles[:2] = ['adviser', 'panel_chair']
+    entries = {m['role']: m for m in roster if m['role'] in roles}
+    ordered = [entries.get(role, {'role': role}) for role in roles]
+    ordered.extend(m for m in roster if m['role'] not in roles)
+    members = []
+    for entry in ordered:
+        label = {'adviser': 'Adviser', 'panel_chair': 'Panel Chair'}.get(entry['role'], 'Member')
+        faculty_id = entry.get('faculty_id')
+        if faculty_id and (not signatures.get(faculty_id) or not entry.get('name')):
+            raise WorkflowError('Missing signed roster entry.', 'locked')
+        members.append((label, entry.get('name', ''), signatures.get(faculty_id)))
+    try:
+        layout(document, members, head, dean)
+    except (OSError, ValueError) as exc:
+        raise WorkflowError('The recorded signature image cannot be read.', 'locked') from exc
 
 
 def render_panel_nomination_docx(user, data, nomination=None, submit=False):
@@ -5816,7 +5808,13 @@ def render_panel_nomination_docx(user, data, nomination=None, submit=False):
             user, data or {}, nomination=nomination, submit=submit
         )
 
-    context, extras = panel_nomination_context(nomination)
+    from .official_forms import clean, paragraph
+    signed = _nomination_signatures(nomination)
+    if not signed:
+        raise WorkflowError('A complete set of signed nomination approvals is required.', 'locked')
+    signatures, head = signed
+    context, _ = panel_nomination_context(nomination)
+    context = {k: clean(v) for k, v in context.items()}
     output_dir = os.path.join(settings.MEDIA_ROOT, 'panel_nomination')
     os.makedirs(output_dir, exist_ok=True)
     timestamp = timezone.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -5828,12 +5826,16 @@ def render_panel_nomination_docx(user, data, nomination=None, submit=False):
     doc.save(path)
 
     rendered = Document(path)
-    _nomination_signatures(rendered, nomination, extras)
+    cell = rendered.tables[0].rows[3].cells[0]
+    names = ', '.join(filter(None, (context[f'co_researcher{i}'] for i in range(1, 6))))
+    cell.text = ''
+    paragraph(cell.paragraphs[0], 'Research Proponents:  ' + names, center=False)
+    paragraph(cell.add_paragraph(), 'Lead Researcher:  ' + context['lead_researcher'], center=False)
+    paragraph(cell.add_paragraph(), 'Nominated Faculty Members:', bold=True, center=False)
+    _layout_signed(rendered, context['faculty_roster'], signatures,
+                   (full_name(nomination.department_head_approved_by), head))
     rendered.save(path)
 
-    nomination.docx_file = f'panel_nomination/{stored_name}'
-    nomination.pdf_file = ''
-    nomination.save(update_fields=['docx_file', 'pdf_file'])
     return path, stored_name, nomination
 
 
@@ -5853,47 +5855,12 @@ BUILTIN_TEMPLATES = {
 
 
 def template_path_for(stage):
+    from .official_forms import matches_defense
     code = TEMPLATE_CODES.get((stage or '').lower(), 'application')
     record = OfficialTemplate.objects.filter(code=code, is_active=True).first()
-    if record and record.file and os.path.exists(record.file.path):
+    if record and record.file and matches_defense(record.file.path, stage):
         return record.file.path
     return os.path.join(settings.BASE_DIR, 'rkive', 'templates', 'word_templates', BUILTIN_TEMPLATES[code])
-
-
-def _ensure_signature_rows(path):
-    """Add signature placeholders to templates that predate the signed form."""
-    from docx import Document
-    from docx.shared import Pt
-
-    doc = Document(path)
-    if not doc.tables:
-        return
-    table = doc.tables[0]
-    text = ' '.join(cell.text for row in table.rows for cell in row.cells)
-    if '{{signature_panel_chair}}' in text:
-        return
-
-    def put(cell, value):
-        cell.text = ''
-        run = cell.paragraphs[0].add_run(value)
-        run.font.size = Pt(8)
-
-    header = table.add_row()
-    put(header.cells[0].merge(header.cells[-1]),
-        'PANELIST APPROVAL SIGNATURES (attach each approved panelist signature)')
-    row = table.add_row()
-    for index, (label, key) in enumerate((
-        ('Panel Chair', 'panel_chair'), ('Adviser', 'adviser'),
-        ('Member 1', 'panel1'), ('Member 2', 'panel2'),
-    )):
-        put(row.cells[index * 2], label)
-        put(row.cells[index * 2 + 1], '{{signature_' + key + '}}')
-    row = table.add_row()
-    put(row.cells[0], 'Member 3')
-    put(row.cells[1], '{{signature_panel3}}')
-    put(row.cells[2], 'Additional Panelists')
-    put(row.cells[3], '{{signature_extra}}')
-    doc.save(path)
 
 
 def _get_or_create_defense_draft(user, context, stage, roster, nomination):
@@ -5938,31 +5905,27 @@ def _prepend_revision_notice(path, text):
         raise WorkflowError('Could not mark the revised document.', 'locked') from exc
 
 
-def _official_signers(path, app):
-    """Replace printed names in the built-in sign-off row with verified signers."""
-    from docx import Document
-    document = Document(path)
-    for table in document.tables:
-        rows = table.rows
-        for index, row in enumerate(rows):
-            if index == 0:
-                continue
-            cells = rows[index - 1].cells
-            if 'Name and Signature of Adviser' in row.cells[0].text:
-                signers = [(cells[0], 'adviser_endorsed')]
-            elif 'Name and Signature of Department Chair' in row.cells[0].text:
-                signers = [(cells[0], 'dh_recommended'), (cells[-1], 'dean_approved')]
-            else:
-                continue
-            for cell, action in signers:
-                cell.text = ''
-                record = app.approval_records.filter(attempt=app.current_attempt, action=action).first()
-                if not record or not record.signature or not record.actor:
-                    raise WorkflowError('Missing official approval signature.', 'locked')
-                p = cell.paragraphs[0]
-                p.add_run().add_picture(*_signature_image(record.signature))
-                p.add_run(' ' + full_name(record.actor))
-    document.save(path)
+def _official_signers(document, app):
+    def official(action):
+        record = app.approval_records.filter(attempt=app.current_attempt, action=action).first()
+        if not _has_snapshot(record) or not record.actor:
+            raise WorkflowError('Missing official approval signature.', 'locked')
+        return full_name(record.actor), record.signature
+
+    frozen = {entry['faculty_id']: entry for entry in app.faculty_roster or []}
+    roster, signatures = [], {}
+
+    def include(role, faculty, signature):
+        entry = frozen.get(faculty.pk, {})
+        roster.append({'role': role, 'faculty_id': faculty.pk, 'name': entry.get('name') or faculty.name})
+        signatures[faculty.pk] = signature
+
+    include('adviser', app.adviser, official('adviser_endorsed')[1])
+    for assignment in active_assignments(app, include_adviser=False):
+        approval = _approval_for(app, assignment.panelist)
+        include(assignment.position, assignment.panelist, approval.signature)
+    _layout_signed(document, roster, signatures, official('dh_recommended'), official('dean_approved'))
+    return len(roster) - 1
 
 
 def _authoritative_schedule_text(app):
@@ -6021,9 +5984,10 @@ try:
 finally:
     word.Quit(False)
 """, str(source), str(pdf)], check=True, timeout=90)
-        with pdf.open('rb') as stream:
-            if stream.read(5) != b'%PDF-':
-                raise ValueError('Invalid PDF')
+        import fitz
+        with fitz.open(pdf) as result:
+            if not result.is_pdf or len(result) != 1:
+                raise WorkflowError('The official form must fit on one page.', 'unavailable')
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise WorkflowError('PDF export failed. Check Microsoft Word or LibreOffice on the server.', 'unavailable') from exc
     return str(pdf)
@@ -6126,7 +6090,8 @@ def render_signed_form(app):
     ready, reason = signed_form_gate(app)
     if not ready:
         raise WorkflowError(reason, 'locked')
-    from docxtpl import DocxTemplate, InlineImage
+    from docxtpl import DocxTemplate
+    from .official_forms import clean
     from docx import Document
     import shutil
 
@@ -6140,7 +6105,6 @@ def render_signed_form(app):
         output_dir, f'defense_form_{app.applicationID}_attempt_{app.current_attempt}_{uuid.uuid4().hex[:8]}.docx'
     )
     shutil.copy2(source, target)
-    _ensure_signature_rows(target)
 
     doc = DocxTemplate(target)
     sched_datetime, sched_place, active_schedule = _authoritative_schedule_text(app)
@@ -6172,93 +6136,11 @@ def render_signed_form(app):
         else:
             context['co_researcher5'] = (context.get('co_researcher5', '') + '; ' + name).strip('; ')
 
-    # The frozen roster is authoritative. Legacy records without a snapshot
-    # still fall back to their historical assignments/fields.
-    roster = app.faculty_roster or assignment_roster(app) or nomination_roster(app.nomination)
-    faculty_by_position = {}
-    extra_entries = []
-    if roster:
-        for entry in roster:
-            faculty = Faculty.objects.filter(facultyID=entry.get('faculty_id')).first()
-            role = entry.get('role')
-            display = entry.get('label') or _roster_label(role or 'extra')
-            if role in SIGNATURE_SLOTS:
-                faculty_by_position[role] = faculty
-                context[role] = entry.get('name') or (faculty.name if faculty else '')
-            else:
-                extra_entries.append({
-                    'name': entry.get('name') or (faculty.name if faculty else ''),
-                    'role': display,
-                    'faculty': faculty,
-                })
-    else:
-        for assignment in active_assignments(app):
-            if assignment.panelist and assignment.position not in faculty_by_position:
-                faculty_by_position[assignment.position] = assignment.panelist
-        for field in SIGNATURE_SLOTS:
-            faculty = faculty_by_position.get(field) or getattr(app, field, None)
-            context[field] = faculty.name if faculty else ''
-        for assignment in active_assignments(app):
-            if assignment.position in SIGNATURE_SLOTS or not assignment.panelist:
-                continue
-            extra_entries.append({
-                'name': assignment.panelist.name,
-                'role': assignment.get_position_display(),
-                'faculty': assignment.panelist,
-            })
-
-    # Older assignment rosters can omit the adviser slot.
-    if not faculty_by_position.get('adviser'):
-        faculty_by_position['adviser'] = app.adviser
-        context['adviser'] = app.adviser.name if app.adviser else ''
-    signature_count = 0
-    extra_signatures = []
-    for slot in SIGNATURE_SLOTS:
-        faculty = faculty_by_position.get(slot)
-        # Adviser signatures belong to the endorsement, never to a panel vote.
-        approval = None
-        if slot == 'adviser' and faculty and faculty.pk == app.adviser_id:
-            approval = app.approval_records.filter(
-                attempt=app.current_attempt, action='adviser_endorsed', actor_id=faculty.user_id,
-            ).exclude(signature='').order_by('-recordID').first()
-        if slot != 'adviser':
-            approval = _approval_for(app, faculty)
-        if _has_snapshot(approval):
-            context[f'signature_{slot}'] = InlineImage(doc, *_signature_image(approval.signature))
-            if slot != 'adviser':
-                signature_count += 1
-        else:
-            context[f'signature_{slot}'] = '________________'
-    for entry in extra_entries:
-        extra_signatures.append({
-            'name': entry['name'],
-            'role': entry['role'],
-            'approval': _approval_for(app, entry.get('faculty')),
-        })
-    if any(item['approval'] and item['approval'].signature for item in extra_signatures):
-        context['signature_extra'] = 'See appendix'
-    else:
-        context['signature_extra'] = '________________'
-
-    doc.render(context, autoescape=True)
+    doc.render({k: clean(v) for k, v in context.items()}, autoescape=True)
     doc.save(target)
-    _official_signers(target, app)
-
-    if extra_signatures:
-        rendered = Document(target)
-        table = rendered.add_table(rows=1, cols=2)
-        table.rows[0].cells[0].text = 'Additional Panelist'
-        table.rows[0].cells[1].text = 'Signature'
-        for item in extra_signatures:
-            row = table.add_row()
-            row.cells[0].text = f"{item['name']} ({item['role']})"
-            approval = item['approval']
-            if _has_snapshot(approval):
-                row.cells[1].paragraphs[0].add_run().add_picture(*_signature_image(approval.signature))
-                signature_count += 1
-            else:
-                row.cells[1].text = '________________'
-        rendered.save(target)
+    rendered = Document(target)
+    signature_count = _official_signers(rendered, app)
+    rendered.save(target)
 
     if rescheduled and active_schedule:
         _prepend_revision_notice(
