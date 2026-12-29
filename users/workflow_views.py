@@ -6,6 +6,7 @@ from django.conf import settings
 from django.core import signing
 from django.db import transaction
 from django.db.models import F, Q
+from django.db.models.functions import Lower, Trim
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -49,7 +50,7 @@ from .workflow_services import (
     serialize_panel_registration, serialize_schedule, serialize_student_registration,
     set_nomination_decision, stage_of, stage_gate,
     submission_blockers, submit_panel_registration, submit_student_registration,
-    ensure_student_registration_approved, matching_department_values,
+    ensure_student_registration_approved, matching_department_values, canonical_department_key, full_name,
     student_registration_gate, get_panel_student_detail, list_panel_assignments,
     list_panel_evaluations, list_panel_students,
     sync_nomination_approval_from_invitations,
@@ -559,11 +560,52 @@ class PanelNominationReviseView(APIView):
         return Response(serialize_nomination(nomination, request.user))
 
 
+def _department_student_monitor(actor):
+    """Read-only registration summaries. Approval stays in the adviser's queue."""
+    if not is_department_head(actor):
+        return _error('Only Department Heads can monitor department registrations.', 403)
+    department = user_department(actor)
+    if not department:
+        return Response([])
+    departments = list(Department.objects.all())
+    labels = matching_department_values(department, departments)
+    labels.add(canonical_department_key(department, departments))
+    labels = {value.lower() for value in labels if value}
+    accounts = UserAccount.objects.filter(account_type='student').exclude(
+        registration_status='draft',
+    ).annotate(
+        registered=Lower(Trim('registration_department')), home=Lower(Trim('department')),
+    ).filter(
+        Q(registered__in=labels) | Q(registered='', home__in=labels)
+    ).select_related('registration_adviser')
+    # Once approved, a public application is represented by its created account.
+    applicants = PendingRegistration.objects.filter(
+        kind='student', created_user__isnull=True,
+    ).exclude(status='draft').annotate(
+        home=Lower(Trim('department')),
+    ).filter(home__in=labels).select_related('adviser')
+
+    def summary(key, name, adviser, status, submitted_at):
+        return {'key': key, 'name': name, 'adviser': adviser.name if adviser else '',
+                'status': status, 'submitted_at': submitted_at.isoformat() if submitted_at else ''}
+
+    rows = [summary(f'student-{s.pk}', full_name(s), s.registration_adviser,
+                    s.registration_status, s.registration_submitted_at) for s in accounts]
+    rows.extend(summary(f'applicant-{s.pk}', s.full_name or full_name(s), s.adviser,
+                        s.status, s.submitted_at) for s in applicants)
+    return Response(sorted(rows, key=lambda row: row['submitted_at'], reverse=True))
+
+
 class StudentRegistrationView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if (request.GET.get('scope') or '').strip() == 'assigned':
+        scope = (request.GET.get('scope') or '').strip()
+        if scope == 'department':
+            return _department_student_monitor(request.user)
+        if scope == 'assigned':
+            if not has_role(request.user, 'panel'):
+                return _error('Only assigned advisers can access this queue.', 403)
             # Adviser queue: every registration submitted to this adviser
             # (pending review plus reviewed history). Accounts provisioned
             # from an approved pre-account application are represented by
@@ -614,6 +656,9 @@ class ProfileView(APIView):
 
     def patch(self, request):
         user = request.user
+        if ('department' in request.data and is_department_head(user)
+                and (request.data.get('department') or '').strip() != user.department.strip()):
+            return _error('An administrator must change your managed department.', 403)
         changed = []
         for field in ('first_name', 'last_name', 'department'):
             if field in request.data:

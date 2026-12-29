@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from . import rbac
-from .models import ApplicationDefense, AuditLog, RoleAssignment, UserAccount
+from .models import ApplicationDefense, AuditLog, Faculty, PendingRegistration, RoleAssignment, UserAccount
 from .workflow_services import (
     WorkflowError,
     dean_final_approve_application,
@@ -160,6 +160,42 @@ class MultiRoleRBACTests(APITestCase):
         )
         self.assertEqual(res.status_code, 403)
         self.assertNotIn('dean', rbac.get_active_roles(self.admin))
+
+    def test_department_monitor_and_adviser_queue_have_independent_scope(self):
+        adviser, _ = Faculty.objects.get_or_create(user=self.panel_user, defaults={'name': 'IT Adviser'})
+        self.student.registration_adviser = adviser
+        self.student.registration_department = 'IT'
+        self.student.registration_status = 'submitted'
+        self.student.save()
+        PendingRegistration.objects.create(
+            kind='student', full_name='IT Applicant', email='it-applicant@example.com',
+            department='BSIT', adviser=adviser,
+        )
+        monitor = '/api/registration/student/?scope=department'
+        queue = '/api/registration/student/?scope=assigned'
+        self.client.force_authenticate(self.panel_user)
+        self.assertEqual(self.client.get(monitor).status_code, 403)
+        self.client.force_authenticate(self.head_user)
+        self.assertEqual(self.client.get(queue).status_code, 403)
+        self.assertEqual(self.client.patch('/api/profile/', {'department': 'CS'}, format='json').status_code, 403)
+        self.assertEqual(len(self.client.get(monitor).data), 2)
+        rbac.set_user_roles(self.head_user, [{'role': 'panel'}, {'role': 'department_head'}], actor=self.admin)
+        head_faculty, _ = Faculty.objects.get_or_create(user=self.head_user, defaults={'name': 'IT Head'})
+        other = UserAccount.objects.create_user(
+            email='cs-student@example.com', password='pass12345', first_name='CS', last_name='Student',
+            account_type='student', is_student=True, is_active=True, department='Information Technology',
+            registration_department='Computer Science', registration_adviser=head_faculty,
+            registration_status='submitted',
+        )
+        rows = self.client.get(monitor).data
+        self.assertEqual({r['name'] for r in rows}, {'Rbac Student', 'IT Applicant'})
+        self.assertEqual(set(rows[0]), {'key', 'name', 'status', 'adviser', 'submitted_at'})
+        self.assertEqual([r['user_id'] for r in self.client.get(queue).data], [other.pk])
+        def approve(student):
+            return self.client.post(f'/api/registration/student/{student.pk}/review/',
+                                    {'decision': 'approved'}, format='json')
+        self.assertEqual(approve(self.student).status_code, 403)
+        self.assertEqual(approve(other).status_code, 200)
 
     def test_overlapping_roles_cannot_self_approve(self):
         actor = UserAccount.objects.create_user(

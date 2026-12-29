@@ -261,6 +261,23 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(res.status_code, 400, body(res))
         self.assertEqual(UserAccount.objects.filter(email='newstudent@example.com').count(), 1)
 
+    def test_department_monitor_tracks_one_registration_across_account_creation(self):
+        self.submit_student()
+        pending = PendingRegistration.objects.get()
+        self.assertTrue(Notification.objects.filter(
+            recipient=self.adviser_user, link='/panel/registrations',
+        ).exists())
+        monitor = '/api/registration/student/?scope=department'
+        self.auth(self.other_dh)
+        self.assertEqual(self.client.get(monitor).data, [])
+        self.auth(self.dh)
+        self.assertEqual([row['status'] for row in self.client.get(monitor).data], ['submitted'])
+        self.auth(self.adviser_user)
+        review = f'/api/registration/public/student/{pending.pk}/review/'
+        self.assertEqual(self.client.post(review, {'decision': 'approved'}, format='json').status_code, 200)
+        self.auth(self.dh)
+        self.assertEqual([row['status'] for row in self.client.get(monitor).data], ['approved'])
+
     def test_student_queue_scoped_to_assigned_adviser(self):
         self.submit_student()
         self.auth(self.other_adviser_user)

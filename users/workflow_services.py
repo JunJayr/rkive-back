@@ -77,6 +77,9 @@ def _normalize(value):
 # department matching works across naming conventions without creating
 # duplicate Department records.
 LEGACY_DEPARTMENT_ALIASES = {
+    'cs': 'computer science',
+    'it': 'information technology',
+    'tcm': 'technology communication management',
     'bsit': 'information technology',
     'bscs': 'computer science',
     'bsds': 'data science',
@@ -751,7 +754,7 @@ def submit_student_registration(user, data):
     ])
     notify(adviser.user, 'Student registration submitted',
            f'{full_name(user) or user.email} submitted academic registration and selected you as Adviser.',
-           'registration', '/panel/reviews?queue=registrations', {'student_id': user.userID, 'department': dept, 'attempt': user.registration_attempts})
+           'registration', '/panel/registrations', {'student_id': user.userID, 'department': dept, 'attempt': user.registration_attempts})
     log_audit(user, 'registration.submitted', target=user,
               summary='Submitted student academic registration.',
               metadata={
@@ -1448,7 +1451,7 @@ def submit_pending_student_registration(data):
         )
     notify(adviser.user, 'Student registration submitted',
            f'{pending.full_name or email} submitted a registration and selected you as Adviser.',
-           'registration', '/panel/reviews?queue=registrations', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
+           'registration', '/panel/registrations', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
     log_audit(None, 'pending_registration.submitted', target=pending,
               summary='Submitted pending student registration.',
               metadata={'kind': 'student', 'department': department.name,
@@ -1578,7 +1581,7 @@ def resubmit_pending_registration(pending, data, signature_file=None):
     if pending.kind == 'student' and pending.adviser_id and pending.adviser.user:
         notify(pending.adviser.user, 'Student registration resubmitted',
                f'{pending.full_name or pending.email} corrected and resubmitted their registration.',
-               'registration', '/panel/reviews?queue=registrations', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
+               'registration', '/panel/registrations', {'pending_registration_id': pending.pendingID, 'kind': 'student'})
     elif pending.kind == 'panel':
         notify_registration_heads(pending.department, 'Panel registration resubmitted',
                                 f'{pending.full_name or pending.email} corrected and resubmitted their panel registration.',
