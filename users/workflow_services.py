@@ -6,7 +6,7 @@ checks on top of the original document-generation records.
 """
 import os
 import uuid
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from io import BytesIO
 
 from django.conf import settings
@@ -2474,15 +2474,19 @@ def adviser_review_nomination(nomination, actor, decision, comments='', attempt=
     return nomination
 
 
+def _nomination_conflict(nomination, actor):
+    return (_is_own_submission(actor, nomination) or nomination.adviser_approved_by_id == actor.pk
+            or NominationDecision.objects.filter(nomination=nomination, attempt=nomination.current_attempt,
+                                                 actor_id=actor.pk, role='endorsement').exists())
+
+
 @transaction.atomic
 def department_head_review_nomination(nomination, actor, decision, comments='', attempt=None, *, signature_consent=False):
     PanelApplication.objects.select_for_update().only('pk').get(pk=nomination.pk)
     nomination.refresh_from_db()
     if not can_manage_department(actor, nomination.department):
         raise WorkflowError('You cannot review nominations outside your department scope.', 'forbidden')
-    if _is_own_submission(actor, nomination) or getattr(nomination, 'adviser_approved_by_id', None) == actor.pk or NominationDecision.objects.filter(
-        nomination=nomination, attempt=nomination.current_attempt, actor_id=actor.pk, role='endorsement',
-    ).exists():
+    if _nomination_conflict(nomination, actor):
         raise WorkflowError('You cannot approve a nomination you submitted or endorsed.', 'forbidden')
     if attempt is not None and str(attempt) != str(nomination.current_attempt):
         raise WorkflowError('Review the latest nomination submission.', 'locked')
@@ -2686,6 +2690,9 @@ def serialize_nomination(nomination, user=None, include_history=True):
     if user:
         data['permissions'] = {
             'can_view': is_group_member(user, nomination) or can_manage_department(user, nomination.department),
+            'can_review_as_head': bool(data['ready_for_department_head']
+                                       and can_manage_department(user, nomination.department)
+                                       and not _nomination_conflict(nomination, user)),
             'can_edit': (
                 nomination.status in ('draft', 'rejected', 'revision_required')
                 and has_role(user, 'student') and is_group_member(user, nomination)
@@ -4701,6 +4708,32 @@ def _lock_attempt(app, attempt=None):
     app.refresh_from_db()
     if str(expected) != str(app.current_attempt):
         raise WorkflowError('Review the latest submission before deciding.', 'locked')
+
+
+@transaction.atomic
+def remind_application_adviser(app, actor, attempt):
+    _lock_attempt(app, attempt)
+    if not can_manage_department(actor, app.department):
+        raise WorkflowError('Only the managing Department Head can send a reminder.', 'forbidden')
+    if (attempt is None or app.status not in ('submitted', 'pending') or not app.submitted_at
+            or app.submitted_at > timezone.now() - timedelta(days=7)):
+        raise WorkflowError('Reminders require a pending application submitted at least seven days ago.', 'locked')
+    adviser = app.adviser or (app.nomination.adviser if app.nomination_id else None)
+    if not adviser or not adviser.user_id or not _can_act_as_adviser_for_app(adviser.user, app):
+        raise WorkflowError('No active adviser is assigned to this application.', 'locked')
+    confirmations = panel_confirmations(app)
+    if confirmations['pending'] or confirmations['declined']:
+        raise WorkflowError('Resolve outstanding panel invitations before reminding the adviser.', 'locked')
+    if Notification.objects.filter(
+        category='adviser_reminder', recipient=adviser.user, metadata__application_id=app.pk,
+        metadata__attempt=app.current_attempt, created_at__gte=timezone.now() - timedelta(days=1),
+    ).exists():
+        raise WorkflowError('A reminder was already sent within the last 24 hours.', 'locked')
+    metadata = {'application_id': app.pk, 'attempt': app.current_attempt, 'acting_role': 'department_head'}
+    notify(adviser.user, 'Adviser endorsement reminder',
+           f'Please review the pending defense application: {app.research_title or "Untitled defense"}.',
+           'adviser_reminder', f'/panel/reviews?queue={stage_of(app)}', metadata)
+    log_audit(actor, 'application.adviser_reminder', target=app, summary='Sent adviser reminder.', metadata=metadata)
 
 
 @transaction.atomic

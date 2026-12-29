@@ -29,7 +29,7 @@ from .services import (
 from .workflow_services import (
     APPLICATION_FIELDS, DEPARTMENT_ROLES, WorkflowError, admin_intervention,
     active_assignment_for_panelist, active_assignments, adviser_endorse_application,
-    adviser_review_nomination, apply_application_data,
+    adviser_review_nomination, apply_application_data, remind_application_adviser,
     assign_panelist, attach_signature, can_assign_panels, can_edit_application,
     can_manage_department, can_manage_settings, can_submit_for_group,
     can_view_application, convert_defense_pdf, revision_needs_authorization, dean_covers, dean_final_approve_application,
@@ -869,6 +869,20 @@ class DepartmentHeadNominationReviewView(APIView):
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return Response(serialize_nomination(nomination, request.user))
+
+
+class ApplicationReminderView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, application_id):
+        app = get_object_or_404(ApplicationDefense, pk=application_id)
+        if not can_manage_department(request.user, app.department):
+            return _error('A Department Head in this department is required.', 403)
+        try:
+            remind_application_adviser(app, request.user, request.data.get('attempt'))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
+        return Response({'message': 'Reminder sent to the assigned adviser.'})
 
 
 class ApplicationAdviserEndorseView(APIView):

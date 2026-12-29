@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from . import rbac
-from .models import ApplicationDefense, AuditLog, Faculty, PanelAssignment, PendingRegistration, RoleAssignment, UserAccount
+from .models import ApplicationDefense, AuditLog, Faculty, Notification, PanelAssignment, PendingRegistration, RoleAssignment, UserAccount
 from .workflow_services import (
     WorkflowError,
     dean_final_approve_application,
@@ -216,6 +216,28 @@ class MultiRoleRBACTests(APITestCase):
         self.assertEqual(set(row), {'id', 'name', 'department', 'adviser', 'chair', 'member'})
         self.assertEqual((row['adviser'], row['chair'], row['member']), (1, 0, 0))
         self.assertNotIn('Private research', str(result.data))
+
+    def test_reminder_checks_department_attempt_age_and_recipient(self):
+        faculty, _ = Faculty.objects.get_or_create(user=self.panel_user, defaults={'name': 'Adviser'})
+        app = ApplicationDefense.objects.create(
+            user=self.student, adviser=faculty, defense_type='proposal', status='submitted',
+            department='Computer Science', submitted_at=timezone.now(),
+        )
+        url = f'/api/applications/{app.pk}/remind-adviser/'
+        self.client.force_authenticate(self.head_user)
+        self.assertEqual(self.client.post(url, {'attempt': 1}).status_code, 403)
+        app.department = 'IT'
+        app.save()
+        self.assertEqual(self.client.post(url, {'attempt': 1}).status_code, 409)
+        app.submitted_at = timezone.now() - timedelta(days=8)
+        app.save()
+        self.assertEqual(self.client.post(url, {'attempt': 2}).status_code, 409)
+        self.assertEqual(self.client.post(url, {'attempt': 1}).status_code, 200)
+        self.assertEqual(self.client.post(url, {'attempt': 1}).status_code, 409)
+        self.assertEqual(Notification.objects.get(category='adviser_reminder').recipient, self.panel_user)
+        self.assertTrue(AuditLog.objects.filter(action='application.adviser_reminder').exists())
+        app.refresh_from_db()
+        self.assertEqual(app.status, 'submitted')
 
     def test_overlapping_roles_cannot_self_approve(self):
         actor = UserAccount.objects.create_user(
