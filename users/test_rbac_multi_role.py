@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from . import rbac
-from .models import ApplicationDefense, AuditLog, Faculty, PendingRegistration, RoleAssignment, UserAccount
+from .models import ApplicationDefense, AuditLog, Faculty, PanelAssignment, PendingRegistration, RoleAssignment, UserAccount
 from .workflow_services import (
     WorkflowError,
     dean_final_approve_application,
@@ -196,6 +196,26 @@ class MultiRoleRBACTests(APITestCase):
                                     {'decision': 'approved'}, format='json')
         self.assertEqual(approve(self.student).status_code, 403)
         self.assertEqual(approve(other).status_code, 200)
+
+    def test_workload_only_exposes_aggregate_current_assignments_to_heads(self):
+        url = '/api/faculty/workload/'
+        self.client.force_authenticate(self.panel_user)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        faculty, _ = Faculty.objects.get_or_create(user=self.panel_user, defaults={'name': 'IT Faculty'})
+        app = ApplicationDefense.objects.create(
+            user=self.student, department='Computer Science', research_title='Private research',
+            status='panel_review', current_attempt=2, adviser=faculty,
+        )
+        PanelAssignment.objects.create(application=app, panelist=faculty, attempt=2, position='adviser')
+        other = ApplicationDefense.objects.create(user=self.student, status='submitted', current_attempt=2)
+        PanelAssignment.objects.create(application=other, panelist=faculty, attempt=1, position='panel_chair')
+        self.client.force_authenticate(self.head_user)
+        result = self.client.get(url)
+        self.assertEqual(result.status_code, 200)
+        row = next(r for r in result.data if r['id'] == faculty.pk)
+        self.assertEqual(set(row), {'id', 'name', 'department', 'adviser', 'chair', 'member'})
+        self.assertEqual((row['adviser'], row['chair'], row['member']), (1, 0, 0))
+        self.assertNotIn('Private research', str(result.data))
 
     def test_overlapping_roles_cannot_self_approve(self):
         actor = UserAccount.objects.create_user(
