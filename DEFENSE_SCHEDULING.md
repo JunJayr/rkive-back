@@ -4,7 +4,9 @@ The assigned adviser sets the defense date, start and end times, and venue or me
 
 ## Behavior
 
-- Endorsing a defense publishes its schedule and starts panel review.
+- Endorsing a defense reserves a tentative slot and starts panel review. Publication requires approval and the signed-form checks.
+- `GET /api/staff/calendar/` accepts optional inclusive `from` and `to` dates and a `scope`. Admin has read-only `institution` access; `college` respects Dean department configuration; `department` uses the Head's department; `personal` uses current adviser and panel assignments. The default `all` combines only the caller's permitted scopes.
+- The staff calendar includes active tentative reservations. The existing published schedule feed and signed PDF rules are unchanged.
 - Returning a submission requires remarks and does not reserve a slot.
 - Scheduling checks for conflicts before publishing. Back-to-back bookings are allowed, and venue names and meeting links are compared without regard to letter case or repeated whitespace.
 - Moving an endorsed defense requires a reason.

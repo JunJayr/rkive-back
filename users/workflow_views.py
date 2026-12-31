@@ -40,7 +40,7 @@ from .workflow_services import (
     approved_stages, is_department_head, is_group_member, is_nomination_adviser,
     latest_nomination, defense_prefill,
     nomination_blockers, nomination_for_application, nomination_roster,
-    nomination_status_reason, normalize_proponents, notify, panelist_schedules,
+    nomination_status_reason, normalize_proponents, notify, panelist_schedules, staff_calendar,
     record_panel_decision, refresh_panel_lock, remove_panelist,
     replace_assignment, replace_nomination_assignment, reassignment_role,
     request_assignment_change,
@@ -1696,6 +1696,22 @@ class PanelEvaluationsView(APIView):
             return Response(list_panel_evaluations(request.user, request.GET))
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
+
+
+class StaffCalendarView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from datetime import date
+        try:
+            start, end = (date.fromisoformat(request.GET[key]) if key in request.GET else None
+                          for key in ('from', 'to'))
+        except ValueError:
+            return _error('Use YYYY-MM-DD dates.', 400)
+        rows = staff_calendar(request.user, request.GET.get('scope', 'all'), start, end)
+        if rows is None:
+            return _error('Calendar access denied.', 403)
+        return Response(rows)
 
 
 class PanelScheduleView(APIView):

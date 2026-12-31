@@ -78,6 +78,55 @@ class DefenseSchedulingTests(WorkflowTestBase):
         app.refresh_from_db()
         return app
 
+    def test_staff_calendar_scopes_and_reservations(self):
+        app = self.ready_app('Calendar')
+        self.assertEqual(self.endorse(app).status_code, 200)
+        def calendar(actor, scope='all'):
+            self.client.force_authenticate(actor)
+            return self.client.get('/api/staff/calendar/', {'scope': scope})
+
+        for actor, scope in ((self.admin, 'institution'), (self.dean, 'college'),
+                             (self.head, 'department'), (self.p2.user, 'personal'),
+                             (self.p1.user, 'all')):
+            row, = _body(calendar(actor, scope))
+            self.assertFalse(row['published'])
+            self.assertEqual(row['can_reschedule'], actor == self.p1.user)
+            self.assertFalse(row['can_authorize'])
+        self.assertEqual(calendar(self.student).status_code, 403)
+        self.assertEqual(calendar(self.p2.user, 'department').status_code, 403)
+        self.assertEqual(calendar(self.head, 'college').status_code, 403)
+        self.assertEqual(_body(calendar(self.adv2.user)), [])
+        ApplicationDefense.objects.filter(pk=app.pk).update(department='Other')
+        self.assertEqual(_body(calendar(self.head)), [])
+        self.assertEqual(len(_body(calendar(self.admin))), 1)
+        self.assertEqual(len(_body(calendar(self.dean))), 1)
+        with self.settings(DEAN_DEPARTMENTS={self.dean.email: [DEPT]}):
+            self.assertEqual(_body(calendar(self.dean)), [])
+
+    def test_staff_calendar_multiple_roles_and_revised_forms(self):
+        from .rbac import assign_role
+        app = self.ready_app('Revised defense')
+        self.assertEqual(self.endorse(app).status_code, 200)
+        app.refresh_from_db()
+        self.full_approve(app)
+        url = '/api/staff/calendar/'
+        self.client.force_authenticate(self.admin)
+        self.assertTrue(_body(self.client.get(url))[0]['published'])
+        self.assertEqual(self.reschedule(app).status_code, 200)
+        self.client.force_authenticate(self.dean)
+        revised, = _body(self.client.get(url))
+        self.assertFalse(revised['published'])
+        self.assertTrue(revised['can_authorize'])
+        self.assertEqual(_body(self.client.get(url, {'to': '2026-12-20'})), [])
+        actor = self.p1.user
+        assign_role(actor, 'department_head', actor=self.admin)
+        self.client.force_authenticate(actor)
+        combined, = _body(self.client.get(url))
+        self.assertTrue(combined['can_reschedule'])
+        department, = _body(self.client.get(url, {'scope': 'department'}))
+        self.assertFalse(department['can_reschedule'])
+        self.assertFalse(department['can_authorize'])
+
     def alternate_roster(self):
         return [
             {'role': 'adviser', 'faculty_id': self.adv2.facultyID},

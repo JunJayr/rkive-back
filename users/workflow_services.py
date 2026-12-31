@@ -5439,6 +5439,59 @@ def serialize_schedule(schedule, conflicts=None, *, published=None):
     }
 
 
+def staff_calendar(user, scope, start=None, end=None):
+    """Include endorsed reservations without changing publication or PDF access."""
+    admin = is_admin(user)
+    allowed = {'institution'} if admin else {
+        key for key, enabled in (
+            ('college', is_dean(user)), ('department', is_department_head(user)),
+            ('personal', has_role(user, 'panel')),
+        ) if enabled
+    }
+    if not allowed or (scope != 'all' and scope not in allowed):
+        return None
+    scopes = allowed if scope == 'all' else {scope}
+    faculty = get_faculty_profile(user) if 'personal' in scopes else None
+    home = user_department(user) if 'department' in scopes else ''
+    rows = DefenseSchedule.objects.filter(
+        is_active=True, status='confirmed',
+        application__status__in=('panel_review', 'recommended', 'approved', 'adviser_endorsed'),
+    ).select_related('application', 'application__adviser').order_by('defense_date', 'start_time', 'pk')
+    if start:
+        rows = rows.filter(defense_date__gte=start)
+    if end:
+        rows = rows.filter(defense_date__lte=end)
+    if scopes == {'personal'}:
+        if not faculty:
+            return []
+        rows = rows.filter(
+            Q(application__adviser=faculty) | Q(application__panel_chair=faculty)
+            | Q(application__panel1=faculty) | Q(application__panel2=faculty)
+            | Q(application__panel3=faculty) | Q(application__panel_assignments__panelist=faculty)
+        ).distinct()
+    result = []
+    for row in rows:
+        app = row.application
+        if row.attempt != app.current_attempt:
+            continue
+        college = 'college' in scopes and dean_covers(user, app.department)
+        department = home and departments_match(home, app.department)
+        personal = faculty and faculty.pk in schedule_faculty_ids(row) and can_view_application(user, app)
+        if not (admin or college or department or personal) or row != current_attempt_active_schedule(app):
+            continue
+        conflicts = find_schedule_conflicts(
+            app, row.defense_date, row.start_time, row.end_time,
+            exclude_schedule_id=row.pk, venue=row.venue_or_link,
+        )
+        data = serialize_schedule(row, conflicts)
+        data['can_reschedule'] = bool(personal and _can_act_as_adviser_for_app(user, app)
+                                      and is_endorsed_for_attempt(app))
+        data['can_authorize'] = bool(college and user.pk == app.dean_approved_by_id
+                                     and revision_needs_authorization(app, row))
+        result.append(data)
+    return result
+
+
 def panelist_schedules(user):
     faculty = get_faculty_profile(user)
     if not faculty:
