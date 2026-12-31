@@ -5,7 +5,7 @@ from datetime import datetime
 from django.conf import settings
 from django.core import signing
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Q
 from django.db.models.functions import Lower, Trim
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
@@ -1300,36 +1300,15 @@ class ReviewDocumentView(APIView):
 
 
 class FacultyWorkloadView(APIView):
-    """College-wide counts for staffing decisions, without student or project data."""
+    """Directory summary and read-only drill-downs share one visibility policy."""
     permission_classes = [IsAuthenticated]
 
-    def get(self, request):
-        if not is_department_head(request.user) or not user_department(request.user):
-            return _error('A Department Head with a managed department is required.', 403)
-        faculty = Faculty.objects.filter(user__is_active=True).order_by('name')
-        rows = {
-            pk: {'id': pk, 'name': name, 'department': department or home or '',
-                 'adviser': 0, 'chair': 0, 'member': 0}
-            for pk, name, department, home in faculty.values_list('pk', 'name', 'department', 'user__department')
-        }
-        # A single defense can have both an adviser FK and a roster assignment.
-        # Keep just one responsibility per person per open application.
-        active = ApplicationDefense.objects.filter(status__in=(
-            'submitted', 'pending', 'adviser_endorsed', 'panel_review', 'recommended', 'revision_required',
-        ))
-        assignments = PanelAssignment.objects.filter(
-            application__in=active, is_active=True, attempt=F('application__current_attempt'),
-        ).exclude(response='declined').values_list('application_id', 'panelist_id', 'position')
-        duties = {}
-        for app, person, position in assignments:
-            duties[app, person] = {'panel_chair': 'chair', 'adviser': 'adviser'}.get(position, 'member')
-        for app, adviser, original in active.values_list('pk', 'adviser_id', 'nomination__adviser_id'):
-            if adviser or original:
-                duties[app, adviser or original] = 'adviser'
-        for (_, person), duty in duties.items():
-            if person in rows:
-                rows[person][duty] += 1
-        return Response(list(rows.values()))
+    def get(self, request, faculty_id=None, group_id=None):
+        from .faculty_directory import directory
+        try:
+            return Response(directory(request.user, request.GET, faculty_id, group_id))
+        except WorkflowError as exc:
+            return _workflow_error_response(exc, request)
 
 
 class ReviewQueueCountsView(APIView):

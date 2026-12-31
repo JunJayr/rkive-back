@@ -214,8 +214,42 @@ class MultiRoleRBACTests(APITestCase):
         self.assertEqual(result.status_code, 200)
         row = next(r for r in result.data if r['id'] == faculty.pk)
         self.assertEqual(set(row), {'id', 'name', 'department', 'adviser', 'chair', 'member'})
-        self.assertEqual((row['adviser'], row['chair'], row['member']), (1, 0, 0))
+        self.assertEqual((row['adviser'], row['chair'], row['member']), (0, 0, 0))
         self.assertNotIn('Private research', str(result.data))
+        groups = f'{url}{faculty.pk}/'
+        self.assertEqual(self.client.get(groups).data['count'], 0)
+        self.assertEqual(self.client.get(f'{groups}{app.pk}/').status_code, 404)
+        app.department = 'IT'
+        app.save()
+        self.assertEqual(self.client.get(groups).data['count'], 1)
+        detail = self.client.get(f'{groups}{app.pk}/').data['detail']
+        self.assertFalse(detail['can_edit_names'])
+        self.assertEqual(detail['research']['research_title'], 'Private research')
+        self.assertNotIn('documents', detail)
+        self.assertEqual(self.client.patch(f'{groups}{app.pk}/', {}).status_code, 405)
+        app.defense_type = 'final'
+        app.status = 'approved'
+        app.save()
+        self.assertEqual(self.client.get(groups).data['count'], 0)
+        self.assertEqual(self.client.get(groups, {'tab': 'completed'}).data['count'], 1)
+
+    def test_directory_limits_faculty_and_drilldowns_by_role(self):
+        url = '/api/faculty/workload/'
+        self.panel_user.department = 'Computer Science'
+        self.panel_user.save()
+        faculty, _ = Faculty.objects.get_or_create(user=self.panel_user, defaults={'name': 'CS Panel'})
+        app = ApplicationDefense.objects.create(user=self.student, department='Computer Science',
+                                                status='submitted', adviser=faculty)
+        self.client.force_authenticate(self.head_user)
+        self.assertFalse(self.client.get(url).data)
+        self.assertEqual(self.client.get(f'{url}{faculty.pk}/').status_code, 404)
+        self.assertEqual(self.client.get(f'{url}{faculty.pk}/{app.pk}/').status_code, 404)
+        rbac.assign_role(self.head_user, 'dean')
+        self.assertIn(faculty.pk, [r['id'] for r in self.client.get(url).data])
+        self.assertEqual(self.client.get(f'{url}{faculty.pk}/').data['count'], 1)
+        self.assertEqual(self.client.get(f'{url}{faculty.pk}/{app.pk}/').status_code, 200)
+        self.client.force_authenticate(self.panel_user)
+        self.assertEqual(self.client.get(f'{url}{faculty.pk}/').status_code, 403)
 
     def test_reminder_checks_department_attempt_age_and_recipient(self):
         faculty, _ = Faculty.objects.get_or_create(user=self.panel_user, defaults={'name': 'Adviser'})

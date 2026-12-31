@@ -4184,12 +4184,13 @@ def _research_group_key(app):
     return f'application:{app.pk}'
 
 
-def _registration_rows(faculty):
+def _registration_rows(faculty, *, directory_ids=None):
+    adviser_ids = directory_ids if directory_ids is not None else [faculty.pk]
     students = UserAccount.objects.filter(
-        is_active=True, account_type='student', registration_adviser=faculty,
+        is_active=True, account_type='student', registration_adviser_id__in=adviser_ids,
     ).filter(Q(registration_status='approved') | Q(registration_legacy_exempt=True))
     nominations = PanelApplication.objects.filter(
-        Q(adviser=faculty) | Q(adviser=None, user__in=students),
+        Q(adviser_id__in=adviser_ids) | Q(adviser=None, user__in=students),
         Q(user__registration_status='approved') | Q(user__registration_legacy_exempt=True),
         user__is_active=True, user__account_type='student',
     ).exclude(Exists(ApplicationDefense.objects.filter(nomination=OuterRef('pk'))))
@@ -4206,8 +4207,12 @@ def _registration_rows(faculty):
             lead = next((p for p in people if p.is_lead), None)
             name = (nom and nom.lead_researcher) or (lead and lead.name) or full_name(student) or student.email
             department = student.registration_department or student.department or (nom and nom.department) or ''
+            if directory_ids is not None and nom and nom.department:
+                department = nom.department
             date = nom.created_at if nom else student.registration_approved_at or student.registration_submitted_at
             yield {
+                **({'faculty_id': (nom and nom.adviser_id) or student.registration_adviser_id}
+                   if directory_ids is not None else {}),
                 'id': f'group-{student.pk}-{nom.pk if nom else "new"}', 'application_id': None,
                 'nomination_id': nom.pk if nom else None, 'research_title': (nom and nom.research_title) or '',
                 'lead_researcher': name, 'department': department, 'stage': 'panel_nomination',
@@ -4241,12 +4246,20 @@ def list_panel_students(user, params):
         key = _research_group_key(app)
         if key not in groups or ranks.get(stage_of(app), 0) >= ranks.get(stage_of(groups[key]), 0):
             groups[key] = app
-    schedule_map = _schedule_map_for([a._next_schedule_id for a in groups.values()])
     results = [row for row in _registration_rows(faculty)
                if f"nomination:{row['nomination_id']}" not in groups]
-    for app in groups.values():
+    return student_group_page(faculty, params, groups.values(), results)
+
+
+def student_group_page(faculty, params, applications, results, positions=None):
+    schedule_map = _schedule_map_for([a._next_schedule_id for a in applications])
+    for app in applications:
         owner = app.user
         role_key, role_label, mine = _panel_role(app, faculty)
+        if positions is not None:
+            position = positions[app.pk]
+            role_key = 'adviser' if position == 'adviser' else 'panelist'
+            role_label = {'adviser': 'Adviser', 'chair': 'Panel Chair', 'member': 'Panel Member'}[position]
         stage = stage_of(app)
         results.append({
             'application_id': app.applicationID,
@@ -4291,7 +4304,7 @@ def list_panel_students(user, params):
         'active_advisees': sum(active(r) and r['my_role'].startswith('adviser') for r in results),
         'panel_assignments': sum(active(r) and 'panelist' in r['my_role'] for r in results),
         'students_with_upcoming_defenses': len(schedule_map),
-        'completed_defenses': sum(r['status'] == 'approved' for r in results),
+        'completed_defenses': sum(not active(r) if positions is not None else r['status'] == 'approved' for r in results),
     }
     query = (params.get('q') or params.get('search') or '').strip().casefold()
     department = params.get('department')
@@ -4301,6 +4314,10 @@ def list_panel_students(user, params):
     status = params.get('status')
 
     def matches(row):
+        if positions is not None:
+            show_active = params.get('tab') != 'completed'
+            if active(row) != show_active:
+                return False
         if role in ('adviser', 'panelist') and role not in row['my_role']:
             return False
         if status == 'active' and not active(row):
@@ -4350,9 +4367,9 @@ def panel_faculty_can_view_student(app, faculty):
     return False
 
 
-def get_panel_student_detail(user, application_id):
-    faculty = get_faculty_profile(user)
-    if not faculty or not has_role(user, 'panel') or is_admin(user):
+def get_panel_student_detail(user, application_id, *, directory_faculty=None, in_scope=None):
+    faculty = directory_faculty or get_faculty_profile(user)
+    if not directory_faculty and (not faculty or not has_role(user, 'panel') or is_admin(user)):
         raise WorkflowError('Panel/Faculty access required.', 'forbidden')
     app = (
         ApplicationDefense.objects.select_related(
@@ -4364,7 +4381,13 @@ def get_panel_student_detail(user, application_id):
     )
     if not app:
         raise WorkflowError('Student record not found.', 'not_found')
-    if not panel_faculty_can_view_student(app, faculty):
+    def visible(record):
+        if directory_faculty:
+            return in_scope(record.department or (record.nomination and record.nomination.department)
+                            or (record.user and record.user.department))
+        return panel_faculty_can_view_student(record, faculty)
+
+    if not visible(app):
         raise WorkflowError('You are not assigned to this student record.', 'forbidden')
     owner = app.user
     role_key, role_label, mine = _panel_role(app, faculty)
@@ -4409,7 +4432,7 @@ def get_panel_student_detail(user, application_id):
     history = []
     from .academic_admin_views import _assigned_panelist, _assigned_adviser, _can_access_record
     for other in [app, *previous]:
-        if _research_group_key(other) != group_key or not panel_faculty_can_view_student(other, faculty):
+        if _research_group_key(other) != group_key or not visible(other):
             continue
         row = application if other == app else serialize_application(other, user)
         if (other.status == 'draft' and not row.get('approval_records') and not row.get('approvals')

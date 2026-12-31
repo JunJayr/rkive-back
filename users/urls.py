@@ -243,6 +243,8 @@ urlpatterns = [
     path('panel-registrations/reconcile/', PanelRegistrationReconciliationView.as_view()),
     path('review-queue-counts/', ReviewQueueCountsView.as_view()),
     path('faculty/workload/', FacultyWorkloadView.as_view()),
+    path('faculty/workload/<int:faculty_id>/', FacultyWorkloadView.as_view()),
+    path('faculty/workload/<int:faculty_id>/<slug:group_id>/', FacultyWorkloadView.as_view()),
     path('review-visibility/', ReviewVisibilityView.as_view()),
     path('review-document/<str:kind>/<int:pk>/<int:attempt>/', ReviewDocumentView.as_view()),
     path('panel/assignments/<int:assignment_id>/respond/', PanelAssignmentRespondView.as_view()),
