@@ -13,6 +13,7 @@ from django.utils import timezone
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from .periods import in_period, period_ranges
 from rest_framework.serializers import EmailField
 from rest_framework.views import APIView
 from .panel_rosters import roster_groups, update_roster
@@ -175,6 +176,8 @@ class ApplicationListCreateView(APIView):
             ids = [a.applicationID for a in qs if can_view_application(user, a)]
             qs = qs.filter(applicationID__in=ids)
         approval_queue = scope in ('endorsements', 'department', 'all') and not is_admin(user)
+        if scope in ('endorsements', 'department', 'all'):
+            qs = in_period(qs, period_ranges(request.GET.get('period')))
         if 'page' in request.GET:
             # Additive server-side pagination (only when requested, so
             # existing list-shaped clients are unaffected).
@@ -1708,7 +1711,7 @@ class StaffCalendarView(APIView):
                           for key in ('from', 'to'))
         except ValueError:
             return _error('Use YYYY-MM-DD dates.', 400)
-        rows = staff_calendar(request.user, request.GET.get('scope', 'all'), start, end)
+        rows = staff_calendar(request.user, request.GET.get('scope', 'all'), start, end, request.GET.get('period'))
         if rows is None:
             return _error('Calendar access denied.', 403)
         return Response(rows)

@@ -659,6 +659,20 @@ class PanelApproval(models.Model):
         return f'{self.panelist} {self.status} ({self.application_id})'
 
 
+class AcademicPeriod(models.Model):
+    year = models.PositiveSmallIntegerField()
+    semester = models.CharField(max_length=60)
+    start = models.DateField()
+    end = models.DateField()
+
+    class Meta:
+        ordering = ['-start']
+        constraints = [
+            models.CheckConstraint(condition=Q(end__gte=models.F('start')), name='academic_period_dates'),
+            models.UniqueConstraint(fields=['year', 'semester'], name='unique_academic_semester'),
+        ]
+
+
 class DefenseVenue(models.Model):
     name = models.CharField(max_length=120)
     key = models.CharField(max_length=360, unique=True)

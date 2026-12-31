@@ -31,6 +31,7 @@ from .services import (
     log_audit, paginate_queryset, record_application_review,
 )
 from .workflow import DEFAULT_DEFENSE_STAGES
+from .periods import includes, in_period, period_ranges
 
 STAGE_ORDER = ['panel_nomination', 'concept', 'proposal', 'final', 'manuscript']
 STAGE_LABELS = {
@@ -4250,7 +4251,10 @@ def list_panel_students(user, params):
             groups[key] = app
     results = [row for row in _registration_rows(faculty)
                if f"nomination:{row['nomination_id']}" not in groups]
-    return student_group_page(faculty, params, groups.values(), results)
+    ranges = period_ranges(params.get('period'))
+    return student_group_page(faculty, params, [
+        a for a in groups.values() if includes(ranges, a.submitted_at or a.created_at)
+    ], [r for r in results if includes(ranges, r['submitted_at'] or r['created_at'])])
 
 
 def student_group_page(faculty, params, applications, results, positions=None):
@@ -5458,7 +5462,7 @@ def serialize_schedule(schedule, conflicts=None, *, published=None):
     }
 
 
-def staff_calendar(user, scope, start=None, end=None):
+def staff_calendar(user, scope, start=None, end=None, period=None):
     """Include endorsed reservations without changing publication or PDF access."""
     admin = is_admin(user)
     allowed = {'institution'} if admin else {
@@ -5480,6 +5484,7 @@ def staff_calendar(user, scope, start=None, end=None):
         rows = rows.filter(defense_date__gte=start)
     if end:
         rows = rows.filter(defense_date__lte=end)
+    rows = in_period(rows, period_ranges(period), 'defense_date')
     if scopes == {'personal'}:
         if not faculty:
             return []

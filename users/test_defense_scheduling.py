@@ -174,6 +174,48 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertEqual(self.client.post(f'{venues}{other}/', {'active': True}).status_code, 200)
         self.assertEqual(self.reschedule(app, venue_or_link='Annex', **when).status_code, 200)
 
+    def test_academic_period_permissions_and_history(self):
+        url = '/api/staff/periods/'
+        term = {'year': 2026, 'semester': 'First semester', 'start': '2026-08-01', 'end': '2026-12-20'}
+        self.client.force_authenticate(self.student)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        for user in (self.head, self.dean, self.p1.user):
+            self.client.force_authenticate(user)
+            self.assertEqual(self.client.post(url, term).status_code, 403)
+            self.assertEqual(self.client.get(url).status_code, 200)
+        self.client.force_authenticate(self.admin)
+        first = _body(self.client.post(url, term))
+        self.assertEqual(self.client.post(url, {**term, 'semester': 'Other', 'start': term['end']}).status_code, 400)
+        second = {**term, 'semester': 'Second semester', 'start': '2027-01-01', 'end': '2027-05-31'}
+        self.assertEqual(self.client.post(url, {**second, 'semester': 'first SEMESTER'}).status_code, 400)
+        self.assertEqual(self.client.post(url, second).status_code, 201)
+        self.assertEqual(self.client.post(f"{url}{first['id']}/", term).status_code, 200)
+        self.assertEqual(self.client.delete(f"{url}{first['id']}/").status_code, 405)
+        app = self.ready_app('Academic history')
+        self.assertEqual(self.endorse(app).status_code, 200)
+        ApplicationDefense.objects.filter(pk=app.pk).update(submitted_at='2027-01-01T12:00:00Z')
+        selected = {'period': f"term:{first['id']}"}
+        year = {'period': 'year:2026'}
+        calendar = '/api/staff/calendar/'
+        self.assertEqual(len(_body(self.client.get(calendar, selected))), 1)
+        self.assertEqual(self.client.get(calendar, {'period': 'term:9999999'}).status_code, 400)
+        self.assertEqual(_body(self.client.get('/api/panel/students/', selected))['count'], 0)
+        self.assertEqual(len(_body(self.client.get('/api/panel/students/', year))['results']), 1)
+        self.client.force_authenticate(self.head)
+        self.assertEqual(_body(self.client.get('/api/applications/?scope=department&period=year:2026'))[0]['application_id'], app.pk)
+        self.assertEqual(_body(self.client.get('/api/applications/', {**selected, 'scope': 'department'})), [])
+        workload = '/api/faculty/workload/'
+        self.assertEqual(sum(r['adviser'] for r in _body(self.client.get(workload, selected))), 0)
+        self.assertEqual(sum(r['adviser'] for r in _body(self.client.get(workload, year))), 1)
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(_body(self.client.get('/api/document-count/', year))['stages']['concept'], 1)
+        self.assertEqual(_body(self.client.get('/api/document-count/', selected))['stages']['concept'], 0)
+        self.assertEqual(_body(self.client.get('/api/document-count/'))['stages']['concept'], 1)
+        ApplicationDefense.objects.filter(pk=app.pk).update(submitted_at='2026-12-25T12:00:00Z')
+        self.assertEqual(_body(self.client.get('/api/document-count/', year))['stages']['concept'], 0)
+        ApplicationDefense.objects.filter(pk=app.pk).update(submitted_at=None, created_at='2026-08-01T00:00:00Z')
+        self.assertEqual(_body(self.client.get('/api/document-count/', selected))['stages']['concept'], 1)
+
     def alternate_roster(self):
         return [
             {'role': 'adviser', 'faculty_id': self.adv2.facultyID},

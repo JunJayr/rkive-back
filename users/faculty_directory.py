@@ -4,6 +4,7 @@ from django.conf import settings
 from .models import ApplicationDefense, Department, Faculty, PanelApplication, UserAccount
 from .panel_rosters import _group
 from .rbac import get_active_roles
+from .periods import includes, period_ranges
 from .workflow_services import (
     WorkflowError, _next_schedule_subquery, _registration_rows, _research_group_key,
     canonical_department_key, get_panel_student_detail, roster_with_departments,
@@ -34,7 +35,7 @@ def _groups(ids, in_scope):
     latest = {}
     apps = ApplicationDefense.objects.select_related('nomination', 'user').only(
         'user__department', 'nomination__department', 'nomination__adviser_id',
-        'department', 'research_title', 'defense_type', 'status', 'adviser_id', 'current_attempt',
+        'department', 'research_title', 'defense_type', 'status', 'adviser_id', 'current_attempt', 'submitted_at', 'created_at',
     ).prefetch_related('panel_assignments').order_by('pk')
     for app in apps:
         if not in_scope(app.department or (app.nomination and app.nomination.department)
@@ -118,7 +119,10 @@ def directory(user, params, faculty_id=None, group_id=None):
     rows = {pk: {'id': pk, 'name': f.name, 'department': f.user.department or f.department or '',
                  'adviser': 0, 'chair': 0, 'member': 0} for pk, f in faculty.items()}
     positions, registrations = {}, []
+    ranges = period_ranges(params.get('period'))
     for pk, duty, app, row in _groups(set(rows), in_scope):
+        if not includes(ranges, (app.submitted_at or app.created_at) if app else (row['submitted_at'] or row['created_at'])):
+            continue
         if not app or stage_of(app) != 'final' or app.status != 'approved':
             rows[pk][duty] += 1
         if faculty_id is not None:
