@@ -865,9 +865,8 @@ def validate_signature_image(file_obj):
 
     Requires a non-empty file <= 5 MB whose magic bytes identify a PNG,
     JPEG, GIF, or WEBP image (client content-type/extension alone are
-    never trusted). PIL re-decodes full images when available; truncated
-    test fixtures that carry valid magic bytes are still accepted, while
-    renamed documents/text are rejected. Returns (format, bytes).
+    never trusted). Require the same visible ink as signed form exports.
+    Returns (format, bytes).
     """
     if not file_obj:
         raise WorkflowError('An e-signature image is required.', 'signature_required')
@@ -891,21 +890,23 @@ def validate_signature_image(file_obj):
     detected = _signature_magic_format(content[:64])
     if detected is None:
         raise WorkflowError('Signature must be a PNG, JPG, GIF or WEBP image.', 'invalid')
-    # Full decode check when Pillow can parse the whole stream.
+    # Reject broken or blank images before they can become approval snapshots.
     try:
         from PIL import Image
+        from .official_forms import signature_strip
         probe = Image.open(BytesIO(content))
+        if probe.width * probe.height > 12_000_000:
+            raise WorkflowError('Signature exceeds 12 megapixels. Resize it before uploading.', 'invalid')
         probe.verify()
         pil_format = (probe.format or '').lower()
         pil_format = 'jpeg' if pil_format == 'jpg' else pil_format
         if pil_format and pil_format != detected:
             raise WorkflowError('Signature image content does not match its format.', 'invalid')
+        signature_strip(content, 120, 30)
     except WorkflowError:
         raise
-    except Exception:
-        # Truncated-but-magic-valid streams (legacy fixtures) fall through
-        # on the magic-byte evidence already established above.
-        pass
+    except Exception as exc:
+        raise WorkflowError('Upload a readable signature with visible ink.', 'invalid') from exc
     return detected, content
 
 
@@ -6009,8 +6010,14 @@ def render_application_preview(user, data, stage, application_id=None):
     return pdf, os.path.basename(pdf), 'application/pdf', app
 
 
+def _word_available():
+    import sys
+    from importlib.util import find_spec
+    return sys.platform == 'win32' and find_spec('win32com') is not None
+
+
 def convert_defense_pdf(source):
-    """Isolate Word automation from the web worker, including COM shutdown."""
+    """Use office software when available, otherwise render the built-in forms locally."""
     import shutil
     import subprocess
     import sys
@@ -6025,7 +6032,7 @@ def convert_defense_pdf(source):
                 subprocess.run([office, '-env:UserInstallation=' + Path(profile).as_uri(),
                                 '--headless', '--convert-to', 'pdf', '--outdir', str(source.parent),
                                 str(source)], check=True, timeout=90)
-        else:
+        elif _word_available():
             subprocess.run([sys.executable, '-c', """
 import sys
 from win32com.client import DispatchEx
@@ -6040,12 +6047,15 @@ try:
 finally:
     word.Quit(False)
 """, str(source), str(pdf)], check=True, timeout=90)
+        else:
+            from .portable_pdf import render
+            render(source, pdf)
         import fitz
         with fitz.open(pdf) as result:
             if not result.is_pdf or len(result) != 1:
                 raise WorkflowError('The official form must fit on one page.', 'unavailable')
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        raise WorkflowError('PDF export failed. Check Microsoft Word or LibreOffice on the server.', 'unavailable') from exc
+        raise WorkflowError('PDF export failed. Check the official template and page layout.', 'unavailable') from exc
     return str(pdf)
 
 

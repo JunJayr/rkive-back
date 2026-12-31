@@ -1447,20 +1447,37 @@ class LegacyCompatibilityTests(WorkflowTestBase):
 
 
 class LegacyDocumentViewTests(WorkflowTestBase):
-    @patch('users.workflow_services.convert_defense_pdf', side_effect=WorkflowError('Converter unavailable'))
-    def test_panel_docx_serves_docx_when_word_automation_is_unavailable(self, converter):
-        nomination = self.make_nomination('Panel Form Without Word COM')
+    def test_approved_status_alone_cannot_release_unsigned_document(self):
+        nomination = self.make_nomination('Missing signature records')
         self.client.force_authenticate(user=self.student)
         response = self.client.post('/api/panel-docx/', {
             'nomination_id': nomination.panelID,
         }, format='json')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(_body(response)['code'], 'locked')
 
+    @patch('shutil.which', return_value=None)
+    @patch('users.workflow_services._word_available', return_value=False)
+    def test_signed_panel_pdf_without_office(self, word, office):
+        from .workflow_services import adviser_review_nomination, department_head_review_nomination
+        nomination = self.make_nomination('Panel Form Without Word COM', status='submitted')
+        adviser_review_nomination(nomination, self.p1.user, 'approved', signature_consent=True)
+        self.accept_all(nomination.defenses.get())
+        department_head_review_nomination(nomination, self.head, 'approved', signature_consent=True)
+        self.client.force_authenticate(user=self.student)
+        url = '/api/panel-docx/'
+        payload = {'nomination_id': nomination.pk}
+        with patch('users.workflow_services.convert_defense_pdf',
+                   side_effect=WorkflowError('Converter unavailable', 'unavailable')):
+            failed = self.client.post(url, payload, format='json')
+            self.assertEqual(failed.status_code, 503)
+            nomination.refresh_from_db()
+            self.assertFalse(nomination.docx_file or nomination.pdf_file)
+
+        response = self.client.post(url, payload, format='json')
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(
-            response['Content-Type'].startswith(
-                'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-            )
-        )
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        self.assertTrue(b''.join(response.streaming_content).startswith(b'%PDF-'))
         record = PanelApplication.objects.get(panelID=nomination.panelID)
         self.assertTrue(record.docx_file.name.endswith('.docx'))
-        self.assertEqual(record.pdf_file.name, '')
+        self.assertTrue(record.pdf_file.name.endswith('.pdf'))

@@ -15,6 +15,13 @@ from .workflow_services import (
 
 
 class ProfileSignatureTests(WorkflowTestBase):
+    def test_signature_requires_readable_ink(self):
+        from .workflow_services import validate_signature_image
+        for data in (_signature_bytes((255, 255, 255)), b'\x89PNG\r\n\x1a\nbroken'):
+            with self.assertRaises(WorkflowError) as error:
+                validate_signature_image(SimpleUploadedFile('signature.png', data))
+            self.assertEqual(error.exception.code, 'invalid')
+
     def _png_file(self, name='signature.png'):
         return SimpleUploadedFile(name, _signature_bytes((255, 0, 0)), content_type='image/png')
 

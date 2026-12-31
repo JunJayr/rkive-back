@@ -30,13 +30,10 @@ from .workflow_services import (
     submit_panel_registration, submit_student_registration,
 )
 
-import base64
+from .test_workflow import _signature_bytes
 
-# Valid 1x1 transparent PNG (must be parseable by python-docx when the
-# signed form embeds panelist signatures).
-PNG_BYTES = base64.b64decode(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='
-)
+# Signed exports require decodable, non-blank ink.
+PNG_BYTES = _signature_bytes((0, 0, 128))
 
 
 def sig(name='sig.png'):
