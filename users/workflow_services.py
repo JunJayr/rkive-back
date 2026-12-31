@@ -23,6 +23,7 @@ from .models import (
     ApplicationDefense, AuditLog, DefenseApprovalRecord, DefenseEndorsement, DefenseSchedule, Department, Faculty,
     NominationDecision, Notification, OfficialTemplate, PanelApplication, PanelApproval, PanelAssignment, PanelRegistration,
     PendingRegistration, StudentProponent, SubmissionReview, SystemSetting, UserAccount,
+    DefenseVenue, UnavailableSlot,
 )
 from .services import (
     get_account_type, get_faculty_profile, is_admin, is_dean, is_research_admin, is_superadmin,
@@ -5324,6 +5325,24 @@ def find_schedule_conflicts(app, defense_date, start_time, end_time=None, exclud
 
     names = dict(Faculty.objects.filter(facultyID__in=faculty_ids).values_list('facultyID', 'name'))
     conflicts = []
+    blocked = UnavailableSlot.objects.filter(_schedule_overlap(start, end), date=d).filter(
+        Q(faculty_id__in=faculty_ids) | Q(venue__key=venue_norm))
+    unavailable = set(blocked.values_list('faculty_id', flat=True))
+    closed = None in unavailable or (
+        d >= timezone.localdate() and DefenseVenue.objects.filter(key=venue_norm, active=False).exists()
+    )
+    unavailable.discard(None)
+    if unavailable or closed:
+        people = [names[pk] for pk in sorted(unavailable)]
+        reason = 'Unavailable: ' + ', '.join(people + ([venue] if closed else []))
+        conflicts.append({
+            'stage_label': 'Unavailable', 'group': '', 'date': d.isoformat(),
+            'start_time': start.strftime('%H:%M'), 'end_time': _optional_end(end),
+            'conflicting_panelists': people, 'conflicting_faculty_ids': sorted(unavailable),
+            'conflict_type': 'unavailable', 'venue_conflict': closed,
+            'conflicting_venue': venue if closed else '', 'conflicting_people': people,
+            'conflict_identifier': reason, 'reason': reason,
+        })
     for other in queryset:
         overlap_ids = faculty_ids & schedule_faculty_ids(other)
         other_venue_norm = _normalize_venue(other.venue_or_link)
@@ -5585,11 +5604,15 @@ def validate_schedule_fields(data):
     return parsed_date, start, end, venue
 
 
-def _lock_schedule_resources(app, d, start, end, faculty_ids=None):
+def lock_booking_changes():
     # Serialize venue reservations even when there are no bookings yet.
     # Updating a shared row also obtains the SQLite write lock.
     guard, _ = SystemSetting.objects.get_or_create(key='defense_booking_lock')
     SystemSetting.objects.filter(pk=guard.pk).update(value=F('value'))
+
+
+def _lock_schedule_resources(app, d, start, end, faculty_ids=None):
+    lock_booking_changes()
     ids = sorted(faculty_ids if faculty_ids is not None else schedule_faculty_ids_for_application(app))
     if ids:
         list(Faculty.objects.select_for_update().filter(facultyID__in=ids).order_by('facultyID'))

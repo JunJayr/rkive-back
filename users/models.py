@@ -659,6 +659,28 @@ class PanelApproval(models.Model):
         return f'{self.panelist} {self.status} ({self.application_id})'
 
 
+class DefenseVenue(models.Model):
+    name = models.CharField(max_length=120)
+    key = models.CharField(max_length=360, unique=True)
+    capacity = models.PositiveIntegerField()
+    active = models.BooleanField(default=True)
+
+
+class UnavailableSlot(models.Model):
+    venue = models.ForeignKey(DefenseVenue, null=True, on_delete=models.CASCADE)
+    faculty = models.ForeignKey(Faculty, null=True, on_delete=models.CASCADE)
+    date = models.DateField(db_index=True)
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=Q(venue__isnull=True, faculty__isnull=False)
+                                   | Q(venue__isnull=False, faculty__isnull=True), name='one_block_owner'),
+            models.CheckConstraint(condition=Q(end_time__gt=models.F('start_time')), name='positive_block'),
+        ]
+
+
 class DefenseSchedule(models.Model):
     STATUS_CHOICES = [
         ('proposed', 'Proposed'),

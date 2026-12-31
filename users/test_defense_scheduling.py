@@ -130,6 +130,50 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertFalse(department['can_reschedule'])
         self.assertFalse(department['can_authorize'])
 
+    def test_venue_closures_and_private_faculty_blocks(self):
+        app = self.ready_app('Availability')
+        venues, blocks = '/api/staff/venues/', '/api/staff/blocks/'
+        room = {'name': 'Room 101', 'capacity': 24}
+        from datetime import timedelta
+        when = {'date': (timezone.localdate() + timedelta(days=30)).isoformat(),
+                'start_time': '09:00', 'end_time': '10:00'}
+        self.client.force_authenticate(self.student)
+        self.assertEqual(self.client.get(venues).status_code, 403)
+        self.assertEqual(self.client.get(blocks).status_code, 403)
+        self.client.force_authenticate(self.p2.user)
+        self.assertEqual(self.client.post(venues, room).status_code, 403)
+        slot = _body(self.client.post(blocks, when))['id']
+        self.assertEqual(self.client.post(blocks, when).status_code, 409)
+        self.assertEqual(self.endorse(app, **when).status_code, 409)
+        self.assertEqual(_body(self.client.get(blocks)), [])
+        self.assertEqual(self.client.delete(f'{blocks}{slot}/').status_code, 404)
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(_body(self.client.get(blocks)), [])
+        rid = _body(self.client.post(venues, room))['id']
+        self.assertEqual(self.client.post(venues, {**room, 'name': 'room   101'}).status_code, 409)
+        closed = {**when, 'venue': rid}
+        self.assertEqual(self.client.post(blocks, closed).status_code, 201)
+        self.client.force_authenticate(self.p2.user)
+        self.assertEqual(self.client.delete(f'{blocks}{slot}/').status_code, 204)
+        self.assertEqual(self.client.post(blocks, closed).status_code, 403)
+        self.assertTrue(_body(self.client.get(venues, when))[0]['busy'])
+        self.assertEqual(self.endorse(app, venue_or_link='ROOM  101', **when).status_code, 409)
+        later = {**when, 'start_time': '10:00', 'end_time': '11:00'}
+        self.assertFalse(_body(self.client.get(venues, later))[0]['busy'])
+        self.assertEqual(self.endorse(app, **later).status_code, 200)
+        self.assertTrue(_body(self.client.get(venues, later))[0]['busy'])
+        self.assertFalse(_body(self.client.get(venues, {**later, 'application': app.pk}))[0]['busy'])
+        self.assertEqual(self.client.post(blocks, later).status_code, 409)
+        self.assertEqual(self.reschedule(app, venue_or_link='Room 101', **when).status_code, 409)
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self.client.post(f'{venues}{rid}/', {'active': False}).status_code, 409)
+        other = _body(self.client.post(venues, {'name': 'Annex', 'capacity': 30}))['id']
+        self.assertEqual(self.client.post(f'{venues}{other}/', {'active': False}).status_code, 200)
+        self.assertEqual(self.reschedule(app, venue_or_link='Annex', **when).status_code, 409)
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self.client.post(f'{venues}{other}/', {'active': True}).status_code, 200)
+        self.assertEqual(self.reschedule(app, venue_or_link='Annex', **when).status_code, 200)
+
     def alternate_roster(self):
         return [
             {'role': 'adviser', 'faculty_id': self.adv2.facultyID},
