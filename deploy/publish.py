@@ -43,16 +43,17 @@ def main():
         r = requests.post(FILES + name, headers=auth, files={'content': ('file', content)},
                           timeout=60, allow_redirects=False)
         if r.status_code not in (200, 201):
-            raise SystemExit(f'Upload of {name} failed: HTTP {r.status_code}')
+            raise SystemExit(f'::error::Upload of {name} failed: HTTP {r.status_code}')
 
     # Leave the Web tab configuration and any custom WSGI entry point alone.
     entry = 'rkive/wsgi.py'
     old = requests.get(FILES + entry, headers=auth, timeout=30)
-    old.raise_for_status()
+    if old.status_code != 200:
+        raise SystemExit(f'::error::Reading WSGI file failed: HTTP {old.status_code}')
     original = hashlib.sha256(old.content.decode().strip().replace('\r\n', '\n').encode()).hexdigest()
     loader = Path('deploy/pythonanywhere_wsgi.py').read_bytes()
     if old.content != loader and original != ORIGINAL:
-        raise SystemExit('Unexpected server WSGI file. Review it before updating the loader.')
+        raise SystemExit('::error::Unexpected server WSGI file. Review it before updating the loader.')
     data = bundle()
     upload('.deploy/pending.tar.gz', data)
     if original == ORIGINAL:
@@ -62,7 +63,8 @@ def main():
         'revision': revision, 'digest': hashlib.sha256(data).hexdigest(),
     }))
     reload = requests.post(f'{API}/webapps/{DOMAIN}/reload/', headers=auth, timeout=90)
-    reload.raise_for_status()
+    if reload.status_code != 200:
+        raise SystemExit(f'::error::Web app reload failed: HTTP {reload.status_code}')
     # Use a separate unauthenticated request so the token never goes to the app.
     for _ in range(8):
         try:
@@ -74,7 +76,7 @@ def main():
         except requests.RequestException:
             pass
         time.sleep(5)
-    raise SystemExit('New revision not confirmed. Check the PythonAnywhere error log.')
+    raise SystemExit('::error::New revision not confirmed. Check the PythonAnywhere error log.')
 
 
 if __name__ == '__main__':
