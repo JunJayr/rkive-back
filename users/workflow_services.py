@@ -6013,7 +6013,14 @@ def render_application_preview(user, data, stage, application_id=None):
 def _word_available():
     import sys
     from importlib.util import find_spec
-    return sys.platform == 'win32' and find_spec('win32com') is not None
+    if sys.platform != 'win32' or find_spec('win32com') is None:
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r'Word.Application\CLSID'):
+            return True
+    except OSError:
+        return False
 
 
 def convert_defense_pdf(source):
@@ -6026,13 +6033,13 @@ def convert_defense_pdf(source):
     source = Path(source).resolve()
     pdf = source.with_suffix('.pdf')
     try:
-        office = shutil.which('soffice')
+        office = None if settings.PORTABLE_PDF else shutil.which('soffice')
         if office:
             with tempfile.TemporaryDirectory() as profile:
                 subprocess.run([office, '-env:UserInstallation=' + Path(profile).as_uri(),
                                 '--headless', '--convert-to', 'pdf', '--outdir', str(source.parent),
                                 str(source)], check=True, timeout=90)
-        elif _word_available():
+        elif not settings.PORTABLE_PDF and _word_available():
             subprocess.run([sys.executable, '-c', """
 import sys
 from win32com.client import DispatchEx
@@ -6050,11 +6057,11 @@ finally:
         else:
             from .portable_pdf import render
             render(source, pdf)
-        import fitz
-        with fitz.open(pdf) as result:
+        import pymupdf
+        with pymupdf.open(pdf) as result:
             if not result.is_pdf or len(result) != 1:
                 raise WorkflowError('The official form must fit on one page.', 'unavailable')
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, IndexError, subprocess.SubprocessError) as exc:
         raise WorkflowError('PDF export failed. Check the official template and page layout.', 'unavailable') from exc
     return str(pdf)
 

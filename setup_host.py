@@ -2,7 +2,6 @@
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -51,8 +50,7 @@ run('manage.py', 'collectstatic', '--noinput')
 if input('Create an administrator now? [Y/n] ').strip().lower() in ('', 'y', 'yes'):
     run('manage.py', 'createsuperuser')
 print('Email delivery is disabled until you configure an email provider.')
-if not shutil.which('soffice'):
-    print('LibreOffice missing: signed PDF export is unavailable on this host.')
+print('Built-in signed forms use the portable PDF renderer on PythonAnywhere.')
 print(f"""Web tab:
 Virtualenv: {root}/.venv
 Static files: /static/ -> {root}/static

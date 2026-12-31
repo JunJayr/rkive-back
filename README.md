@@ -16,13 +16,12 @@ Django REST API for RKIVE, a research defense management and repository system f
 - Django 5.1, Django REST Framework, SimpleJWT, and Djoser (email sign-in)
 - SQLite
 - python-docx, docxtpl, PyMuPDF, and Pillow for documents and signatures
-- LibreOffice (`soffice`) or Microsoft Word via COM for PDF export
+- PyMuPDF for built-in signed forms; optional LibreOffice or Microsoft Word for custom layouts
 
 ## Requirements
 
 - Python 3.12
-- LibreOffice on `PATH` or Microsoft Word on Windows for signed PDF export
-- Windows for Microsoft Word export. On Linux and macOS, use LibreOffice for PDF export.
+- For custom Word layouts, install LibreOffice on `PATH` or Microsoft Word on Windows.
 
 ## Setup
 
@@ -87,7 +86,7 @@ For production, set `DJANGO_DEBUG=False`, a unique `DJANGO_SECRET_KEY`, `ALLOWED
 
 ## Signed documents
 
-Built-in Word templates live in `rkive/templates/word_templates/`. Active templates uploaded through the admin override them. PDF export uses `soffice` when available, otherwise Microsoft Word on Windows, and fails if neither is available.
+Built-in Word templates live in `rkive/templates/word_templates/`. Active templates uploaded through the admin override them. PDF export uses `soffice` when available, then Microsoft Word on Windows, then a local PyMuPDF renderer for the built-in forms. Set `PORTABLE_PDF=1` to select that renderer directly (the default on PythonAnywhere). It uses `letterhead.png` derived from the shared EMF header and reflows the signed table onto one A4 page. Review the output before institutional use. Custom layouts may require an office installation.
 
 ## Checks
 
