@@ -52,7 +52,9 @@ class AccountAccessViewSet(UserViewSet):
         if self.action in ('create', 'set_username'):
             field = 'email' if self.action == 'create' else 'new_email'
             email = str(request.data.get(field, '')).strip()
-            if PendingRegistration.open_applications().filter(email__iexact=email).exists():
+            if (PendingRegistration.open_applications().filter(email__iexact=email).exists()
+                    or (self.action == 'set_username'
+                        and UserAccount.objects.filter(email__iexact=email).exclude(pk=request.user.pk).exists())):
                 raise ValidationError({field: 'This email address is unavailable.'})
 
     def get_throttles(self):

@@ -25,14 +25,37 @@ class ProfileSignatureTests(WorkflowTestBase):
         self.assertEqual(body['account_type'], 'student')
         self.assertFalse(body['has_signature'])
         res = self.client.patch('/api/profile/', {
-            'first_name': 'Updated', 'department': 'Computer Science',
+            'first_name': 'Updated',
         }, format='json')
         self.assertEqual(res.status_code, 200, _body(res))
         self.assertEqual(_body(res)['first_name'], 'Updated')
-        self.assertEqual(_body(res)['department'], 'Computer Science')
+        self.assertEqual(_body(res)['department'], 'Information Technology')
         self.student.refresh_from_db()
         self.assertEqual(self.student.first_name, 'Updated')
         self.assertTrue(AuditLog.objects.filter(action='user.profile_updated').exists())
+
+    def test_profile_department_is_locked(self):
+        self.client.force_authenticate(user=self.student)
+        res = self.client.patch('/api/profile/', {'department': 'Computer Science'}, format='json')
+        self.assertEqual(res.status_code, 403)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.department, 'Information Technology')
+
+    def test_change_email_requires_password_and_available_address(self):
+        self.client.force_authenticate(user=self.student)
+        def change(email, password):
+            return self.client.post('/api/users/set_email/', {
+                'new_email': email, 'current_password': password,
+            }, format='json')
+
+        self.assertEqual(change('updated@example.com', 'incorrect').status_code, 400)
+        self.assertEqual(change(self.member.email.upper(), 'pass12345').status_code, 400)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.email, 'student@example.com')
+        self.assertEqual(change('updated@example.com', 'pass12345').status_code, 204)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.email, 'updated@example.com')
+        self.assertTrue(self.student.is_active)
 
     def test_signature_upload_preview_and_remove(self):
         self.client.force_authenticate(user=self.student)

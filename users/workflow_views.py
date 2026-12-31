@@ -645,9 +645,8 @@ def _serialize_profile(user):
 class ProfileView(APIView):
     """The signed-in user's own profile (all roles).
 
-    Only basic profile fields are editable here; email and role are never
-    changed through this endpoint (role changes stay in Admin account
-    management with their existing authorization and audit trail).
+    Only names are editable here. Email changes require password confirmation
+    through the account endpoint. Administrators manage departments and roles.
     """
     permission_classes = [IsAuthenticated]
 
@@ -656,14 +655,14 @@ class ProfileView(APIView):
 
     def patch(self, request):
         user = request.user
-        if ('department' in request.data and is_department_head(user)
-                and (request.data.get('department') or '').strip() != user.department.strip()):
-            return _error('An administrator must change your managed department.', 403)
+        if ('department' in request.data
+                and str(request.data.get('department') or '').strip() != (user.department or '').strip()):
+            return _error('An administrator must change your department.', 403)
         changed = []
-        for field in ('first_name', 'last_name', 'department'):
+        for field in ('first_name', 'last_name'):
             if field in request.data:
                 value = (request.data.get(field) or '').strip()
-                if field in ('first_name', 'last_name') and not value:
+                if not value:
                     continue
                 if getattr(user, field) != value:
                     setattr(user, field, value)
