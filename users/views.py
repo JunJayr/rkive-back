@@ -1224,8 +1224,6 @@ class ManuscriptAdminListView(APIView):
             'application__panel2', 'application__panel3',
         ).all()
 
-        from .periods import in_period, period_ranges
-        qs = in_period(qs, period_ranges(request.GET.get('period')), 'created_at__date')
         status_filter = (request.GET.get('status') or '').strip()
         if status_filter:
             qs = qs.filter(status=status_filter)
@@ -1406,12 +1404,10 @@ class DocumentCountView(APIView):
                 'manuscripts_count': manuscripts_count,
             }, status=200)
 
-        from .periods import in_period, period_ranges
-        ranges = period_ranges(request.GET.get('period'))
-        app_qs = in_period(ApplicationDefense.objects.all(), ranges)
-        panel_qs = in_period(PanelApplication.objects.all(), ranges)
-        manuscript_qs = in_period(Manuscript.objects.all(), ranges, 'created_at__date')
-        pending_reviews = in_period(SubmissionReview.objects.filter(status='pending'), ranges, 'reviewed_at__date').count()
+        app_qs = ApplicationDefense.objects.all()
+        panel_qs = PanelApplication.objects.all()
+        manuscript_qs = Manuscript.objects.all()
+        pending_reviews = SubmissionReview.objects.filter(status='pending').count()
         return JsonResponse({
             'generated_documents_count': generated_docs_count,
             'manuscripts_count': manuscripts_count,
@@ -1420,7 +1416,6 @@ class DocumentCountView(APIView):
             'completed_defenses': app_qs.filter(defense_type='final').count(),
             'published_manuscripts': manuscript_qs.filter(status='approved').count(),
             'stages': {
-                'panel_nomination': panel_qs.count(),
                 'concept': app_qs.filter(defense_type='concept').count(),
                 'proposal': app_qs.filter(defense_type='proposal').count(),
                 'final_defense': app_qs.filter(defense_type='final').count(),

@@ -1,7 +1,5 @@
 from django.urls import path, re_path, include
 from rest_framework.routers import DefaultRouter
-from .availability import BlockView, VenueView
-from .periods import PeriodView
 from .views import(
     CustomProviderAuthView,
     CustomTokenObtainPairView,
@@ -254,12 +252,6 @@ urlpatterns = [
     path('panel/approvals/<int:approval_id>/signature/', PanelApprovalSignatureView.as_view()),
     path('panel/schedule/', PanelScheduleView.as_view()),
     path('staff/calendar/', StaffCalendarView.as_view()),
-    path('staff/periods/', PeriodView.as_view()),
-    path('staff/periods/<int:pk>/', PeriodView.as_view(http_method_names=['post', 'options'])),
-    path('staff/venues/', VenueView.as_view()),
-    path('staff/venues/<int:pk>/', VenueView.as_view(http_method_names=['post', 'options'])),
-    path('staff/blocks/', BlockView.as_view(http_method_names=['get', 'post', 'options'])),
-    path('staff/blocks/<int:pk>/', BlockView.as_view(http_method_names=['delete', 'options'])),
     path('panel/my-groups/', MyGroupsView.as_view()),
     path('panel/students/', PanelStudentsView.as_view()),
     path('panel/rosters/', PanelRosterView.as_view()),
