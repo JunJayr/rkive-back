@@ -22,7 +22,7 @@ Django REST API for RKIVE, a research defense management and repository system f
 
 - Python 3.12
 - LibreOffice on `PATH` or Microsoft Word on Windows for signed PDF export
-- Windows for Microsoft Word export. On Linux or macOS, remove the Windows-only `pywin32` requirement from `requirements.txt` and use LibreOffice for PDF export.
+- Windows for Microsoft Word export. On Linux and macOS, use LibreOffice for PDF export.
 
 ## Setup
 

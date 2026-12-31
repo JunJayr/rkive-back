@@ -220,6 +220,13 @@ CSRF_TRUSTED_ORIGINS = env_list(
 CORS_ALLOW_CREDENTIALS = env_flag('CORS_ALLOW_CREDENTIALS', True)
 if not DEBUG:
     DJOSER['EMAIL_FRONTEND_PROTOCOL'] = 'https'
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_SSL_REDIRECT = True
+    SECURE_HSTS_SECONDS = 3600
+    if env_flag('PYTHONANYWHERE'):
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+        AUTH_COOKIE_SAMESITE = 'Lax'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.1/ref/settings/#default-auto-field
