@@ -119,6 +119,9 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertTrue(revised['can_authorize'])
         self.assertEqual(_body(self.client.get(url, {'to': '2026-12-20'})), [])
         actor = self.p1.user
+        # The legacy fixture has only is_faculty. Role grants require an explicit faculty type.
+        actor.account_type = 'panel'
+        actor.save(update_fields=['account_type'])
         assign_role(actor, 'department_head', actor=self.admin)
         self.client.force_authenticate(actor)
         combined, = _body(self.client.get(url))
