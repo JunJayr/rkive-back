@@ -17,7 +17,8 @@ from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / '.env')
+DATA_DIR = Path(os.environ.get('RKIVE_DATA_DIR', BASE_DIR))
+load_dotenv(DATA_DIR / '.env')
 
 # Optional multi-college scope, e.g. {"dean@example.edu":["BSIT","BSCS"]}.
 # When configured, unlisted Deans have no college-wide application access.
@@ -114,7 +115,7 @@ WSGI_APPLICATION = 'rkive.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / env('DB_NAME', 'db.sqlite3'),
+        'NAME': DATA_DIR / env('DB_NAME', 'db.sqlite3'),
     }
 }
 
@@ -154,9 +155,9 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.1/howto/static-files/
 
 STATIC_URL = '/static/'
-STATIC_ROOT = os.path.join(BASE_DIR / 'static')
+STATIC_ROOT = os.path.join(DATA_DIR / 'static')
 MEDIA_URL = '/media/'
-MEDIA_ROOT = BASE_DIR / 'media'
+MEDIA_ROOT = DATA_DIR / 'media'
 PORTABLE_PDF = env_flag('PORTABLE_PDF', env_flag('PYTHONANYWHERE'))
 
 REST_FRAMEWORK = {
