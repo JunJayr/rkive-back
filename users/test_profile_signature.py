@@ -4,7 +4,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 
 from .models import (
-    ApplicationDefense, AuditLog, DefenseApprovalRecord, PanelApproval,
+    ApplicationDefense, AuditLog, DefenseApprovalRecord, Department, PanelApproval,
+    PendingRegistration, UserAccount,
 )
 from .test_workflow import WorkflowTestBase, _body, _signature_bytes
 from .workflow_services import (
@@ -41,7 +42,39 @@ class ProfileSignatureTests(WorkflowTestBase):
         self.student.refresh_from_db()
         self.assertEqual(self.student.department, 'Information Technology')
 
-    def test_change_email_requires_password_and_available_address(self):
+    def test_admin_and_dean_can_change_profile_department(self):
+        Department.objects.get_or_create(name='Computer Science')
+        dean = UserAccount.objects.create_user(
+            email='profile-dean@example.com', password='pass12345', account_type='dean',
+            first_name='Dean', last_name='Test', is_dean=True, is_student=False,
+        )
+        for user in (self.admin, dean):
+            self.client.force_authenticate(user=user)
+            res = self.client.patch('/api/profile/', {'department': 'Computer Science'}, format='json')
+            self.assertEqual(res.status_code, 200, _body(res))
+            user.refresh_from_db()
+            self.assertEqual(user.department, 'Computer Science')
+            res = self.client.patch('/api/profile/', {'department': 'Unknown department'}, format='json')
+            self.assertEqual(res.status_code, 400)
+
+    def test_profile_email_update(self):
+        PendingRegistration.objects.create(kind='student', full_name='Pending Applicant',
+                                           email='pending@example.com', department='IT')
+        self.client.force_authenticate(user=self.student)
+        for email in ('bad-email', '', self.member.email.upper(), 'PENDING@example.com'):
+            res = self.client.patch('/api/profile/', {'email': email, 'first_name': 'Changed'}, format='json')
+            self.assertEqual(res.status_code, 400, _body(res))
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.first_name, 'Juan')
+        res = self.client.patch('/api/profile/', {
+            'email': 'Updated@example.com', 'first_name': 'Updated',
+        }, format='json')
+        self.assertEqual(res.status_code, 200, _body(res))
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.email, 'updated@example.com')
+        self.assertEqual(self.student.first_name, 'Updated')
+
+    def test_djoser_change_email_requires_password_and_available_address(self):
         self.client.force_authenticate(user=self.student)
         def change(email, password):
             return self.client.post('/api/users/set_email/', {

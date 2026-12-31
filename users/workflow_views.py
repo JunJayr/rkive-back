@@ -4,7 +4,7 @@ from datetime import datetime
 
 from django.conf import settings
 from django.core import signing
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.db.models.functions import Lower, Trim
 from django.http import FileResponse, Http404, JsonResponse
@@ -13,6 +13,7 @@ from django.utils import timezone
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.serializers import EmailField
 from rest_framework.views import APIView
 from .panel_rosters import roster_groups, update_roster
 
@@ -645,8 +646,7 @@ def _serialize_profile(user):
 class ProfileView(APIView):
     """The signed-in user's own profile (all roles).
 
-    Only names are editable here. Email changes require password confirmation
-    through the account endpoint. Administrators manage departments and roles.
+    Users can edit names and email. Only admins and deans can edit department.
     """
     permission_classes = [IsAuthenticated]
 
@@ -655,23 +655,42 @@ class ProfileView(APIView):
 
     def patch(self, request):
         user = request.user
-        if ('department' in request.data
-                and str(request.data.get('department') or '').strip() != (user.department or '').strip()):
-            return _error('An administrator must change your department.', 403)
-        changed = []
+        changes = {}
+        if 'department' in request.data:
+            department = str(request.data.get('department') or '').strip()
+            if department != (user.department or '').strip():
+                if not (is_admin(user) or is_dean(user)):
+                    return _error('Only an administrator or dean can change your department.', 403)
+                if not department or not Department.objects.filter(name=department).exists():
+                    return _error('Select a valid department.')
+                changes['department'] = department
+        if 'email' in request.data:
+            email = EmailField(max_length=255).run_validation(request.data['email']).lower()
+            if email != user.email.lower():
+                if (UserAccount.objects.filter(email__iexact=email).exclude(pk=user.pk).exists()
+                        or PendingRegistration.open_applications().filter(email__iexact=email).exists()):
+                    return _error('This email address is unavailable.')
+                changes['email'] = email
         for field in ('first_name', 'last_name'):
             if field in request.data:
                 value = (request.data.get(field) or '').strip()
                 if not value:
                     continue
                 if getattr(user, field) != value:
-                    setattr(user, field, value)
-                    changed.append(field)
-        if changed:
-            user.save(update_fields=changed)
-            log_audit(user, 'user.profile_updated', target=user,
-                      summary='Updated own profile.',
-                      metadata={'fields': sorted(changed)}, request=request)
+                    changes[field] = value
+        if changes:
+            for field, value in changes.items():
+                setattr(user, field, value)
+            try:
+                with transaction.atomic():
+                    user.save(update_fields=list(changes))
+                    log_audit(user, 'user.profile_updated', target=user,
+                              summary='Updated own profile.',
+                              metadata={'fields': sorted(changes)}, request=request)
+            except IntegrityError:
+                if 'email' in changes and UserAccount.objects.filter(email__iexact=changes['email']).exclude(pk=user.pk).exists():
+                    return _error('This email address is unavailable.')
+                raise
         return Response(_serialize_profile(user))
 
 
