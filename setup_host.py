@@ -56,7 +56,9 @@ Virtualenv: {root}/.venv
 Static files: /static/ -> {root}/static
 Do not map /media/. Replace the WSGI file contents with:
 
+import os
 import sys
 sys.path.insert(0, {str(root)!r})
+os.environ['DJANGO_SETTINGS_MODULE'] = 'rkive.settings'
 from rkive.wsgi import application
 """)
