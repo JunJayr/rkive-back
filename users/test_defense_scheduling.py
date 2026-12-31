@@ -130,6 +130,31 @@ class DefenseSchedulingTests(WorkflowTestBase):
         self.assertFalse(department['can_reschedule'])
         self.assertFalse(department['can_authorize'])
 
+    def test_only_personal_availability_remains(self):
+        from datetime import timedelta
+        from .models import DefenseVenue, UnavailableSlot
+        blocks = '/api/staff/blocks/'
+        when = {'date': (timezone.localdate() + timedelta(days=30)).isoformat(),
+                'start_time': '09:00', 'end_time': '10:00'}
+        app = self.ready_app('Availability')
+        self.client.force_authenticate(self.admin)
+        for url in ('/api/staff/periods/', '/api/staff/venues/'):
+            self.assertEqual(self.client.get(url).status_code, 404)
+            self.assertEqual(self.client.post(url, {}).status_code, 404)
+        self.assertEqual(self.client.get(blocks).status_code, 403)
+        venue = DefenseVenue.objects.create(name='Room 101', key='room 101', capacity=20, active=False)
+        UnavailableSlot.objects.create(venue=venue, **when)
+        self.client.force_authenticate(self.p2.user)
+        self.assertEqual(_body(self.client.get(blocks)), [])
+        slot = _body(self.client.post(blocks, when))['id']
+        self.assertEqual(self.client.post(blocks, when).status_code, 409)
+        self.assertEqual(self.endorse(app, **when).status_code, 409)
+        self.assertEqual(self.client.delete(f'{blocks}{slot}/').status_code, 404)
+        self.client.force_authenticate(self.p2.user)
+        self.assertEqual(self.client.delete(f'{blocks}{slot}/').status_code, 204)
+        self.assertEqual(self.endorse(app, **when).status_code, 200)
+        self.assertEqual(self.client.post(blocks, when).status_code, 409)
+
     def alternate_roster(self):
         return [
             {'role': 'adviser', 'faculty_id': self.adv2.facultyID},

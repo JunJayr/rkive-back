@@ -660,6 +660,7 @@ class PanelApproval(models.Model):
 
 
 class AcademicPeriod(models.Model):
+    """Retained for existing installations only; no active reporting or management API."""
     year = models.PositiveSmallIntegerField()
     semester = models.CharField(max_length=60)
     start = models.DateField()
@@ -674,6 +675,7 @@ class AcademicPeriod(models.Model):
 
 
 class DefenseVenue(models.Model):
+    """Legacy inventory. Scheduling uses the defense's free-text location only."""
     name = models.CharField(max_length=120)
     key = models.CharField(max_length=360, unique=True)
     capacity = models.PositiveIntegerField()

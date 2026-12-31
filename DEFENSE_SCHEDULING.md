@@ -12,6 +12,7 @@ The assigned adviser sets the defense date, start and end times, and venue or me
 - Moving an endorsed defense requires a reason.
 - After final approval, the approving Dean can authorize a reissued signed PDF when calendar details are revised.
 - Schedule changes are kept as revisions for the current attempt.
+- Panelists and advisers manage their own unavailable times at `/api/staff/blocks/`. Legacy room closures and academic periods are retained only for data preservation and do not affect scheduling or reporting.
 
 ## Implementation
 
