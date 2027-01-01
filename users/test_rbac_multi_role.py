@@ -221,7 +221,11 @@ class MultiRoleRBACTests(APITestCase):
         self.assertEqual(self.client.get(f'{groups}{app.pk}/').status_code, 404)
         app.department = 'IT'
         app.save()
-        self.assertEqual(self.client.get(groups).data['count'], 1)
+        page = self.client.get(groups).data
+        self.assertEqual(page['count'], 1)
+        self.assertEqual(page['faculty']['email'], self.panel_user.email)
+        self.assertEqual(self.client.get(groups, {'role': 'chair'}).data['count'], 0)
+        self.assertEqual(self.client.get(groups, {'role': 'member'}).data['count'], 0)
         detail = self.client.get(f'{groups}{app.pk}/').data['detail']
         self.assertFalse(detail['can_edit_names'])
         self.assertEqual(detail['research']['research_title'], 'Private research')
@@ -232,6 +236,21 @@ class MultiRoleRBACTests(APITestCase):
         app.save()
         self.assertEqual(self.client.get(groups).data['count'], 0)
         self.assertEqual(self.client.get(groups, {'tab': 'completed'}).data['count'], 1)
+
+    def test_directory_filters_active_panel_duties_before_pagination(self):
+        faculty, _ = Faculty.objects.get_or_create(user=self.panel_user, defaults={'name': 'IT Faculty'})
+        for position in ('panel_chair', 'panel1', 'panel2'):
+            app = ApplicationDefense.objects.create(user=self.student, department='IT',
+                                                    research_title=position, status='submitted')
+            PanelAssignment.objects.create(application=app, panelist=faculty, attempt=1, position=position)
+        self.client.force_authenticate(self.head_user)
+        url = f'/api/faculty/workload/{faculty.pk}/'
+        chair = self.client.get(url, {'role': 'chair'}).data
+        self.assertEqual([row['research_title'] for row in chair['results']], ['panel_chair'])
+        members = self.client.get(url, {'role': 'member', 'page_size': 1}).data
+        self.assertEqual(members['count'], 2)
+        self.assertEqual(members['faculty']['chair'], 1)
+        self.assertEqual(members['faculty']['member'], 2)
 
     def test_directory_limits_faculty_and_drilldowns_by_role(self):
         url = '/api/faculty/workload/'

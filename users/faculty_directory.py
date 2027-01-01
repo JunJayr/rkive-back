@@ -131,6 +131,13 @@ def directory(user, params, faculty_id=None, group_id=None):
     person = faculty[faculty_id]
     if group_id is not None:
         return _detail(user, person, in_scope, group_id, positions, registrations)
+    # Keep the directory list aggregate-only. Show contact details after
+    # checking the requested faculty member belongs to the viewer's scope.
+    rows[faculty_id].update(title=person.title or '', email=person.user.email)
+    role = params.get('role')
+    if role in ('chair', 'member'):
+        positions = {pk: duty for pk, duty in positions.items() if duty == role}
+        registrations = []
     applications = ApplicationDefense.objects.filter(pk__in=positions).select_related(
         'user', 'nomination').prefetch_related('panel_assignments', 'group_members',
         'user__registration_proponents').annotate(_next_schedule_id=_next_schedule_subquery())
