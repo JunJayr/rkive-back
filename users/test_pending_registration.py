@@ -272,11 +272,17 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(self.client.get(monitor).data, [])
         self.auth(self.dh)
         self.assertEqual([row['status'] for row in self.client.get(monitor).data], ['submitted'])
+        pending_group, = self.client.get(monitor + '&include=groups').data
+        self.assertEqual(pending_group['stage'], 'Registration')
+        self.assertEqual(len(pending_group['members']), 2)
+        self.assertEqual(pending_group['members'][1]['student_number'], '2024-001')
         self.auth(self.adviser_user)
         review = f'/api/registration/public/student/{pending.pk}/review/'
         self.assertEqual(self.client.post(review, {'decision': 'approved'}, format='json').status_code, 200)
         self.auth(self.dh)
         self.assertEqual([row['status'] for row in self.client.get(monitor).data], ['approved'])
+        approved_group, = self.client.get(monitor + '&include=groups').data
+        self.assertEqual(approved_group['members'], pending_group['members'])
 
     def test_student_queue_scoped_to_assigned_adviser(self):
         self.submit_student()

@@ -218,7 +218,7 @@ class UserRoleView(APIView):
             'can_create_accounts': can_create_department_accounts(request.user),
             'can_manage_accounts': can_manage_accounts(request.user),
             'can_import_accounts': can_import_accounts(request.user),
-            'can_assign_panels': bool(is_department_head(request.user)),
+            'can_assign_panels': is_panel,
             'panel_registration_eligibility': panel_eligibility,
             'panel_registration_approved': bool(panel_eligibility['eligible']),
             'can_accept_panel_invitations': bool(panel_eligibility['eligible']),

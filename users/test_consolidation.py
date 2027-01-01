@@ -543,7 +543,7 @@ class NominationAndDefenseChainTests(WorkflowTestBase):
             'full_name': 'Spare Panel', 'email': spare_user.email, 'department': DEPT,
         }, SimpleUploadedFile('spare.png', _png(), content_type='image/png'))
         review_panel_registration(reg, self.head, 'approved')
-        extra = assign_panelist(app, spare, 'extra', self.head, reason='New specialist needed')
+        extra = assign_panelist(app, spare, 'extra', app.adviser.user, reason='New specialist needed')
         app.refresh_from_db()
         self.assertTrue(is_endorsed_for_attempt(app) is False)  # panel change invalidated
         self.assertEqual(app.status, 'submitted')
@@ -631,7 +631,7 @@ class ScheduleConflictTests(WorkflowTestBase):
             proponents=[{'name': 'J'}, {'name': 'M'}, {'name': 'A'}],
         )
         # A new direct assignment still has to pass the conflict check.
-        assignment = assign_panelist(app2, self.p3, 'panel1', self.head, reason='Replacement')
+        assignment = assign_panelist(app2, self.p3, 'panel1', app2.adviser.user, reason='Replacement')
         DefenseSchedule.objects.create(
             application=app2, stage='concept', attempt=app2.current_attempt,
             defense_date='2026-12-21', start_time='10:00', end_time='12:00',
@@ -686,9 +686,9 @@ class SecurityAndRoleTests(WorkflowTestBase):
             is_faculty=True, is_student=False, department=DEPT,
         )
         faculty = Faculty.objects.get(user=unapproved)
-        app = self.make_app('concept', title='Unapproved Research')
+        app = self.make_app('concept', title='Unapproved Research', adviser=self.p1)
         with self.assertRaises(WorkflowError):
-            assign_panelist(app, faculty, 'extra', self.head)
+            assign_panelist(app, faculty, 'extra', self.p1.user)
         assignment = PanelAssignment.objects.create(
             application=app, panelist=faculty, position='extra',
             attempt=app.current_attempt, response='pending', assigned_by=self.head,

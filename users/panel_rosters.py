@@ -4,7 +4,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models import ApplicationDefense, Faculty, Notification, PanelApplication, UserAccount
-from .services import get_faculty_profile, is_admin, log_audit, has_role, has_any_role
+from .services import get_faculty_profile, is_admin, log_audit, has_role
 from .workflow_services import (
     WorkflowError, _can_act_as_adviser_for_app, _panel_registration_ok_for_faculty, _start_nomination_attempt,
     cancel_schedule,
@@ -16,15 +16,15 @@ from .workflow_services import (
 
 def _authority(actor, student, nomination):
     department = student.registration_department or student.department or (nomination and nomination.department)
-    if not actor.is_active:
+    if not actor.is_active or is_admin(actor):
         return None
-    if can_manage_department(actor, department):
-        return 'department_head'
     adviser_id = (nomination and nomination.adviser_id) or student.registration_adviser_id
     if has_role(actor, 'panel') and adviser_id:
         faculty = get_faculty_profile(actor)
         if faculty and faculty.pk == adviser_id:
             return 'adviser'
+    if can_manage_department(actor, department):
+        return 'department_head'
     return None
 
 
@@ -55,35 +55,31 @@ def _group(student, nomination, authority):
 
 
 def roster_groups(actor, student_id=None):
-    if not has_any_role(actor, 'department_head', 'panel') or not actor.is_active:
-        raise WorkflowError('Only assigned advisers and Department Heads may manage rosters.', 'forbidden')
+    if not has_role(actor, 'panel') or not actor.is_active or is_admin(actor):
+        raise WorkflowError('Only assigned advisers may access the panel editor.', 'forbidden')
+    faculty = get_faculty_profile(actor)
+    if not faculty:
+        return []
     students = UserAccount.objects.filter(
         Q(registration_status='approved') | Q(registration_legacy_exempt=True),
         is_active=True, account_type='student',
     ).prefetch_related('registration_proponents').order_by('last_name', 'pk')
     if student_id is not None:
-        if not student_id.isdecimal() or len(student_id) > 18 or not has_role(actor, 'panel'):
+        if not student_id.isdecimal() or len(student_id) > 18:
             return []
         students = students.filter(pk=student_id)
-    if student_id is not None or (has_role(actor, 'panel') and not has_role(actor, 'department_head')):
-        faculty = get_faculty_profile(actor)
-        if not faculty:
-            return []
-        students = students.filter(Q(registration_adviser=faculty) | Q(
-            pk__in=PanelApplication.objects.filter(adviser=faculty).values('user_id')))
+    students = students.filter(Q(registration_adviser=faculty) | Q(
+        pk__in=PanelApplication.objects.filter(adviser=faculty).values('user_id')))
     result = []
     for student in students:
         if not student_registration_gate(student)[0]:
             continue
         nominations = list(PanelApplication.objects.filter(user=student).order_by('-pk'))
         for nomination in nominations or [None]:
-            role = _authority(actor, student, nomination)
-            if student_id is not None:
-                if ((nomination and nomination.adviser_id) or student.registration_adviser_id) != faculty.pk:
-                    continue
-                role = 'adviser'
-            if role and not (nomination and nomination.defenses.filter(defense_type='final', status='approved').exists()):
-                group = _group(student, nomination, role)
+            if ((nomination and nomination.adviser_id) or student.registration_adviser_id) != faculty.pk:
+                continue
+            if not (nomination and nomination.defenses.filter(defense_type='final', status='approved').exists()):
+                group = _group(student, nomination, 'adviser')
                 if student_id is not None:
                     group['faculty_roster'] = roster_with_departments(group['faculty_roster'])
                 result.append(group)
@@ -140,6 +136,15 @@ def update_roster(actor, data):
         raise WorkflowError('This group has completed its defenses.', 'locked')
     previous = _group(student, nom, role)
     old = previous['faculty_roster']
+    # Transferring supervision is separate from choosing a chair and members.
+    if role == 'department_head':
+        entries = data.get('faculty_roster')
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise WorkflowError('Select a valid roster.')
+        def committee(roster):
+            return [(e.get('role'), e.get('faculty_id')) for e in roster if e.get('role') != 'adviser']
+        if not nom or committee(entries) != committee(old):
+            raise WorkflowError('Only the assigned adviser may change the panel.', 'forbidden')
     if data.get('attempt', previous['attempt']) != previous['attempt'] or (
             'previous_ids' in data and data['previous_ids'] != [e['faculty_id'] for e in old]):
         raise WorkflowError('The roster changed. Refresh before saving.', 'conflict')

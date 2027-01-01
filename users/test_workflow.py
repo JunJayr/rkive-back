@@ -288,7 +288,7 @@ class WorkflowTestBase(MediaIsolatedTestCase, APITestCase):
         return app
 
     def assign(self, app, faculty, position='extra', actor=None):
-        self.client.force_authenticate(user=actor or self.head)
+        self.client.force_authenticate(user=actor or app.adviser.user)
         return self.client.post(
             f'/api/applications/{app.applicationID}/panel/',
             {'faculty_id': faculty.facultyID, 'position': position},
@@ -333,7 +333,7 @@ class RoleAndAccountScopeTests(WorkflowTestBase):
         self.assertEqual(data['account_type'], 'department_head')
         self.assertTrue(data['is_department_head'])
         self.assertTrue(data['can_create_accounts'])
-        self.assertTrue(data['can_assign_panels'])
+        self.assertFalse(data['can_assign_panels'])
         self.assertFalse(data['can_manage_settings'])
 
         self.client.force_authenticate(user=self.admin)
@@ -470,7 +470,8 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         self.assertEqual(final.status_code, 201, _body(final))
 
     def test_panel_visibility_authorization_and_submission_blockers(self):
-        app = self.make_app('final', status='draft')
+        app = self.make_app('final', status='draft', adviser=self.p5)
+        self.assertEqual(self.assign(app, self.p1, 'panel_chair', actor=self.head).status_code, 403)
         self.client.force_authenticate(user=self.student)
         detail = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
         self.assertEqual(detail['panel'], [])
@@ -514,7 +515,7 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         self.assertEqual(fixed.status_code, 403, _body(fixed))
 
     def test_declined_panelist_is_replaced_with_history_preserved(self):
-        app = self.make_app('final')
+        app = self.make_app('final', adviser=self.p5)
         for faculty, position in ((self.p1, 'panel_chair'), (self.p2, 'panel1'), (self.p3, 'panel2')):
             self.assertEqual(self.assign(app, faculty, position).status_code, 201)
 
@@ -526,7 +527,7 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         detail = _body(self.client.get(f'/api/applications/{app.applicationID}/'))
         self.assertTrue(any('Declined' in reason for reason in detail['submit_blockers']))
 
-        self.client.force_authenticate(user=self.head)
+        self.client.force_authenticate(user=self.p5.user)
         replacement = self.client.post(
             f'/api/applications/{app.applicationID}/panel/',
             {
@@ -548,8 +549,8 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         self.accept_all(app)
         self.assertEqual(self.submit(app).status_code, 200)
 
-    def test_panel_lock_requires_explicit_department_head_correction(self):
-        app = self.make_app('final')
+    def test_panel_lock_requires_explicit_adviser_correction(self):
+        app = self.make_app('final', adviser=self.p5)
         for faculty, position in ((self.p1, 'panel_chair'), (self.p2, 'panel1'), (self.p3, 'panel2')):
             self.assertEqual(self.assign(app, faculty, position).status_code, 201)
         self.accept_all(app)
@@ -559,6 +560,8 @@ class StageAndPanelWorkflowTests(WorkflowTestBase):
         assignment = app.panel_assignments.filter(panelist=self.p3).first()
 
         self.client.force_authenticate(user=self.head)
+        self.assertEqual(self.client.post(f'/api/applications/{app.pk}/panel/unlock-correction/').status_code, 403)
+        self.client.force_authenticate(user=self.p5.user)
         locked = self.client.delete(
             f'/api/applications/{app.applicationID}/panel/{assignment.assignmentID}/'
         )
@@ -1405,7 +1408,7 @@ class LegacyCompatibilityTests(WorkflowTestBase):
 
         app = self.make_app('final')
         response = self.assign(app, self.p1, 'panel_chair', actor=legacy)
-        self.assertEqual(response.status_code, 201, _body(response))
+        self.assertEqual(response.status_code, 403, _body(response))
 
     def test_legacy_application_review_does_not_satisfy_stage_gate(self):
         # Legacy SubmissionReview approvals no longer credit any stage;

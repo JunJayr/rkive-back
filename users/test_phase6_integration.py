@@ -498,9 +498,9 @@ class Phase6IntegrationTests(MediaIsolatedTestCase, APITestCase):
         app = ApplicationDefense.objects.create(
             user=self.make_student('assign-student@example.com'),
             defense_type='concept', status='draft', department=self.dept,
-            research_title='Assign Test', lead_researcher='Stu Dent',
+            research_title='Assign Test', lead_researcher='Stu Dent', adviser=self.adviser,
         )
-        self.auth(self.dh)
+        self.auth(self.adviser_user)
         res = c.post(f'/api/applications/{app.applicationID}/panel/', {
             'faculty_id': unreg_faculty.facultyID, 'position': 'panel1',
         }, format='json')

@@ -5,7 +5,7 @@ from datetime import datetime
 from django.conf import settings
 from django.core import signing
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.db.models.functions import Lower, Trim
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404
@@ -530,7 +530,7 @@ class PanelNominationSubmitView(APIView):
             return _error('Only a member of the research group may submit this nomination.', 403,
                           code='forbidden')
         if 'replacements' in request.data:
-            return _error('Only your adviser or Department Head may select replacements.', 403)
+            return _error('Only your assigned adviser may select panel replacements.', 403)
         if nomination.status in ('submitted', 'pending', 'approved'):
             payload = serialize_nomination(nomination, request.user)
             payload['already_submitted'] = True
@@ -561,7 +561,40 @@ class PanelNominationReviseView(APIView):
         return Response(serialize_nomination(nomination, request.user))
 
 
-def _department_student_monitor(actor):
+def _monitor_details(row, registration, notes, nomination=None, defense=None, faculty=None):
+    """Expose only the group and committee fields displayed in department monitoring."""
+    research = defense or nomination
+    lead = (defense and defense.lead_researcher) or (nomination and nomination.lead_researcher) or next(
+        (p['name'] for p in registration if p.get('is_lead')), row['name'])
+    numbers = {p['name'].strip().casefold(): p.get('student_number', '') for p in registration}
+    proponents = (defense and defense.proponents) or (nomination and nomination.proponents)
+    names = [p['name'] for p in normalize_proponents(proponents or registration)]
+    if lead and lead not in names:
+        names.insert(0, lead)
+    row['members'] = [{'name': name, 'student_number': numbers.get(name.casefold(), ''),
+                       'is_lead': name == lead} for name in names]
+    row['notes'] = notes
+    row['title'] = (defense and defense.research_title) or (nomination and nomination.research_title) or ''
+    row['stage'] = 'Registration'
+    if nomination:
+        row['stage'] = STAGE_LABELS['panel_nomination']
+    if defense and (not nomination or nomination.status == 'approved'):
+        row['stage'] = STAGE_LABELS.get(stage_of(defense), 'Defense')
+    roster = (defense and defense.faculty_roster) or (nomination and nomination.faculty_roster) or []
+    entries = [(p['role'], p.get('name') or faculty.get(p.get('faculty_id')))
+               for p in roster if isinstance(p, dict) and p.get('role')]
+    entries = [(role, name) for role, name in entries if name]
+    if research and not entries:
+        entries = [(role, faculty[pk]) for role in ('adviser', 'panel_chair', 'panel1', 'panel2', 'panel3')
+                   if (pk := getattr(research, f'{role}_id')) in faculty]
+    positions = dict(entries)
+    row['adviser'] = positions.get('adviser') or row['adviser']
+    row['chair'] = positions.get('panel_chair', '')
+    row['panel'] = [name for role, name in entries if role not in ('adviser', 'panel_chair')]
+    return row
+
+
+def _department_student_monitor(actor, groups=False):
     """Read-only registration summaries. Approval stays in the adviser's queue."""
     if not is_department_head(actor):
         return _error('Only Department Heads can monitor department registrations.', 403)
@@ -590,10 +623,50 @@ def _department_student_monitor(actor):
         return {'key': key, 'name': name, 'adviser': adviser.name if adviser else '',
                 'status': status, 'submitted_at': submitted_at.isoformat() if submitted_at else ''}
 
-    rows = [summary(f'student-{s.pk}', full_name(s), s.registration_adviser,
-                    s.registration_status, s.registration_submitted_at) for s in accounts]
-    rows.extend(summary(f'applicant-{s.pk}', s.full_name or full_name(s), s.adviser,
-                        s.status, s.submitted_at) for s in applicants)
+    if groups:
+        def scoped(model):
+            return model.objects.annotate(dept=Lower(Trim('department'))).filter(
+                Q(dept__in=labels) | Q(dept='') | Q(dept__isnull=True)
+            ).only('user_id', 'research_title', 'lead_researcher', 'proponents', 'faculty_roster',
+                   'adviser_id', 'panel_chair_id', 'panel1_id', 'panel2_id', 'panel3_id', 'status',
+                   *(['nomination_id', 'defense_type'] if model is ApplicationDefense else [])).order_by('-pk')
+
+        faculty = dict(Faculty.objects.values_list('pk', 'name'))
+        accounts = accounts.prefetch_related(
+            'registration_proponents',
+            Prefetch('panel_defenses', queryset=scoped(PanelApplication), to_attr='nominations'),
+            Prefetch('application_defenses', queryset=scoped(ApplicationDefense), to_attr='defenses'),
+        )
+    rows = []
+    for s in accounts:
+        base = summary(f'student-{s.pk}', full_name(s), s.registration_adviser,
+                       s.registration_status, s.registration_submitted_at)
+        if not groups:
+            rows.append(base)
+            continue
+        registration = [{'name': p.name, 'is_lead': p.is_lead, 'student_number': p.student_number}
+                        for p in s.registration_proponents.all()]
+        # One row per nomination, including any successive defense stages. Older
+        # defenses without a nomination are grouped by their research title.
+        projects = {n.pk: (n, None) for n in s.nominations}
+        stages = {'concept': 1, 'proposal': 2, 'final': 3}
+        by_title = {n.research_title.strip().casefold(): n.pk for n in s.nominations if n.research_title}
+        for app in s.defenses:
+            if app.nomination_id and app.nomination_id not in projects:
+                continue
+            title = (app.research_title or '').strip().casefold()
+            key = app.nomination_id or by_title.get(title, title)
+            nom, current = projects.get(key, (None, None))
+            if not current or stages.get(stage_of(app), 0) > stages.get(stage_of(current), 0):
+                projects[key] = (nom, app)
+        for nom, app in projects.values() or [(None, None)]:
+            row = base.copy()
+            if nom or app:
+                row['key'] += f'-nom-{nom.pk}' if nom else f'-app-{app.pk}'
+            rows.append(_monitor_details(row, registration, s.registration_reason, nom, app, faculty))
+    for s in applicants:
+        row = summary(f'applicant-{s.pk}', s.full_name or full_name(s), s.adviser, s.status, s.submitted_at)
+        rows.append(_monitor_details(row, s.proponents or [], s.decision_reason) if groups else row)
     return Response(sorted(rows, key=lambda row: row['submitted_at'], reverse=True))
 
 
@@ -603,7 +676,7 @@ class StudentRegistrationView(APIView):
     def get(self, request):
         scope = (request.GET.get('scope') or '').strip()
         if scope == 'department':
-            return _department_student_monitor(request.user)
+            return _department_student_monitor(request.user, groups=request.GET.get('include') == 'groups')
         if scope == 'assigned':
             if not has_role(request.user, 'panel'):
                 return _error('Only assigned advisers can access this queue.', 403)
@@ -1003,22 +1076,17 @@ class PanelAssignmentView(APIView):
     def post(self, request, application_id):
         app = self._load(application_id)
         if not can_assign_panels(request.user, app):
-            return _error('Only the Department Head for this department may assign panelists.', 403)
+            return _error('Only the assigned adviser may assign panelists on an editable defense.', 403)
         faculty_id = request.data.get('faculty_id') or request.data.get('panelist_id')
         faculty = Faculty.objects.filter(facultyID=faculty_id).first()
         if not faculty:
             return _error('A valid faculty member is required.')
         position = request.data.get('position') or 'extra'
         replace_id = request.data.get('replace_assignment_id') or None
-        # A locked panel must be unlocked explicitly by the Department Head via
-        # the correction endpoint; clients cannot bypass the lock with a flag.
-        # Department Head can perform explicit post-lock correction via this endpoint by
-        # passing correction=true (backward-compatible with older clients/tests).
-        correction = str(request.data.get('correction', '')).lower() in ('1','true','yes')
         try:
             assignment = assign_panelist(
                 app, faculty, position, request.user,
-                replace_assignment=replace_id, correction=correction, reason=request.data.get('reason') or '',
+                replace_assignment=replace_id, reason=request.data.get('reason') or '',
             )
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
@@ -1031,17 +1099,8 @@ class PanelAssignmentRemoveView(APIView):
 
     def delete(self, request, application_id, assignment_id):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
-        assignment = PanelAssignment.objects.filter(
-            assignmentID=assignment_id, application=app,
-            attempt=app.current_attempt, is_active=True,
-        ).first()
-        # Legacy Department Head correction flow, or the audited
-        # reassignment authority (Department Head / Dean / assigned
-        # Adviser for panelist positions). The service re-validates.
-        if not can_assign_panels(request.user, app) and not (
-            assignment is not None and reassignment_role(request.user, app, assignment)
-        ):
-            return _error('Only the Department Head, the Dean, or the assigned Adviser may remove panelists.', 403)
+        if reassignment_role(request.user, app) != 'adviser':
+            return _error('Only the assigned adviser may remove panelists.', 403)
         try:
             remove_panelist(
                 app, assignment_id, request.user, correction=False,
@@ -1055,8 +1114,8 @@ class PanelAssignmentRemoveView(APIView):
 class PanelAssignmentReplaceView(APIView):
     """Audited, reason-required reassignment of one application assignment.
 
-    Department Heads and the Dean may replace any assignment (including
-    the Adviser); the assigned Adviser may replace panelists only.
+    Department heads may transfer supervision. Only the assigned adviser
+    may replace the chair or members.
     Research-group students instead record a reassignment request
     (notifications + audit) without changing the assignment.
     """
@@ -1095,7 +1154,7 @@ class PanelAssignmentReplaceView(APIView):
         except WorkflowError as exc:
             return _workflow_error_response(exc, request)
         return _error(
-            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
+            'Only the assigned adviser may replace panelists. Adviser transfers require the department head.',
             403, code='forbidden',
         )
 
@@ -1143,7 +1202,7 @@ class PanelCorrectionUnlockView(APIView):
     def post(self, request, application_id):
         app = get_object_or_404(ApplicationDefense, applicationID=application_id)
         if not can_assign_panels(request.user, app):
-            return _error('Only the Department Head for this department may correct panel assignments.', 403)
+            return _error('Only the assigned adviser may correct an editable panel.', 403)
         try:
             unlock_panel_for_correction(app, request.user)
         except WorkflowError as exc:
@@ -2019,5 +2078,5 @@ class WorkflowStatusView(APIView):
             'account_type': get_account_type(request.user),
             'can_manage_system': is_admin(request.user),
             'can_manage_settings': can_manage_settings(request.user),
-            'can_assign_panels': is_department_head(request.user),
+            'can_assign_panels': has_role(request.user, 'panel'),
         })

@@ -54,10 +54,16 @@ class ReassignmentTests(WorkflowTestBase):
     def _replace_url(self, app, assignment_id):
         return f'/api/applications/{app.applicationID}/panel/{assignment_id}/replace/'
 
-    def test_dh_replaces_panelist_with_reason_and_fresh_invitation(self):
+    def test_only_assigned_adviser_replaces_panelist_with_reason_and_fresh_invitation(self):
         app = self._seeded_app('Replace Panelist Research')
         old = self._assignment(app, 'panel1')
-        self.client.force_authenticate(user=self.head)
+        for actor in (self.head, self.dean, self.p2.user):
+            self.client.force_authenticate(user=actor)
+            response = self.client.post(self._replace_url(app, old.pk), {
+                'faculty_id': self.outsider.pk, 'reason': 'Panelist on leave.',
+            }, format='json')
+            self.assertEqual(response.status_code, 403)
+        self.client.force_authenticate(user=self.p1.user)
         res = self.client.post(
             self._replace_url(app, old.assignmentID),
             {'faculty_id': self.outsider.facultyID, 'reason': 'Panelist on leave.'},
@@ -80,7 +86,7 @@ class ReassignmentTests(WorkflowTestBase):
         self.assertEqual(audit.metadata['reason'], 'Panelist on leave.')
         self.assertEqual(audit.metadata['previous_faculty_id'], self.p3.facultyID)
         self.assertEqual(audit.metadata['new_faculty_id'], self.outsider.facultyID)
-        self.assertEqual(audit.metadata['actor_role'], 'department_head')
+        self.assertEqual(audit.metadata['actor_role'], 'panel')
         self.assertTrue(Notification.objects.filter(
             recipient=self.outsider.user, category='panel_assignment',
         ).exists())
@@ -91,7 +97,7 @@ class ReassignmentTests(WorkflowTestBase):
     def test_reason_is_required_for_replacement(self):
         app = self._seeded_app('Reason Required Research')
         old = self._assignment(app, 'panel1')
-        self.client.force_authenticate(user=self.head)
+        self.client.force_authenticate(user=self.p1.user)
         res = self.client.post(
             self._replace_url(app, old.assignmentID),
             {'faculty_id': self.outsider.facultyID},
@@ -190,7 +196,7 @@ class ReassignmentTests(WorkflowTestBase):
         with self.assertRaises(WorkflowError):
             respond_to_assignment(adviser_assignment, self.p1.user, True, signature_consent=True)
 
-    def test_only_dean_can_reassign_after_final_approval(self):
+    def test_final_approval_locks_panel_for_every_role(self):
         app = self._seeded_app('Final Approval Research')
         app.status = 'approved'
         app.dean_approved_at = timezone.now()
@@ -212,19 +218,24 @@ class ReassignmentTests(WorkflowTestBase):
             {'faculty_id': self.outsider.facultyID, 'reason': 'Dean-authorized correction.'},
             format='json',
         )
-        self.assertEqual(res.status_code, 201, _body(res))
+        self.assertEqual(res.status_code, 403, _body(res))
+        self.client.force_authenticate(user=self.p1.user)
+        res = self.client.post(self._replace_url(app, panel1.pk), {
+            'faculty_id': self.outsider.pk, 'reason': 'After final approval.',
+        }, format='json')
+        self.assertIn(res.status_code, (403, 409))
         app.refresh_from_db()
-        self.assertEqual(app.status, 'submitted')
-        self.assertIsNone(app.dean_approved_at)
-        self.assertFalse(app.final_approval_signature)
-        new_assignment = self._assignment(app, 'panel1')
-        self.assertEqual(new_assignment.panelist_id, self.outsider.facultyID)
-        self.assertEqual(new_assignment.response, 'pending')
+        self.assertEqual(app.status, 'approved')
+        self.assertTrue(app.final_approval_signature)
+        self.assertEqual(self._assignment(app, 'panel1'), panel1)
 
-    def test_remove_panelist_with_reason_by_dh(self):
+    def test_remove_panelist_with_reason_by_adviser(self):
         app = self._seeded_app('Remove Panelist Research')
         panel1 = self._assignment(app, 'panel1')
         self.client.force_authenticate(user=self.head)
+        url = f'/api/applications/{app.pk}/panel/{panel1.pk}/'
+        self.assertEqual(self.client.delete(url, {'reason': 'Withdrawn'}, format='json').status_code, 403)
+        self.client.force_authenticate(user=self.p1.user)
         res = self.client.delete(
             f'/api/applications/{app.applicationID}/panel/{panel1.assignmentID}/',
             {'reason': 'Withdrew from panel.'}, format='json',
@@ -238,6 +249,10 @@ class ReassignmentTests(WorkflowTestBase):
     def test_nomination_roster_replacement_and_student_request(self):
         nom = self.make_nomination('Nomination Replace Research', status='submitted')
         self.client.force_authenticate(user=self.head)
+        self.assertEqual(self.client.post(f'/api/panel-nominations/{nom.pk}/replace/', {
+            'role': 'panel1', 'faculty_id': self.outsider.pk, 'reason': 'Unavailable',
+        }, format='json').status_code, 403)
+        self.client.force_authenticate(user=self.p1.user)
         res = self.client.post(
             f'/api/panel-nominations/{nom.panelID}/replace/',
             {'role': 'panel1', 'faculty_id': self.outsider.facultyID,

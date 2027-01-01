@@ -276,14 +276,14 @@ def can_submit_for_group(user, app):
 
 
 def can_assign_panels(user, app):
-    """Department Head panel assignment permission.
+    """Assigned adviser panel assignment permission.
 
     Allowed on drafts and, critically, on a submitted application whose
     endorsement was invalidated for panel reselection (status returns to
     'submitted' with panel_locked=False and no current endorsement).
     Locked/endorsed/in-review applications stay closed.
     """
-    if nomination_in_progress(app) or not can_manage_department(user, app.department):
+    if nomination_in_progress(app) or reassignment_role(user, app) != 'adviser':
         return False
     if app.status in ('approved', 'adviser_endorsed', 'panel_review', 'recommended'):
         return False
@@ -3117,12 +3117,8 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     if nomination_in_progress(app):
         raise WorkflowError('Use Manage Panel Roster to update an unapproved nomination.', 'locked')
     previous_status = app.status
-    was_approved = app.status == 'approved'
-    if was_approved and not has_role(actor, 'dean'):
-        raise WorkflowError(
-            'Panel assignments are fixed after final approval. Only the Dean may authorize a post-approval reassignment.',
-            'locked',
-        )
+    if app.status == 'approved':
+        raise WorkflowError('Panel assignments are fixed after final approval.', 'locked')
     if not eligible_nominee(faculty):
         raise WorkflowError('Choose an active, eligible faculty account.', 'invalid')
     if (app.nomination_id or app.status != 'draft') and not (reason or '').strip():
@@ -3135,7 +3131,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
     if app.panel_locked and not correction and not (replace_assignment and (reason or '').strip()):
         raise WorkflowError(
             'The panel is locked because all assigned panelists accepted. '
-            'Use the Department Head correction action before changing it.',
+            'The assigned adviser must unlock it before making corrections.',
             'locked',
         )
     old = None
@@ -3154,6 +3150,8 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         if app.nomination_id:
             raise WorkflowError('Use Manage Panel Roster to transfer this group.', 'locked')
         validate_registration_adviser(faculty.pk)
+    elif reassignment_role(actor, app) != 'adviser':
+        raise WorkflowError('Only the assigned adviser may change this panel.', 'forbidden')
 
     existing = active_assignments(app)
     considered = existing.exclude(assignmentID=old.assignmentID) if old else existing
@@ -3168,8 +3166,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         position != 'adviser' and faculty.pk == app.adviser_id
     ):
         raise WorkflowError('Panelists must be distinct.', 'duplicate')
-    # A panelist who declined this application must not be silently
-    # re-added (Department Head corrections excepted and audited).
+    # A panelist who declined this application must not be silently re-added.
     if not correction and PanelAssignment.objects.filter(
         application=app, panelist=faculty, response='declined',
     ).exists():
@@ -3179,8 +3176,7 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
         )
 
     changed_after_endorsement = bool(
-        was_approved
-        or app.adviser_endorsed_at or is_endorsed_for_attempt(app)
+        app.adviser_endorsed_at or is_endorsed_for_attempt(app)
         or app.status in ('adviser_endorsed', 'panel_review', 'recommended')
     )
     assignment = PanelAssignment.objects.create(
@@ -3208,12 +3204,6 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
             invalidation_reason += f' Reason: {reason.strip()}'
         _invalidate_endorsement_for_reselection(app, actor=actor, reason=invalidation_reason)
         assignment = active_assignments(app).get(panelist=faculty)
-        if was_approved:
-            # Dean-authorized post-approval reassignment: the final
-            # approval is superseded (history preserved in approval
-            # records) and must be re-earned through the full chain.
-            app.final_approval_signature = None
-            app.save(update_fields=['final_approval_signature'])
     log_audit(
         actor,
         'application.panel_reassignment' if old else (
@@ -3269,16 +3259,15 @@ def assign_panelist(app, faculty, position, actor, replace_assignment=None, corr
 @transaction.atomic
 def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
     _lock_attempt(app)
+    if reassignment_role(actor, app) != 'adviser':
+        raise WorkflowError('Only the assigned adviser may remove panelists.', 'forbidden')
     if nomination_in_progress(app):
         raise WorkflowError('The roster is controlled by the pending nomination.', 'locked')
     previous_status = app.status
-    if app.status == 'approved' and not has_role(actor, 'dean'):
-        raise WorkflowError(
-            'Panel assignments are fixed after final approval. Only the Dean may authorize a post-approval reassignment.',
-            'locked',
-        )
+    if app.status == 'approved':
+        raise WorkflowError('Panel assignments are fixed after final approval.', 'locked')
     if app.panel_locked and not correction:
-        raise WorkflowError('The panel is locked; use the Department Head correction action.', 'locked')
+        raise WorkflowError('The panel is locked; the assigned adviser must unlock it first.', 'locked')
     if (app.nomination_id or app.status != 'draft') and not (reason or '').strip():
         raise WorkflowError('Provide a reason for changing this panel.', 'reason_required')
     assignment = PanelAssignment.objects.filter(
@@ -3290,11 +3279,9 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
     if assignment.position == 'adviser':
         raise WorkflowError('The Adviser assignment cannot be removed; replace it with a new Adviser instead.', 'invalid')
     changed_after_endorsement = bool(
-        app.status == 'approved'
-        or app.adviser_endorsed_at or is_endorsed_for_attempt(app)
+        app.adviser_endorsed_at or is_endorsed_for_attempt(app)
         or app.status in ('adviser_endorsed', 'panel_review', 'recommended')
     )
-    was_approved = app.status == 'approved'
     assignment.is_active = False
     assignment.save(update_fields=['is_active', 'updated_at'])
     app.panel_locked = False
@@ -3305,9 +3292,6 @@ def remove_panelist(app, assignment_id, actor, correction=False, reason=''):
         if (reason or '').strip():
             invalidation_reason += f' Reason: {reason.strip()}'
         _invalidate_endorsement_for_reselection(app, actor=actor, reason=invalidation_reason)
-        if was_approved:
-            app.final_approval_signature = None
-            app.save(update_fields=['final_approval_signature'])
     log_audit(actor, 'application.panel_removed', target=app,
               summary=f'Removed {assignment.panelist} from the panel.',
               metadata={
@@ -3347,12 +3331,8 @@ def reassignment_role(user, app, assignment=None):
         return None
     if assignment is not None and assignment.position == 'adviser':
         return 'department_head' if can_manage_department(user, app.department) else None
-    if can_manage_department(user, app.department):
-        return 'department_head'
-    if has_role(user, 'dean'):
-        return 'dean'
     if _can_act_as_adviser_for_app(user, app) and (
-            not app.nomination_id or not app.nomination.adviser_id or app.nomination.adviser_id == app.adviser_id):
+            not app.nomination_id or not app.adviser_id or not app.nomination.adviser_id or app.nomination.adviser_id == app.adviser_id):
         return 'adviser'
     return None
 
@@ -3372,13 +3352,8 @@ def replace_assignment(app, assignment_id, faculty, actor, reason=''):
     role = reassignment_role(actor, app, old)
     if not role:
         raise WorkflowError(
-            'Only the Department Head, the Dean, or (for panelist positions) the assigned Adviser may replace assignments.',
+            'Only the assigned adviser may replace panelists. Adviser transfers require the department head.',
             'forbidden',
-        )
-    if app.status == 'approved' and role != 'dean':
-        raise WorkflowError(
-            'Only the Dean may authorize reassignment after final approval.',
-            'locked',
         )
     return assign_panelist(
         app, faculty, old.position, actor,
@@ -3429,7 +3404,7 @@ def replace_nomination_assignment(nomination, role_position, faculty, actor, rea
     """Use the group roster rules for the single-position endpoint too."""
     from .panel_rosters import update_roster
     if is_group_member(actor, nomination):
-        raise WorkflowError('Only your adviser or Department Head may manage the roster.', 'forbidden')
+        raise WorkflowError('Only your assigned adviser may change the panel.', 'forbidden')
     roster = nomination_roster(nomination)
     entry = next((entry for entry in roster if entry['role'] == role_position), None)
     if not entry or not faculty:
@@ -3445,6 +3420,9 @@ def replace_nomination_assignment(nomination, role_position, faculty, actor, rea
 
 @transaction.atomic
 def unlock_panel_for_correction(app, actor):
+    _lock_attempt(app)
+    if not can_assign_panels(actor, app):
+        raise WorkflowError('Only the assigned adviser may unlock an editable panel.', 'forbidden')
     if app.status in ('submitted', 'pending', 'approved'):
         raise WorkflowError('Corrections are only available before submission.', 'locked')
     app.panel_locked = False
@@ -3453,7 +3431,7 @@ def unlock_panel_for_correction(app, actor):
     app.form_data = data
     app.save(update_fields=['panel_locked', 'form_data'])
     log_audit(actor, 'application.panel_correction_unlock', target=app,
-              summary='Department Head unlocked the panel for correction before submission.',
+              summary='Assigned adviser unlocked the panel for correction before submission.',
               metadata={'corrections': data['panel_corrections']},
               )
     return app

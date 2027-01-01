@@ -26,6 +26,30 @@ class PanelRosterTests(WorkflowTestBase):
             'faculty_roster': entries if entries is not None else self.entries, **extra,
         }, format='json')
 
+    def test_department_monitor_groups_stages_and_limits_record_fields(self):
+        url = '/api/registration/student/?scope=department&include=groups'
+        self.student.registration_proponents.create(name='Juan Dela Cruz', student_number='2023-123', is_lead=True)
+        self.client.force_authenticate(user=self.head)
+        row, = self.client.get(url).data
+        self.assertEqual(row['stage'], 'Registration')
+        self.assertEqual(row['members'][0]['student_number'], '2023-123')
+        nom = self.make_nomination('Crop monitoring')
+        self.make_nomination('Other department', department='Computer Science')
+        for stage in ['concept', 'proposal']:
+            ApplicationDefense.objects.create(user=self.student, nomination=nom, department=self.head.department,
+                                              research_title=nom.research_title, defense_type=stage)
+        row, = self.client.get(url).data
+        self.assertEqual(row['stage'], 'Proposal Defense')
+        self.assertEqual(row['title'], nom.research_title)
+        self.assertEqual(row['chair'], self.p2.name)
+        self.assertEqual(row['panel'], [self.p3.name, self.p4.name, self.p5.name])
+        self.assertEqual(len(row['members']), 3)
+        self.assertNotIn('email', row['members'][0])
+        self.client.force_authenticate(user=self.other_head)
+        self.assertEqual(self.client.get(url).data, [])
+        self.client.force_authenticate(user=self.p1.user)
+        self.assertEqual(self.client.get(url).status_code, 403)
+
     def test_registration_nomination_and_accepted_panel_share_one_group(self):
         def rows(actor):
             self.client.force_authenticate(user=actor)
@@ -113,7 +137,7 @@ class PanelRosterTests(WorkflowTestBase):
         self.client.force_authenticate(user=self.p1.user)
         groups = _body(self.client.get('/api/panel/rosters/'))
         self.assertEqual([g['student_id'] for g in groups], [self.student.pk])
-        for actor in (self.student, self.other_head, self.p2.user, self.admin):
+        for actor in (self.student, self.head, self.other_head, self.p2.user, self.admin):
             self.assertEqual(self.manage(actor).status_code, 403)
         self.assertEqual(self.manage(self.p1.user, entries=self.entries[:3]).status_code, 400)
         self.assertEqual(self.manage(self.p1.user, entries=self.entries + [
@@ -128,13 +152,15 @@ class PanelRosterTests(WorkflowTestBase):
         self.assertEqual(nom.panel3_id, self.outsider.pk)
         self.assertTrue(Notification.objects.filter(recipient=self.student, title='Panel roster updated').exists())
         self.assertTrue(Notification.objects.filter(recipient=self.outsider.user, title='Panel roster updated').exists())
-        transfer = [{'role': 'adviser', 'faculty_id': self.outsider.pk}, *self.entries[1:4]]
+        transfer = [{'role': 'adviser', 'faculty_id': self.p5.pk}, *self.entries[1:]]
+        PanelRegistration.objects.filter(user=self.p5.user).update(status='approved')
+        self.assertEqual(self.manage(self.head, nom, transfer[:-1], reason='Move').status_code, 403)
         self.assertEqual(self.manage(self.p1.user, nom, transfer, reason='Move').status_code, 403)
         self.assertEqual(self.manage(self.head, nom, transfer).status_code, 400)
         self.assertEqual(self.manage(self.head, nom, transfer, reason='Move').status_code, 200)
         self.assertEqual(self.manage(self.p1.user, nom).status_code, 403)
         self.assertEqual(_body(self.client.get('/api/panel/rosters/')), [])
-        self.assertEqual(self.manage(self.outsider.user, nom, transfer).status_code, 200)
+        self.assertEqual(self.manage(self.p5.user, nom, transfer).status_code, 200)
         self.client.force_authenticate(user=self.p1.user)
         self.assertEqual(self.client.post(f'/api/panel-nominations/{nom.pk}/replace/', {
             'role': 'panel1', 'faculty_id': self.p4.pk, 'reason': 'Former adviser',
