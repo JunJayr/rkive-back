@@ -153,7 +153,7 @@ class CustomTokenObtainPairView(TokenObtainPairView):
         response.status_code = 200
         response.data = serializer.validated_data
         self._set_auth_cookies(response)
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        if getattr(request, 'tab_session', False) or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
             response.data = {'authenticated': True}
         return response
 
@@ -249,6 +249,8 @@ class CustomTokenRefreshView(TokenRefreshView):
                 httponly=settings.AUTH_COOKIE_HTTP_ONLY,
                 samesite=settings.AUTH_COOKIE_SAMESITE,
             )
+            if getattr(request, 'tab_session', False):
+                response.data = {'authenticated': True}
         return response
 
 

@@ -604,6 +604,35 @@ class PendingRegistrationTests(MediaIsolatedTestCase, TestCase):
         self.assertEqual(self.client.get('/api/registration/public/status/').status_code, 429)
         self.assertEqual(self.client.delete('/api/registration/public/status/').status_code, 204)
 
+    def test_tab_and_device_logins_are_independent(self):
+        a, b, c = [f'/api/tabs/{letter * 32}/' for letter in 'abc']
+        device = APIClient()
+
+        def login(client, path, user):
+            res = client.post(path + 'jwt/create/', {
+                'email': user.email, 'password': 'pass12345',
+            }, format='json', HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+            self.assertEqual(body(res), {'authenticated': True})
+            for cookie in res.cookies.values():
+                self.assertEqual(cookie['path'], path)
+                self.assertTrue(cookie['httponly'])
+
+        login(self.client, a, self.admin)
+        login(self.client, b, self.adviser_user)
+        login(device, a, self.admin)
+        self.client.cookies['access'] = self.client.cookies['access_' + 'a' * 32].value
+        self.assertEqual(self.client.get(c + 'user-role/').status_code, 401)
+        self.assertEqual(body(self.client.get(a + 'user-role/'))['role'], 'admin')
+        self.assertEqual(body(self.client.get(b + 'user-role/'))['role'], 'panel')
+        self.assertEqual(self.client.post(a + 'logout/').status_code, 204)
+        self.assertEqual(self.client.get(a + 'user-role/').status_code, 401)
+        self.assertNotEqual(self.client.post(a + 'jwt/refresh/', {}, format='json').status_code, 200)
+        refreshed = self.client.post(b + 'jwt/refresh/', {}, format='json')
+        self.assertEqual(body(refreshed), {'authenticated': True})
+        self.assertEqual(refreshed.cookies['access_' + 'b' * 32]['path'], b)
+        self.assertEqual(body(self.client.get(b + 'user-role/'))['role'], 'panel')
+        self.assertEqual(body(device.get(a + 'user-role/'))['role'], 'admin')
+
     def test_switching_sessions_clears_cookies_and_revokes_status(self):
         self.submit_student()
         client = self.applicant()
